@@ -161,7 +161,10 @@ impl Perform for Collector {
                 self.events.status.push(StatusSignal::Notify { title: String::new(), body });
             }
             // rxvt notification: OSC 777 ; notify ; title ; body.
-            b"777" if params.get(1) == Some(&&b"notify"[..]) => {
+            // `warp://…` titles are messages for a program, not a person
+            // (Claude Code's Warp plugin sends its events as
+            // `warp://cli-agent` notifications): not passed on.
+            b"777" if params.get(1) == Some(&&b"notify"[..]) && !params.get(2).is_some_and(|t| t.starts_with(b"warp://")) => {
                 let title = params.get(2).map(|t| shown_text(t)).unwrap_or_default();
                 let body = shown_text(&params.get(3..).unwrap_or(&[]).join(&b';'));
                 self.events.status.push(StatusSignal::Notify { title, body });
@@ -340,6 +343,13 @@ mod tests {
         assert_eq!(hooks[0].start, 102);
         // end is just past the terminator's ESC.
         assert_eq!(hooks[0].end, 102 + precmd.len() as u64 - 1);
+    }
+
+    #[test]
+    fn notifications_for_programs_are_dropped() {
+        let mut s = Scanner::default();
+        let ev = s.feed(0, b"\x1b]777;notify;warp://cli-agent;{\"v\":1,\"event\":\"tool_complete\"}\x07\x1b]777;notify;Build;ok\x07");
+        assert_eq!(ev.status, vec![StatusSignal::Notify { title: "Build".into(), body: "ok".into() }]);
     }
 
     #[test]
