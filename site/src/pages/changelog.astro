@@ -4,6 +4,16 @@ import { REPO, REPO_PUBLIC } from '../site';
 
 const releases = [
   {
+    version: '0.1.16',
+    date: '2026-12-04',
+    href: `${REPO}/releases/tag/v0.1.16`,
+    items: [
+      'Coding agents no longer flood Notification Center: the events Claude Code sends another terminal after every tool call aren\'t shown, and a session notifies at most once a minute unless it needs you.',
+      'An agent that reports its state to Swarm no longer notifies twice for the same thing.',
+      'The Homebrew cask works with the latest Homebrew again.',
+    ],
+  },
+  {
     version: '0.1.15',
     date: '2026-11-27',
     href: `${REPO}/releases/tag/v0.1.15`,
