@@ -6,6 +6,7 @@
 
 pub mod config;
 pub mod keyspec;
+pub mod ui;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
@@ -1101,9 +1102,95 @@ impl Runtime {
             })?,
         )?;
 
+        // ---- Questions (swarm.ui) ----
+        let ui_table = lua.create_table()?;
+        for (fname, pick) in [("input", false), ("pick", true)] {
+            let st = self.state.clone();
+            ui_table.set(
+                fname,
+                lua.create_async_function(move |lua, opts: Table| {
+                    let st = st.clone();
+                    async move {
+                        if st.borrow().phase == Phase::Config {
+                            return Err(rt_err(format!("swarm.ui.{fname} isn't available while init.lua loads")));
+                        }
+                        let q = question(&opts, pick).map_err(|e| rt_err(format!("swarm.ui.{fname}: {e}")))?;
+                        let mut out = MultiValue::new();
+                        match ui::ask(q).await {
+                            ui::Answer::Text(t) => out.push_back(Value::String(lua.create_string(&t)?)),
+                            ui::Answer::Picked(ids) => {
+                                if opts.get::<Option<bool>>("multiple")?.unwrap_or(false) {
+                                    let t = lua.create_sequence_from(ids)?;
+                                    out.push_back(Value::Table(t));
+                                } else if let Some(id) = ids.into_iter().next() {
+                                    out.push_back(Value::String(lua.create_string(&id)?));
+                                } else {
+                                    out.push_back(Value::Nil);
+                                    out.push_back(Value::String(lua.create_string("cancelled")?));
+                                }
+                            }
+                            ui::Answer::None(why) => {
+                                out.push_back(Value::Nil);
+                                out.push_back(Value::String(lua.create_string(why)?));
+                            }
+                        }
+                        Ok(out)
+                    }
+                })?,
+            )?;
+        }
+        swarm.set("ui", ui_table)?;
+
         lua.globals().set("swarm", swarm)?;
         Ok(())
     }
+}
+
+/// A `swarm.ui` question from its table.
+fn question(t: &Table, pick: bool) -> Result<ui::Question, String> {
+    let s = |k: &str| -> Result<Option<String>, String> { t.get::<Option<String>>(k).map_err(|_| format!("{k} must be a string")) };
+    let title = s("title")?.ok_or("title is required")?;
+    let timeout = match t.get::<Option<f64>>("timeout").map_err(|_| "timeout must be a number of seconds".to_string())? {
+        None => ui::DEFAULT_TIMEOUT,
+        Some(secs) if secs.is_finite() && secs > 0.0 => Duration::from_secs_f64(secs).min(ui::MAX_TIMEOUT),
+        Some(secs) => return Err(format!("bad timeout {secs}")),
+    };
+    let multiple = t.get::<Option<bool>>("multiple").map_err(|_| "multiple must be true or false".to_string())?.unwrap_or(false);
+    let items = if pick {
+        let list: Table = t.get("items").map_err(|_| "items is required: a list".to_string())?;
+        let mut items = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for v in list.sequence_values::<Value>() {
+            let v = v.map_err(|e| e.to_string())?;
+            let item = match v {
+                Value::String(x) => {
+                    let x = x.to_string_lossy();
+                    ui::Item { id: x.clone(), title: x, subtitle: None, detail: None, selected: false }
+                }
+                Value::Table(it) => {
+                    let g = |k: &str| it.get::<Option<String>>(k).map_err(|_| format!("item {k} must be a string"));
+                    let id = g("id")?.ok_or("every item needs an id")?;
+                    let selected = it.get::<Option<bool>>("selected").ok().flatten().unwrap_or(false);
+                    if selected && !multiple {
+                        return Err("selected only goes with multiple = true".into());
+                    }
+                    ui::Item { title: g("title")?.unwrap_or_else(|| id.clone()), id, subtitle: g("subtitle")?, detail: g("detail")?, selected }
+                }
+                other => return Err(format!("an item must be a string or a table, not {}", other.type_name())),
+            };
+            if !seen.insert(item.id.clone()) {
+                return Err(format!("two items have the id {:?}", item.id));
+            }
+            items.push(item);
+        }
+        if items.len() > ui::MAX_ITEMS {
+            return Err(format!("at most {} items", ui::MAX_ITEMS));
+        }
+        Some(items)
+    } else {
+        None
+    };
+    Ok(ui::Question { title, placeholder: s("placeholder")?, value: s("value")?, confirm: s("confirm")?, timeout, items, multiple })
 }
 
 fn config_only(st: &Shared, what: &str) -> mlua::Result<()> {

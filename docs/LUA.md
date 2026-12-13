@@ -4,11 +4,13 @@ Swarm has one Lua file for configuration, `init.lua`, and runs Lua scripts
 against your sessions with `swarmctl do`. Both use the `swarm` table.
 
 Status: `swarmctl` loads and checks `init.lua`, runs custom actions and runs
-scripts with event handlers and timers. The app reading key bindings, modes
-and settings from `init.lua`, and running actions from the command palette,
-comes next. Linux builds of `swarmctl` are made without Lua (its C source
-can't be cross-built with `rust-lld` alone); run scripts on the Mac with
-`--host` to reach a Linux host.
+scripts with event handlers and timers. The app loads `init.lua` when it
+starts and whenever the file (or a Lua file beside it) changes: its key
+bindings, sequences, modes and settings apply in every window, and custom
+actions are in the command palette. "Reload configuration (init.lua)" in the
+palette loads it on demand and reports the result. Linux builds of `swarmctl`
+are made without Lua (its C source can't be cross-built with `rust-lld`
+alone); run scripts on the Mac with `--host` to reach a Linux host.
 
 ## The file
 
@@ -98,9 +100,34 @@ $ swarmctl do dev_layout bogus=1
 swarmctl: no argument named "bogus"; the action takes file, ratio?
 ```
 
-`run` gets `ctx` (`session_id`, `host`, `origin`: `api`, `script`, `key` or
-`palette`) and `args`. What it returns is printed as JSON. `swarm.run(name,
+`run` gets `ctx` (`session_id`, `host`, `origin`: `api` or `script`) and
+`args`. From the app, an action acts on the focused session. What it returns is printed as JSON. `swarm.run(name,
 args)` runs one action from another or from a script.
+
+## Asking a question
+
+An action can stop, ask, and carry on with the answer:
+
+```lua
+swarm.action{
+  name = "new_branch", title = "Git: New Branch…",
+  run = function(ctx, args)
+    local name, why = swarm.ui.input{ title = "New branch", value = "feature/", confirm = "Create branch" }
+    if name == nil then return end           -- why: "cancelled", "timeout" or "unavailable"
+    swarm.send{ text = "git switch -c " .. name, enter = true }
+  end,
+}
+```
+
+`swarm.ui.input{ title, placeholder, value, confirm, timeout }` returns the
+text. `swarm.ui.pick{ title, items, multiple, … }` returns the chosen item's
+`id` (a list of ids with `multiple = true`). An item is a string or a table:
+`id` (required, unique), `title`, `subtitle`, `detail`, and with `multiple`,
+`selected`. At most 2,000 items. `timeout` is in seconds: 300 by default, at
+most 3,600.
+
+Run from a terminal, the question is asked there. Run from the app (a key or
+the palette) on macOS, it's a dialog.
 
 ## Settings
 
@@ -111,6 +138,39 @@ warnings, so one file works with older and newer versions.
 |---|---|
 | `keys.prefix` | `"off"`, `"ctrl-b"`, `"ctrl-a"`: tmux-style prefix keys |
 | `keys.defaults` | `false` drops every default shortcut of the app |
+| `resume.defaults` | `false` turns off the built-in resume rules |
+| `resume.trust.<agent>` | `false` never resumes that agent; `true` turns its rule back on |
+| `resume.trust.<agent>.dir` | a folder (or list): resume only there and below |
+
+## Resume rules
+
+With `swarmctl agents install` and `swarmctl daemon restore on`, a coding
+agent comes back after a reboot in the conversation it was in. When Claude
+Code or Codex reports to its session, the session's command to run again
+becomes the agent's resume command, built from the agent's real command line:
+
+```
+started as  claude --dangerously-skip-permissions --model opus -c "fix the tests"
+resumed as  claude --resume 015d3962-… --dangerously-skip-permissions --model opus
+```
+
+Flags that shape the session (`--model`, `--permission-mode`, skip-permission
+flags, `--add-dir`…) are kept; ones that pick a session or start a task
+(`--continue`, `--resume`, the prompt) are dropped. An agent started with
+`--print`, with a flag the rule doesn't know, or under something other than
+the session's shell (a sandbox, say) isn't resumed. A command you set
+yourself (`swarmctl on-reboot`, Run Again After Reboot) is never replaced, and
+the agent's command is cleared when its conversation ends.
+
+| Agent | Resumed with |
+|---|---|
+| `claude` | `claude --resume <id>` |
+| `codex` | `codex resume <id>` (when Codex reports its thread id) |
+
+```lua
+swarm.set("resume.trust.claude.dir", "~/code")   -- only in projects under ~/code
+swarm.set("resume.trust.codex", false)           -- never Codex
+```
 
 ## Scripts
 

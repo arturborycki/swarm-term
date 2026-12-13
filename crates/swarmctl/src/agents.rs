@@ -91,20 +91,140 @@ pub fn run_hook(agent: &str, arg: Option<&str>) {
     if std::env::var_os("SWARM_SESSION_ID").is_none() {
         return;
     }
-    let report = match agent {
+    let event: Option<Value> = match agent {
         "claude" => {
             let mut input = String::new();
             if std::io::stdin().take(1 << 20).read_to_string(&mut input).is_err() {
                 return;
             }
-            serde_json::from_str(&input).ok().as_ref().and_then(claude_report)
+            serde_json::from_str(&input).ok()
         }
-        "codex" => arg.and_then(|a| serde_json::from_str(a).ok()).as_ref().and_then(codex_report),
+        "codex" => arg.and_then(|a| serde_json::from_str(a).ok()),
         _ => None,
     };
-    let Some(report) = report else { return };
-    if let Ok(mut tty) = std::fs::OpenOptions::new().write(true).open("/dev/tty") {
-        let _ = tty.write_all(report.sequence().as_bytes());
+    let Some(event) = event else { return };
+    let report = match agent {
+        "claude" => claude_report(&event),
+        _ => codex_report(&event),
+    };
+    if let Some(report) = report {
+        if let Ok(mut tty) = std::fs::OpenOptions::new().write(true).open("/dev/tty") {
+            let _ = tty.write_all(report.sequence().as_bytes());
+        }
+    }
+    remember_resume(agent, &event);
+}
+
+/// What resuming the agent's conversation after a reboot takes, from its event: the
+/// conversation's id, its folder, and whether the conversation has ended.
+pub fn resume_info(agent: &str, event: &Value) -> Option<(String, Option<String>, bool)> {
+    let s = |k: &str| event.get(k).and_then(Value::as_str).map(str::to_string);
+    match agent {
+        "claude" => {
+            let ended = s("hook_event_name").as_deref() == Some("SessionEnd");
+            Some((s("session_id")?, s("cwd"), ended))
+        }
+        "codex" => Some((s("thread-id").or_else(|| s("thread_id"))?, s("cwd"), false)),
+        _ => None,
+    }
+}
+
+/// Keeps the session's "run again after a reboot" command pointing at the agent's
+/// conversation (see `resume.rs`), and clears it when the conversation ends. A command the
+/// user set is left alone.
+fn remember_resume(agent: &str, event: &Value) {
+    let Some((id, cwd, ended)) = resume_info(agent, event) else { return };
+    let Ok(session) = std::env::var("SWARM_SESSION_ID") else { return };
+    let marker = swarm_proto::paths::runtime_dir().join(format!("resume-{session}"));
+    let wanted = if ended {
+        String::new()
+    } else {
+        let Some(argv) = agent_argv(agent) else { return };
+        let home = std::env::var("HOME").unwrap_or_default();
+        let trust = crate::resume::Trust::from_settings(&resume_settings());
+        crate::resume::command(agent, &argv, &id, cwd.as_deref(), &trust, &home).unwrap_or_default()
+    };
+    // Hooks run on every prompt: the daemon is asked only when the answer changes.
+    let last = std::fs::read_to_string(&marker).unwrap_or_default();
+    if last == wanted {
+        return;
+    }
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+    let done = rt.block_on(async {
+        let fut = async {
+            let client = swarm_client::Client::connect_local("swarmctl agent-hook").await?;
+            let list = client.list().await?;
+            let Some(s) = list.iter().find(|s| s.id == session) else { return anyhow::Ok(false) };
+            let by = s.ui.get(META_RESTART_BY).map(String::as_str);
+            let current = s.ui.get(swarm_proto::META_RESTART).map(String::as_str).unwrap_or("");
+            if !current.is_empty() && by != Some(agent) {
+                return Ok(true); // The user's own command.
+            }
+            let mut ui = std::collections::BTreeMap::new();
+            ui.insert(swarm_proto::META_RESTART.to_string(), wanted.clone());
+            ui.insert(META_RESTART_BY.to_string(), if wanted.is_empty() { String::new() } else { agent.to_string() });
+            client.set_meta(&session, swarm_proto::MetaUpdate { name: None, ui }).await?;
+            Ok(true)
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(3), fut).await
+    });
+    if matches!(done, Ok(Ok(true))) {
+        let _ = std::fs::write(&marker, &wanted);
+    }
+}
+
+/// Session metadata: which agent set the session's restart command.
+pub const META_RESTART_BY: &str = "restart.by";
+
+/// The user's resume settings from init.lua (none without Lua).
+fn resume_settings() -> std::collections::BTreeMap<String, Value> {
+    #[cfg(feature = "lua")]
+    {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return Default::default() };
+        let Ok(lua) = crate::lua::Runtime::new(None, None, None) else { return Default::default() };
+        let cfg = rt.block_on(lua.load_config(&crate::lua::config_path()));
+        return cfg.settings.into_iter().filter(|(k, _)| k.starts_with("resume.")).collect();
+    }
+    #[allow(unreachable_code)]
+    Default::default()
+}
+
+/// The agent's command line: the nearest ancestor of this hook that is the agent, if it runs
+/// straight under a shell.
+fn agent_argv(agent: &str) -> Option<Vec<String>> {
+    let mut pid = std::process::id();
+    for _ in 0..6 {
+        let (ppid, _) = process_info(pid)?;
+        let (grand, argv) = process_info(ppid)?;
+        if crate::resume::program_args(agent, &argv).is_some() {
+            let (_, parent_argv) = process_info(grand)?;
+            let parent = parent_argv.first()?;
+            return crate::resume::is_shell(parent).then_some(argv);
+        }
+        pid = ppid;
+    }
+    None
+}
+
+/// A process's parent and command line.
+fn process_info(pid: u32) -> Option<(u32, Vec<String>)> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let after = stat.rsplit_once(')')?.1;
+        let ppid = after.split_whitespace().nth(1)?.parse().ok()?;
+        let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        let argv = raw.split(|b| *b == 0).filter(|a| !a.is_empty()).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+        Some((ppid, argv))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // `ps` splits arguments on spaces: good enough for flags and their usual values.
+        let out = std::process::Command::new("ps").args(["-o", "ppid=", "-o", "args=", "-p", &pid.to_string()]).output().ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let line = text.trim();
+        let (ppid, args) = line.split_once(char::is_whitespace)?;
+        Some((ppid.trim().parse().ok()?, args.split_whitespace().map(str::to_string).collect()))
     }
 }
 

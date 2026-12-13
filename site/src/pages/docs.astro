@@ -365,8 +365,10 @@ swarm.action{
 swarm.bind("shift+cmd+e", "dev")
 swarm.bind("ctrl+x>d", "dev", { dir = "~/src/api" })  <span class="d">-- a sequence</span></pre>
       <p>
-        Actions and scripts work today from <code>swarmctl</code>. The app picks up key bindings, sequences, modes and
-        settings from this file in a coming release.
+        The app loads the file when it starts and again whenever it changes: bindings, sequences, modes and settings
+        apply at once, and your actions appear in the command palette. An action can ask a question with{' '}
+        <code>swarm.ui.input</code> or <code>swarm.ui.pick</code>. With <code>swarm.set("resume.trust.claude.dir",
+        "~/code")</code> and friends you decide which coding agents come back in their conversation after a reboot.
       </p>
       <p>
         <code>swarmctl config check</code> loads the file without changing anything, reports what it sets up and every

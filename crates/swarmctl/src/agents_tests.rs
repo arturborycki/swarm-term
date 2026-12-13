@@ -147,3 +147,14 @@ fn install_keeps_the_mode_and_the_symlink() {
     assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o600);
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[test]
+fn events_say_which_conversation_to_resume() {
+    let e = serde_json::json!({"hook_event_name": "UserPromptSubmit", "session_id": "abc", "cwd": "/w"});
+    assert_eq!(resume_info("claude", &e), Some(("abc".into(), Some("/w".into()), false)));
+    let e = serde_json::json!({"hook_event_name": "SessionEnd", "session_id": "abc"});
+    assert_eq!(resume_info("claude", &e).map(|r| r.2), Some(true));
+    let e = serde_json::json!({"type": "agent-turn-complete", "thread-id": "t1"});
+    assert_eq!(resume_info("codex", &e).map(|r| r.0), Some("t1".into()));
+    assert_eq!(resume_info("codex", &serde_json::json!({"type": "agent-turn-complete"})), None);
+}

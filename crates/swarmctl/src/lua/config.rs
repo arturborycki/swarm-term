@@ -118,6 +118,7 @@ pub const SETTINGS: &[(&str, SettingType, &str)] = &[
         "tmux-style prefix keys in the app",
     ),
     ("keys.defaults", SettingType::Bool, "false leaves out every default shortcut the app has"),
+    ("resume.defaults", SettingType::Bool, "false turns off the built-in resume rules"),
 ];
 
 impl Config {
@@ -193,6 +194,22 @@ impl Config {
     }
 
     pub fn set(&mut self, key: &str, value: serde_json::Value, source: &str) {
+        if let Some(rest) = key.strip_prefix("resume.trust.") {
+            let ok = match rest.split_once('.') {
+                None => value.is_boolean(),
+                Some((_, "dir")) => value.is_string() || value.as_array().is_some_and(|a| a.iter().all(|v| v.is_string())),
+                Some(_) => {
+                    self.warn(source, format!("swarm.set: this version doesn't know the setting {key:?}"));
+                    return;
+                }
+            };
+            if !ok {
+                self.error(source, format!("swarm.set: {key} takes true or false (or, for .dir, a folder or a list of folders), not {value}"));
+                return;
+            }
+            self.settings.insert(key.to_string(), value);
+            return;
+        }
         match SETTINGS.iter().find(|(k, _, _)| *k == key) {
             None => self.warn(source, format!("swarm.set: this version doesn't know the setting {key:?}")),
             Some((_, ty, _)) => {

@@ -15,6 +15,7 @@ use tokio::sync::mpsc;
 mod agents;
 mod export;
 mod layout;
+mod resume;
 #[cfg(feature = "lua")]
 mod lua;
 mod watch;
