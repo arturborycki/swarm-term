@@ -59,6 +59,10 @@ brew install --cask arturborycki/swarm/swarm
   in place.
 - **Scrollback:** 16 MB per session in memory, optionally more on disk,
   encrypted with a key only that session holds.
+- **Lua configuration and automation:** `~/.config/swarm/init.lua` defines
+  key bindings, sequences, modes and your own actions; `swarmctl do script.lua`
+  drives sessions and reacts to their events (`swarm.on("exited", …)`). See
+  [docs/LUA.md](docs/LUA.md).
 - **`swarmctl`:** list, start, attach to, rename, dump and end sessions, on
   this Mac or with `--host`; send keys, capture the screen and wait for
   programs from scripts and agents.

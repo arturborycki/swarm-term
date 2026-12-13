@@ -15,6 +15,9 @@ use tokio::sync::mpsc;
 mod agents;
 mod export;
 mod layout;
+#[cfg(feature = "lua")]
+mod lua;
+mod watch;
 
 /// Ctrl-\ detaches, as in dtach.
 const DETACH_KEY: u8 = 0x1c;
@@ -242,6 +245,32 @@ enum Cmd {
         #[command(subcommand)]
         cmd: AgentsCmd,
     },
+    /// Run a Lua script, or a custom action from init.lua (`swarmctl do scratch`).
+    /// A script that calls swarm.on or sets timers keeps running until it stops.
+    Do {
+        /// A .lua file, or the name of an action defined in init.lua.
+        script: String,
+        /// For an action: name=value arguments. For a script: words in swarm.args.
+        args: Vec<String>,
+        #[command(flatten)]
+        target: Target,
+        /// Hear events from every session, not only this one (or -s's).
+        #[arg(long)]
+        all: bool,
+        /// Stop after this long (like 90s, 10m, 2h).
+        #[arg(long = "for", value_name = "DURATION", value_parser = parse_duration)]
+        run_for: Option<Duration>,
+        /// Exit with status 1 at the first error in a handler or timer.
+        #[arg(long)]
+        fail_fast: bool,
+    },
+    /// The configuration file, ~/.config/swarm/init.lua (or $SWARM_CONFIG).
+    Config {
+        #[command(subcommand)]
+        cmd: ConfigCmd,
+    },
+    /// List the custom actions defined in init.lua.
+    Actions,
     /// Run by a coding agent's hook: reports the agent's event to the session it runs in.
     #[command(hide = true)]
     AgentHook {
@@ -250,6 +279,18 @@ enum Cmd {
         /// The event as JSON (Codex passes it here; Claude Code on standard input).
         event: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum ConfigCmd {
+    /// Load the file without changing anything and report its mistakes and
+    /// what it sets up (--json: everything, as the app reads it).
+    Check {
+        /// Another file to check, such as a draft.
+        path: Option<std::path::PathBuf>,
+    },
+    /// Print where the file is.
+    Path,
 }
 
 #[derive(Subcommand, Clone, Copy)]
@@ -424,6 +465,15 @@ async fn run(cli: Cli) -> Result<i32> {
     }
     if let Cmd::Agents { cmd } = cmd {
         return agents_cmd(&cli.host, cmd, cli.json).await;
+    }
+    if let Cmd::Config { cmd } = &cmd {
+        return config_cmd(cmd, cli.json).await;
+    }
+    if let Cmd::Actions = &cmd {
+        return actions_cmd(cli.json).await;
+    }
+    if let Cmd::Do { script, args, target, all, run_for, fail_fast } = cmd {
+        return do_cmd(&cli.host, script, args, target.session, all, run_for, fail_fast).await;
     }
     if let Cmd::Up { layout } = &cmd {
         return up(layout.as_deref(), cli.host.as_deref()).await;
@@ -799,7 +849,7 @@ async fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         // Handled before connecting.
-        Cmd::Agents { .. } | Cmd::AgentHook { .. } | Cmd::Up { .. } => Ok(0),
+        Cmd::Agents { .. } | Cmd::AgentHook { .. } | Cmd::Up { .. } | Cmd::Do { .. } | Cmd::Config { .. } | Cmd::Actions => Ok(0),
         Cmd::Daemon { cmd } => match cmd {
             DaemonCmd::Status | DaemonCmd::Start => {
                 client.ping().await?;
@@ -1412,126 +1462,24 @@ fn print_status(s: &SessionInfo, st: &ProgramStatus) {
 
 /// Streams changes, as text lines or one JSON object per line.
 async fn events(client: &Client, json: bool) -> Result<i32> {
-    use tokio::sync::broadcast::error::RecvError;
-    // Asked first: a daemon too old for status fails here, not mid-stream.
-    let mut statuses: HashMap<String, ProgramStatus> = client.status().await?.into_iter().collect();
-    let mut changes = client.subscribe_status().await?;
-    let mut events = client.subscribe().await?;
-    let mut infos: HashMap<String, SessionInfo> = client.list().await?.into_iter().map(|s| (s.id.clone(), s)).collect();
-    let out = |kind: &str, id: &str, name: &str, text: String, fields: serde_json::Value| -> Result<()> {
-        if json {
-            let mut v = serde_json::json!({ "type": kind, "id": id, "name": name, "at_ms": now_ms() });
-            if let (Some(obj), serde_json::Value::Object(extra)) = (v.as_object_mut(), fields) {
-                obj.extend(extra);
-            }
-            println!("{}", serde_json::to_string(&v)?);
-        } else {
-            let secs = now_ms() / 1000;
-            let local = time_of_day(secs);
-            let short: String = id.chars().take(10).collect();
-            println!("{local}  {kind:<12}  {short}  {name}{}", if text.is_empty() { String::new() } else { format!("  {text}") });
-        }
-        std::io::stdout().flush()?;
-        Ok(())
-    };
+    let mut watcher = watch::Watcher::start(client).await?;
     loop {
-        tokio::select! {
-            ev = events.recv() => match ev {
-                Ok(swarm_proto::SessionEvent::Created(s)) => {
-                    out("created", &s.id, s.display_name(), s.command.join(" "), serde_json::json!({ "command": s.command }))?;
-                    infos.insert(s.id.clone(), s);
+        for ev in watcher.next(client).await? {
+            if json {
+                let mut v = serde_json::json!({ "type": ev.kind, "id": ev.id, "name": ev.name, "at_ms": now_ms() });
+                if let (Some(obj), serde_json::Value::Object(extra)) = (v.as_object_mut(), ev.fields) {
+                    obj.extend(extra);
                 }
-                Ok(swarm_proto::SessionEvent::Updated(s)) => {
-                    if let Some(old) = infos.get(&s.id) {
-                        session_changes(old, &s, &out)?;
-                    }
-                    infos.insert(s.id.clone(), s);
-                }
-                Ok(swarm_proto::SessionEvent::Removed { id }) => {
-                    let name = infos.remove(&id).map(|s| s.display_name().to_string()).unwrap_or_default();
-                    statuses.remove(&id);
-                    out("removed", &id, &name, String::new(), serde_json::json!({}))?;
-                }
-                Err(RecvError::Lagged(_)) => {
-                    infos = client.list().await?.into_iter().map(|s| (s.id.clone(), s)).collect();
-                }
-                Err(RecvError::Closed) => bail!("connection to daemon lost"),
-            },
-            change = changes.recv() => match change {
-                Ok((id, st)) => {
-                    let name = infos.get(&id).map(|s| s.display_name().to_string()).unwrap_or_default();
-                    let old = statuses.insert(id.clone(), st.clone()).unwrap_or_default();
-                    status_changes(&id, &name, &old, &st, &out)?;
-                }
-                Err(RecvError::Lagged(_)) => {
-                    statuses = client.status().await?.into_iter().collect();
-                }
-                Err(RecvError::Closed) => bail!("connection to daemon lost"),
-            },
+                println!("{}", serde_json::to_string(&v)?);
+            } else {
+                let local = time_of_day(now_ms() / 1000);
+                let short: String = ev.id.chars().take(10).collect();
+                let text = if ev.text.is_empty() { String::new() } else { format!("  {}", ev.text) };
+                println!("{local}  {:<12}  {short}  {}{text}", ev.kind, ev.name);
+            }
+            std::io::stdout().flush()?;
         }
     }
-}
-
-type Emit<'a> = dyn Fn(&str, &str, &str, String, serde_json::Value) -> Result<()> + 'a;
-
-fn session_changes(old: &SessionInfo, new: &SessionInfo, out: &Emit) -> Result<()> {
-    let (id, name) = (new.id.as_str(), new.display_name());
-    if let (SessionState::Running, Some((status, code, signal))) = (&old.state, exit_status(&new.state)) {
-        let text = match signal {
-            Some(sig) if code.is_none() => format!("killed by signal {sig}"),
-            _ => format!("exit {status}"),
-        };
-        out("exited", id, name, text, serde_json::json!({ "status": status, "code": code, "signal": signal }))?;
-    }
-    if old.name != new.name {
-        out("renamed", id, name, String::new(), serde_json::json!({ "old": old.name, "new": new.name }))?;
-    }
-    if old.title != new.title {
-        out("title", id, name, new.title.clone(), serde_json::json!({ "title": new.title }))?;
-    }
-    if old.cwd != new.cwd {
-        let cwd = new.cwd.clone().unwrap_or_default();
-        out("cwd", id, name, cwd.clone(), serde_json::json!({ "cwd": cwd }))?;
-    }
-    if old.foreground != new.foreground {
-        let fg = new.foreground.clone().unwrap_or_default();
-        out("foreground", id, name, fg.clone(), serde_json::json!({ "foreground": new.foreground }))?;
-    }
-    for c in new.clients.iter().filter(|c| !old.clients.iter().any(|o| o.client_id == c.client_id)) {
-        out("attached", id, name, c.name.clone(), serde_json::json!({ "client": c.name, "readonly": c.readonly }))?;
-    }
-    for c in old.clients.iter().filter(|c| !new.clients.iter().any(|n| n.client_id == c.client_id)) {
-        out("detached", id, name, c.name.clone(), serde_json::json!({ "client": c.name }))?;
-    }
-    Ok(())
-}
-
-fn status_changes(id: &str, name: &str, old: &ProgramStatus, new: &ProgramStatus, out: &Emit) -> Result<()> {
-    let key = |st: &ProgramStatus| st.headline().map(|r| (r.id.clone(), r.state, r.kind, r.progress, r.msg.clone()));
-    if key(old) != key(new) {
-        match new.headline() {
-            Some(r) => out(
-                "status",
-                id,
-                name,
-                record_text(r),
-                serde_json::json!({ "state": r.state.as_str(), "record": r, "app": new.app_of(r) }),
-            )?,
-            None => out("status", id, name, "-".into(), serde_json::json!({ "state": null }))?,
-        }
-    }
-    if new.bells > old.bells {
-        out("bell", id, name, String::new(), serde_json::json!({ "bells": new.bells }))?;
-    }
-    if let Some(n) = new.notification.as_ref().filter(|n| old.notification.as_ref().map(|o| o.at_ms) != Some(n.at_ms)) {
-        let text = if n.title.is_empty() { n.body.clone() } else { format!("{}: {}", n.title, n.body) };
-        out("notification", id, name, text, serde_json::json!({ "title": n.title, "body": n.body }))?;
-    }
-    if new.last_exit.is_some() && new.last_exit != old.last_exit {
-        let code = new.last_exit.map(|(c, _)| c);
-        out("command", id, name, format!("exit {}", code.unwrap_or_default()), serde_json::json!({ "code": code }))?;
-    }
-    Ok(())
 }
 
 /// `HH:MM:SS` in local time.
@@ -1988,4 +1936,129 @@ mod keys {
             assert!(encode("nope", false).is_err());
         }
     }
+}
+
+#[cfg(feature = "lua")]
+async fn config_cmd(cmd: &ConfigCmd, json: bool) -> Result<i32> {
+    match cmd {
+        ConfigCmd::Path => {
+            println!("{}", lua::config_path().display());
+            Ok(0)
+        }
+        ConfigCmd::Check { path } => {
+            let path = path.clone().unwrap_or_else(lua::config_path);
+            let rt = lua::Runtime::new(None, None, None)?;
+            let cfg = rt.load_config(&path).await;
+            if json {
+                print_json(&cfg)?;
+            } else {
+                print!("{}", cfg.summary());
+                for d in &cfg.diagnostics {
+                    println!("{d}");
+                }
+            }
+            if cfg.has_errors() {
+                return Err(Exit(1, "the configuration has errors".into()).into());
+            }
+            Ok(0)
+        }
+    }
+}
+
+#[cfg(feature = "lua")]
+async fn actions_cmd(json: bool) -> Result<i32> {
+    let rt = lua::Runtime::new(None, None, None)?;
+    let cfg = rt.load_config(&lua::config_path()).await;
+    report_config_errors(&cfg);
+    let actions: Vec<_> = cfg.actions.values().filter(|a| !a.hidden).collect();
+    if json {
+        return print_json(&actions).map(|_| 0);
+    }
+    if actions.is_empty() {
+        println!("no actions in {}", cfg.path);
+        return Ok(0);
+    }
+    let w = actions.iter().map(|a| a.name.len()).max().unwrap_or(4).max(4);
+    let tw = actions.iter().map(|a| a.title.len()).max().unwrap_or(5).max(5);
+    println!("{:<w$}  {:<tw$}  ARGS", "NAME", "TITLE");
+    for a in actions {
+        let args = match (&a.args, &a.schema) {
+            (Some(m), _) => m.iter().map(|(k, t)| if t.ends_with('?') { format!("{k}?") } else { k.clone() }).collect::<Vec<_>>().join(", "),
+            (None, Some(_)) => "(schema)".into(),
+            (None, None) => String::new(),
+        };
+        println!("{:<w$}  {:<tw$}  {args}", a.name, a.title);
+    }
+    Ok(0)
+}
+
+#[cfg(feature = "lua")]
+fn report_config_errors(cfg: &lua::config::Config) {
+    for d in cfg.diagnostics.iter().filter(|d| d.level == lua::config::Level::Error) {
+        eprintln!("swarmctl: {d}");
+    }
+}
+
+#[cfg(feature = "lua")]
+async fn do_cmd(
+    host: &Option<String>,
+    script: String,
+    args: Vec<String>,
+    session: Option<String>,
+    all: bool,
+    run_for: Option<Duration>,
+    fail_fast: bool,
+) -> Result<i32> {
+    let client = connect(host).await?;
+    let session = match session {
+        Some(q) => Some(find(&client, &q).await?.id),
+        None if host.is_none() => std::env::var("SWARM_SESSION_ID").ok().filter(|s| !s.is_empty()),
+        None => None,
+    };
+    let rt = lua::Runtime::new(Some(client), host.clone(), session)?;
+    let cfg = rt.load_config(&lua::config_path()).await;
+    let path = std::path::Path::new(&script);
+    let is_script = script.ends_with(".lua") || script.contains('/') || path.is_file();
+    if !is_script {
+        report_config_errors(&cfg);
+        let Some(action) = cfg.actions.get(&script) else {
+            return Err(Exit(2, format!("no action named {script:?} in {} (see swarmctl actions)", cfg.path)).into());
+        };
+        let args = lua::config::parse_cli_args(action, &args).map_err(|e| Exit(2, e))?;
+        if let Some(out) = rt.run_action(&script, args, "api").await? {
+            print_json(&out)?;
+        }
+        return Ok(0);
+    }
+    rt.run_script(path, &args).await?;
+    if let Some(code) = rt.stopped() {
+        return Ok(code);
+    }
+    if !rt.has_work() {
+        return Ok(0);
+    }
+    rt.listen(&lua::DoOpts { all, run_for, fail_fast }).await
+}
+
+#[cfg(not(feature = "lua"))]
+async fn config_cmd(_: &ConfigCmd, _: bool) -> Result<i32> {
+    bail!("this swarmctl was built without Lua")
+}
+
+#[cfg(not(feature = "lua"))]
+async fn actions_cmd(_: bool) -> Result<i32> {
+    bail!("this swarmctl was built without Lua")
+}
+
+#[cfg(not(feature = "lua"))]
+async fn do_cmd(
+    _: &Option<String>,
+    _: String,
+    _: Vec<String>,
+    _: Option<String>,
+    _: bool,
+    _: Option<Duration>,
+    _: bool,
+) -> Result<i32> {
+    bail!("this swarmctl was built without Lua")
 }

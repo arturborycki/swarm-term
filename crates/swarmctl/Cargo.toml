@@ -16,3 +16,13 @@ tokio.workspace = true
 serde.workspace = true
 serde_json = { version = "1", features = ["preserve_order"] }
 toml = { version = "0.8", default-features = false, features = ["parse"] }
+mlua = { version = "0.12", features = ["lua54", "vendored", "async", "serialize"], optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[features]
+default = ["lua"]
+# Lua scripting (`swarmctl do`, `swarmctl config`). Builds Lua from C source,
+# so it needs a C compiler for the target.
+lua = ["dep:mlua"]
