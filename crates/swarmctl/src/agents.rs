@@ -136,6 +136,16 @@ fn remember_resume(agent: &str, event: &Value) {
     let Some((id, cwd, ended)) = resume_info(agent, event) else { return };
     let Ok(session) = std::env::var("SWARM_SESSION_ID") else { return };
     let marker = swarm_proto::paths::runtime_dir().join(format!("resume-{session}"));
+    // `<conversation id>\n<command>` as last stored. Hooks run on every prompt and tool call:
+    // once this conversation's command is stored, nothing more is looked up until it changes.
+    let last = std::fs::read_to_string(&marker).unwrap_or_default();
+    let (last_id, last_wanted) = last.split_once('\n').unwrap_or(("", ""));
+    if !ended && last_id == id {
+        return;
+    }
+    if ended && last_wanted.is_empty() {
+        return;
+    }
     let wanted = if ended {
         String::new()
     } else {
@@ -144,11 +154,6 @@ fn remember_resume(agent: &str, event: &Value) {
         let trust = crate::resume::Trust::from_settings(&resume_settings());
         crate::resume::command(agent, &argv, &id, cwd.as_deref(), &trust, &home).unwrap_or_default()
     };
-    // Hooks run on every prompt: the daemon is asked only when the answer changes.
-    let last = std::fs::read_to_string(&marker).unwrap_or_default();
-    if last == wanted {
-        return;
-    }
     let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
     let done = rt.block_on(async {
         let fut = async {
@@ -169,7 +174,7 @@ fn remember_resume(agent: &str, event: &Value) {
         tokio::time::timeout(std::time::Duration::from_secs(3), fut).await
     });
     if matches!(done, Ok(Ok(true))) {
-        let _ = std::fs::write(&marker, &wanted);
+        let _ = std::fs::write(&marker, format!("{id}\n{wanted}"));
     }
 }
 
@@ -214,10 +219,19 @@ fn process_info(pid: u32) -> Option<(u32, Vec<String>)> {
         let after = stat.rsplit_once(')')?.1;
         let ppid = after.split_whitespace().nth(1)?.parse().ok()?;
         let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-        let argv = raw.split(|b| *b == 0).filter(|a| !a.is_empty()).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+        // NUL after each argument; an empty argument (`--append-system-prompt ""`) stays.
+        let raw = raw.strip_suffix(&[0]).unwrap_or(&raw);
+        if raw.is_empty() {
+            return None; // A kernel thread, or a process that has exited.
+        }
+        let argv = raw.split(|b| *b == 0).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
         Some((ppid, argv))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        Some((macos::parent(pid)?, macos::argv(pid)?))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         // `ps` splits arguments on spaces: good enough for flags and their usual values.
         let out = std::process::Command::new("ps").args(["-o", "ppid=", "-o", "args=", "-p", &pid.to_string()]).output().ok()?;
@@ -226,6 +240,55 @@ fn process_info(pid: u32) -> Option<(u32, Vec<String>)> {
         let (ppid, args) = line.split_once(char::is_whitespace)?;
         Some((ppid.trim().parse().ok()?, args.split_whitespace().map(str::to_string).collect()))
     }
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    /// The parent of `pid`, from the kernel's BSD info.
+    pub fn parent(pid: u32) -> Option<u32> {
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        let n = unsafe {
+            libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDTBSDINFO, 0, &mut info as *mut _ as *mut libc::c_void, size)
+        };
+        (n == size).then_some(info.pbi_ppid)
+    }
+
+    /// `pid`'s arguments as the kernel holds them (`KERN_PROCARGS2`), each one whole: unlike
+    /// `ps`, a value with spaces stays one argument.
+    pub fn argv(pid: u32) -> Option<Vec<String>> {
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
+        let mut size: libc::size_t = 0;
+        let r = unsafe { libc::sysctl(mib.as_mut_ptr(), 3, std::ptr::null_mut(), &mut size, std::ptr::null_mut(), 0) };
+        if r != 0 || size < 4 {
+            return None;
+        }
+        let mut buf = vec![0u8; size];
+        let r = unsafe {
+            libc::sysctl(mib.as_mut_ptr(), 3, buf.as_mut_ptr() as *mut libc::c_void, &mut size, std::ptr::null_mut(), 0)
+        };
+        if r != 0 {
+            return None;
+        }
+        buf.truncate(size);
+        super::parse_procargs2(&buf)
+    }
+}
+
+/// The arguments in a `KERN_PROCARGS2` buffer: `argc`, the executable's path, padding, then
+/// `argc` NUL-terminated arguments.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn parse_procargs2(buf: &[u8]) -> Option<Vec<String>> {
+    let argc = i32::from_ne_bytes(buf.get(..4)?.try_into().ok()?);
+    if argc <= 0 {
+        return None;
+    }
+    let rest = &buf[4..];
+    let path_end = rest.iter().position(|b| *b == 0)?;
+    let args_start = path_end + rest[path_end..].iter().position(|b| *b != 0)?;
+    let argv: Vec<String> =
+        rest[args_start..].split(|b| *b == 0).take(argc as usize).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+    (argv.len() == argc as usize).then_some(argv)
 }
 
 /// Where each agent keeps its configuration.

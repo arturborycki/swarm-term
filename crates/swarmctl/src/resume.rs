@@ -150,9 +150,12 @@ impl Trust {
             Some(dirs) => {
                 let Some(cwd) = cwd else { return false };
                 dirs.iter().any(|d| {
-                    let d = match d.strip_prefix("~") {
-                        Some(rest) => format!("{home}{rest}"),
-                        None => d.clone(),
+                    let d = if d == "~" {
+                        home.to_string()
+                    } else if let Some(rest) = d.strip_prefix("~/") {
+                        format!("{home}/{rest}")
+                    } else {
+                        d.clone()
                     };
                     let d = d.trim_end_matches('/');
                     cwd == d || cwd.starts_with(&format!("{d}/"))
@@ -327,6 +330,27 @@ mod tests {
         let t = Trust::from_settings(&s);
         assert!(command("claude", &argv("claude"), ID, None, &t, "/h").is_none());
         assert!(command("codex", &argv("codex"), "abc", None, &t, "/h").is_some());
+    }
+
+    #[test]
+    fn a_tilde_is_home_only_on_its_own_or_before_a_slash() {
+        let mut s = BTreeMap::new();
+        s.insert("resume.trust.claude.dir".to_string(), serde_json::json!(["~", "~other/x"]));
+        let t = Trust::from_settings(&s);
+        assert!(command("claude", &argv("claude"), ID, Some("/h/anything"), &t, "/h").is_some());
+        // `~other` is someone else's home, not `/hother`.
+        let mut s = BTreeMap::new();
+        s.insert("resume.trust.claude.dir".to_string(), serde_json::json!("~other/x"));
+        let t = Trust::from_settings(&s);
+        assert!(command("claude", &argv("claude"), ID, Some("/hother/x"), &t, "/h").is_none());
+    }
+
+    #[test]
+    fn a_value_with_spaces_stays_one_word() {
+        let t = Trust::default();
+        let argv: Vec<String> = ["claude", "--append-system-prompt", "be brief", "--model", "opus"].map(String::from).to_vec();
+        let c = command("claude", &argv, ID, None, &t, "/h").unwrap();
+        assert_eq!(c, format!("claude --resume {ID} --append-system-prompt 'be brief' --model opus"));
     }
 
     #[test]

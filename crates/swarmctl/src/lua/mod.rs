@@ -498,31 +498,32 @@ impl Runtime {
             lua.create_function(move |lua, (key, action): (Value, Value)| {
                 let at = here(lua);
                 config_only(&st, "swarm.unbind")?;
-                let mut s = st.borrow_mut();
-                match key {
-                    Value::String(k) => {
-                        let spec = match config::parse_key(&k.to_string_lossy()) {
-                            Ok(spec) => spec,
-                            Err(e) => {
-                                s.config.error(&at, format!("swarm.unbind: {e}"));
-                                return Ok(());
-                            }
-                        };
-                        let action = match action {
-                            Value::Nil => None,
-                            Value::String(a) => Some(a.to_string_lossy()),
-                            other => {
-                                s.config.error(&at, format!("swarm.unbind: expected an action name, got {}", other.type_name()));
-                                return Ok(());
-                            }
-                        };
-                        s.config.unbind(spec, action, &at);
-                    }
-                    Value::Table(t) => match t.get::<Option<String>>("mode") {
-                        Ok(Some(m)) => s.config.remove_mode(&m),
-                        _ => s.config.error(&at, "swarm.unbind: expected a key, or a table with mode = \"name\""),
+                // Everything is read before borrowing the state: a table's metamethods could
+                // call back into swarm.*.
+                enum Unbind {
+                    Key(keyspec::KeySpec, Option<String>),
+                    Mode(String),
+                }
+                let what = match key {
+                    Value::String(k) => match config::parse_key(&k.to_string_lossy()) {
+                        Err(e) => Err(format!("swarm.unbind: {e}")),
+                        Ok(spec) => match action {
+                            Value::Nil => Ok(Unbind::Key(spec, None)),
+                            Value::String(a) => Ok(Unbind::Key(spec, Some(a.to_string_lossy()))),
+                            other => Err(format!("swarm.unbind: expected an action name, got {}", other.type_name())),
+                        },
                     },
-                    other => s.config.error(&at, format!("swarm.unbind: expected a string, got {}", other.type_name())),
+                    Value::Table(t) => match t.get::<Option<String>>("mode") {
+                        Ok(Some(m)) => Ok(Unbind::Mode(m)),
+                        _ => Err("swarm.unbind: expected a key, or a table with mode = \"name\"".to_string()),
+                    },
+                    other => Err(format!("swarm.unbind: expected a string, got {}", other.type_name())),
+                };
+                let mut s = st.borrow_mut();
+                match what {
+                    Ok(Unbind::Key(spec, action)) => s.config.unbind(spec, action, &at),
+                    Ok(Unbind::Mode(m)) => s.config.remove_mode(&m),
+                    Err(e) => s.config.error(&at, e),
                 }
                 Ok(())
             })?,
@@ -534,32 +535,36 @@ impl Runtime {
             lua.create_function(move |lua, (name, opts): (Value, Value)| {
                 let at = here(lua);
                 config_only(&st, "swarm.mode")?;
-                let mut s = st.borrow_mut();
                 let Value::String(name) = name else {
-                    s.config.error(&at, format!("swarm.mode: expected a mode name, got {}", name.type_name()));
+                    st.borrow_mut().config.error(&at, format!("swarm.mode: expected a mode name, got {}", name.type_name()));
                     return Ok(());
                 };
                 let name = name.to_string_lossy();
                 if !keyspec::valid_mode_name(&name) {
-                    s.config.error(&at, format!("swarm.mode: {name:?}: use lowercase letters, digits, _ and -"));
+                    st.borrow_mut().config.error(&at, format!("swarm.mode: {name:?}: use lowercase letters, digits, _ and -"));
                     return Ok(());
                 }
+                let mut unknown = Vec::new();
                 let exclusive = match opts {
                     Value::Nil => false,
                     Value::Table(t) => {
                         for pair in t.pairs::<String, Value>() {
                             let (k, _) = pair?;
                             if k != "exclusive" {
-                                s.config.warn(&at, format!("swarm.mode: unknown option {k:?}"));
+                                unknown.push(k);
                             }
                         }
                         t.get::<Option<bool>>("exclusive").ok().flatten().unwrap_or(false)
                     }
                     other => {
-                        s.config.error(&at, format!("swarm.mode: options must be a table, got {}", other.type_name()));
+                        st.borrow_mut().config.error(&at, format!("swarm.mode: options must be a table, got {}", other.type_name()));
                         return Ok(());
                     }
                 };
+                let mut s = st.borrow_mut();
+                for k in unknown {
+                    s.config.warn(&at, format!("swarm.mode: unknown option {k:?}"));
+                }
                 s.config.modes.entry(name).or_default().exclusive = exclusive;
                 Ok(())
             })?,
@@ -571,9 +576,8 @@ impl Runtime {
             lua.create_function(move |lua, def: Value| {
                 let at = here(lua);
                 config_only(&st, "swarm.action")?;
-                let mut s = st.borrow_mut();
                 let Value::Table(def) = def else {
-                    s.config.error(&at, format!("swarm.action: expected a table, got {}", def.type_name()));
+                    st.borrow_mut().config.error(&at, format!("swarm.action: expected a table, got {}", def.type_name()));
                     return Ok(());
                 };
                 let get_str = |k: &str| -> Result<Option<String>, String> {
@@ -584,7 +588,8 @@ impl Runtime {
                         Err(e) => Err(e.to_string()),
                     }
                 };
-                let res: Result<Action, String> = (|| {
+                // The state is borrowed only once the table is read (see swarm.unbind).
+                let res: Result<(Action, Function), String> = (|| {
                     let name = get_str("name")?.ok_or("swarm.action: name is required")?;
                     if name.contains('.') {
                         return Err(format!("swarm.action: {name:?}: custom action names have no dot (dotted names belong to the app)"));
@@ -635,8 +640,7 @@ impl Runtime {
                             return Err(format!("swarm.action: unknown field {k:?}"));
                         }
                     }
-                    s.action_fns.insert(name.clone(), run);
-                    Ok(Action {
+                    let action = Action {
                         name,
                         title,
                         description: get_str("description")?,
@@ -647,10 +651,15 @@ impl Runtime {
                         repeats,
                         hidden: false,
                         source: at.clone(),
-                    })
+                    };
+                    Ok((action, run))
                 })();
+                let mut s = st.borrow_mut();
                 match res {
-                    Ok(a) => s.config.define_action(a),
+                    Ok((a, run)) => {
+                        s.action_fns.insert(a.name.clone(), run);
+                        s.config.define_action(a);
+                    }
                     Err(e) => s.config.error(&at, e),
                 }
                 Ok(())
@@ -715,10 +724,10 @@ impl Runtime {
                     if st.borrow().phase == Phase::Config {
                         return Err(rt_err(format!("swarm.{fname} isn't available while init.lua loads")));
                     }
-                    if !(secs.is_finite() && secs >= 0.0) || (repeat && secs < 0.01) {
+                    if repeat && secs < 0.01 {
                         return Err(rt_err(format!("swarm.{fname}: bad interval {secs}")));
                     }
-                    let d = Duration::from_secs_f64(secs);
+                    let d = seconds(secs).map_err(|_| rt_err(format!("swarm.{fname}: bad interval {secs}")))?;
                     let mut s = st.borrow_mut();
                     let id = s.next_timer;
                     s.next_timer += 1;
@@ -749,10 +758,8 @@ impl Runtime {
         swarm.set(
             "sleep",
             lua.create_async_function(|_, secs: f64| async move {
-                if !(secs.is_finite() && secs >= 0.0) {
-                    return Err(rt_err(format!("swarm.sleep: bad duration {secs}")));
-                }
-                tokio::time::sleep(Duration::from_secs_f64(secs)).await;
+                let d = seconds(secs).map_err(|_| rt_err(format!("swarm.sleep: bad duration {secs}")))?;
+                tokio::time::sleep(d).await;
                 Ok(())
             })?,
         )?;
@@ -1152,7 +1159,7 @@ fn question(t: &Table, pick: bool) -> Result<ui::Question, String> {
     let title = s("title")?.ok_or("title is required")?;
     let timeout = match t.get::<Option<f64>>("timeout").map_err(|_| "timeout must be a number of seconds".to_string())? {
         None => ui::DEFAULT_TIMEOUT,
-        Some(secs) if secs.is_finite() && secs > 0.0 => Duration::from_secs_f64(secs).min(ui::MAX_TIMEOUT),
+        Some(secs) if secs > 0.0 => seconds(secs).map_err(|_| format!("bad timeout {secs}"))?.min(ui::MAX_TIMEOUT),
         Some(secs) => return Err(format!("bad timeout {secs}")),
     };
     let multiple = t.get::<Option<bool>>("multiple").map_err(|_| "multiple must be true or false".to_string())?.unwrap_or(false);
@@ -1183,6 +1190,9 @@ fn question(t: &Table, pick: bool) -> Result<ui::Question, String> {
             }
             items.push(item);
         }
+        if items.is_empty() {
+            return Err("items is empty: there's nothing to pick".into());
+        }
         if items.len() > ui::MAX_ITEMS {
             return Err(format!("at most {} items", ui::MAX_ITEMS));
         }
@@ -1191,6 +1201,17 @@ fn question(t: &Table, pick: bool) -> Result<ui::Question, String> {
         None
     };
     Ok(ui::Question { title, placeholder: s("placeholder")?, value: s("value")?, confirm: s("confirm")?, timeout, items, multiple })
+}
+
+/// The longest wait a timer or `swarm.sleep` takes: longer ones are cut to this.
+const MAX_WAIT: Duration = Duration::from_secs(366 * 24 * 3600);
+
+/// Seconds from Lua as a duration: not negative, NaN or infinite; at most [`MAX_WAIT`].
+fn seconds(secs: f64) -> Result<Duration, ()> {
+    if !(secs.is_finite() && secs >= 0.0) {
+        return Err(());
+    }
+    Ok(Duration::try_from_secs_f64(secs).unwrap_or(MAX_WAIT).min(MAX_WAIT))
 }
 
 fn config_only(st: &Shared, what: &str) -> mlua::Result<()> {

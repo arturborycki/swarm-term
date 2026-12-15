@@ -2019,8 +2019,11 @@ async fn do_cmd(
     let rt = lua::Runtime::new(Some(client), host.clone(), session)?;
     let cfg = rt.load_config(&lua::config_path()).await;
     let path = std::path::Path::new(&script);
-    let is_script = script.ends_with(".lua") || script.contains('/') || path.is_file();
-    if !is_script {
+    // An action defined in init.lua wins over a file of the same name in this folder.
+    let is_script = script.ends_with(".lua") || script.contains('/') || (!cfg.actions.contains_key(&script) && path.is_file());
+    if is_script {
+        rt.run_script(path, &args).await?;
+    } else {
         report_config_errors(&cfg);
         let Some(action) = cfg.actions.get(&script) else {
             return Err(Exit(2, format!("no action named {script:?} in {} (see swarmctl actions)", cfg.path)).into());
@@ -2029,9 +2032,8 @@ async fn do_cmd(
         if let Some(out) = rt.run_action(&script, args, "api").await? {
             print_json(&out)?;
         }
-        return Ok(0);
     }
-    rt.run_script(path, &args).await?;
+    // A script or an action that set handlers or timers keeps running until they're done.
     if let Some(code) = rt.stopped() {
         return Ok(code);
     }

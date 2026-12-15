@@ -41,20 +41,22 @@ pub const MAX_ITEMS: usize = 2000;
 /// Asks `q` where it can be asked, waiting at most its timeout.
 pub async fn ask(q: Question) -> Answer {
     let timeout = q.timeout;
-    let task = tokio::task::spawn_blocking(move || {
-        if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
-            ask_terminal(&q)
-        } else if cfg!(target_os = "macos") {
-            ask_dialog(&q)
-        } else {
-            Answer::None("unavailable")
-        }
-    });
-    match tokio::time::timeout(timeout, task).await {
-        Ok(Ok(a)) => a,
-        Ok(Err(_)) => Answer::None("cancelled"),
-        Err(_) => Answer::None("timeout"),
+    if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() {
+        let task = tokio::task::spawn_blocking(move || ask_terminal(&q));
+        return match tokio::time::timeout(timeout, task).await {
+            Ok(Ok(a)) => a,
+            Ok(Err(_)) => Answer::None("cancelled"),
+            Err(_) => {
+                eprintln!("\n(no answer: timed out)");
+                Answer::None("timeout")
+            }
+        };
     }
+    if cfg!(target_os = "macos") {
+        // A dialog that times out is closed: its osascript is killed when dropped.
+        return tokio::time::timeout(timeout, ask_dialog(&q)).await.unwrap_or(Answer::None("timeout"));
+    }
+    Answer::None("unavailable")
 }
 
 fn ask_terminal(q: &Question) -> Answer {
@@ -129,7 +131,7 @@ pub fn pick_from(items: &[Item], answer: &str, multiple: bool) -> Result<Vec<Str
 }
 
 /// A native dialog through AppleScript; the question goes in as arguments, never as code.
-fn ask_dialog(q: &Question) -> Answer {
+async fn ask_dialog(q: &Question) -> Answer {
     let (script, args): (&str, Vec<String>) = match &q.items {
         None => (
             r#"on run argv
@@ -157,7 +159,14 @@ end run"#,
             )
         }
     };
-    let out = std::process::Command::new("osascript").arg("-e").arg(script).args(&args).output();
+    let out = tokio::process::Command::new("osascript")
+        .arg("-e")
+        .arg(script)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await;
     let Ok(out) = out else { return Answer::None("unavailable") };
     if !out.status.success() {
         return Answer::None("cancelled");

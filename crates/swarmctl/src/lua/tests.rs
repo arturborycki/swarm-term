@@ -116,3 +116,24 @@ fn a_missing_file_is_fine() {
     assert!(!c.exists);
     assert!(c.diagnostics.is_empty());
 }
+
+#[test]
+fn a_table_that_calls_back_into_swarm_while_read_is_fine() {
+    // Reading `name` runs swarm.bind: the state mustn't be borrowed while the table is read.
+    let (_, c) = load(&[(
+        "init.lua",
+        r#"
+local def = setmetatable({ title = "T", run = function() end }, {
+  __index = function(_, k)
+    if k == "name" then swarm.bind("cmd+1", "pane.split") return "tricky" end
+  end,
+})
+swarm.action(def)
+swarm.mode("m", setmetatable({}, { __index = function() swarm.bind("cmd+2", "pane.split") return true end }))
+swarm.unbind(setmetatable({}, { __index = function() swarm.bind("cmd+3", "pane.split") return "m" end }))
+"#,
+    )]);
+    assert!(errors(&c).is_empty(), "{:?}", errors(&c));
+    assert!(c.actions.contains_key("tricky"));
+    assert_eq!(c.bindings.iter().map(|b| b.key.as_str()).collect::<Vec<_>>(), ["cmd+1", "cmd+2", "cmd+3"]);
+}

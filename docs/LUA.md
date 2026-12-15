@@ -101,8 +101,11 @@ swarmctl: no argument named "bogus"; the action takes file, ratio?
 ```
 
 `run` gets `ctx` (`session_id`, `host`, `origin`: `api` or `script`) and
-`args`. From the app, an action acts on the focused session. What it returns is printed as JSON. `swarm.run(name,
-args)` runs one action from another or from a script.
+`args`. From the app, an action acts on the focused session. What it returns is
+printed as JSON. `swarm.run(name, args)` runs one action from another or from a
+script. An action that calls `swarm.on` or sets a timer keeps running like a
+script (see Scripts). `swarmctl do name` runs the action even when a file
+called `name` is in the current folder; write `./name` for the file.
 
 ## Asking a question
 
@@ -123,8 +126,8 @@ swarm.action{
 text. `swarm.ui.pick{ title, items, multiple, … }` returns the chosen item's
 `id` (a list of ids with `multiple = true`). An item is a string or a table:
 `id` (required, unique), `title`, `subtitle`, `detail`, and with `multiple`,
-`selected`. At most 2,000 items. `timeout` is in seconds: 300 by default, at
-most 3,600.
+`selected`. At least one item and at most 2,000. `timeout` is in seconds: 300
+by default, at most 3,600; a dialog that times out is closed.
 
 Run from a terminal, the question is asked there. Run from the app (a key or
 the palette) on macOS, it's a dialog.
@@ -160,7 +163,9 @@ flags, `--add-dir`…) are kept; ones that pick a session or start a task
 `--print`, with a flag the rule doesn't know, or under something other than
 the session's shell (a sandbox, say) isn't resumed. A command you set
 yourself (`swarmctl on-reboot`, Run Again After Reboot) is never replaced, and
-the agent's command is cleared when its conversation ends.
+the agent's command is cleared when its conversation ends. The command is
+worked out once per conversation (hooks run on every prompt and tool call), so
+a change to these settings applies from the agent's next conversation.
 
 | Agent | Resumed with |
 |---|---|

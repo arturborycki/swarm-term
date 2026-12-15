@@ -158,3 +158,17 @@ fn events_say_which_conversation_to_resume() {
     assert_eq!(resume_info("codex", &e).map(|r| r.0), Some("t1".into()));
     assert_eq!(resume_info("codex", &serde_json::json!({"type": "agent-turn-complete"})), None);
 }
+
+#[test]
+fn kernel_argument_lists_keep_each_argument_whole() {
+    // argc, the executable's path, padding, then the arguments, then the environment.
+    let mut buf = 3i32.to_ne_bytes().to_vec();
+    buf.extend_from_slice(b"/usr/local/bin/claude\0\0\0\0");
+    buf.extend_from_slice(b"claude\0--append-system-prompt\0be brief\0HOME=/h\0");
+    assert_eq!(parse_procargs2(&buf).unwrap(), ["claude", "--append-system-prompt", "be brief"]);
+    let mut empty = 2i32.to_ne_bytes().to_vec();
+    empty.extend_from_slice(b"/bin/x\0x\0\0");
+    assert_eq!(parse_procargs2(&empty).unwrap(), ["x", ""], "an empty argument stays");
+    assert_eq!(parse_procargs2(&[1, 0]), None);
+    assert_eq!(parse_procargs2(&0i32.to_ne_bytes()), None);
+}
