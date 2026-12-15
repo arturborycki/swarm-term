@@ -13,8 +13,11 @@ use swarm_proto::{SearchOpts,
 use tokio::sync::mpsc;
 
 mod agents;
+#[cfg_attr(not(feature = "lua"), allow(dead_code))]
+mod cron;
 mod export;
 mod layout;
+mod mcp;
 mod resume;
 #[cfg(feature = "lua")]
 mod lua;
@@ -26,6 +29,13 @@ mod services {
         anyhow::bail!("this swarmctl was built without Lua")
     }
     pub async fn project_cmd(_: &super::ProjectCmd, _: bool) -> anyhow::Result<i32> {
+        anyhow::bail!("this swarmctl was built without Lua")
+    }
+    pub async fn guard_cmd(_: &super::GuardCmd, _: bool) -> anyhow::Result<i32> {
+        // Without Lua there are no guards: every command runs.
+        Ok(0)
+    }
+    pub fn pkg_cmd(_: &super::PkgCmd, _: bool) -> anyhow::Result<i32> {
         anyhow::bail!("this swarmctl was built without Lua")
     }
 }
@@ -301,6 +311,19 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ServiceCmd,
     },
+    /// Command guards (swarm.guard): what the shell asks before running a command line.
+    Guard {
+        #[command(subcommand)]
+        cmd: GuardCmd,
+    },
+    /// Shared Lua packages for swarm.require: add (and so trust) them from git.
+    Pkg {
+        #[command(subcommand)]
+        cmd: PkgCmd,
+    },
+    /// A Model Context Protocol server on standard input and output, so coding
+    /// agents can see and drive sessions and run your actions.
+    Mcp,
     /// A repository's own .swarm.lua: trust it so its actions load when you work there.
     Project {
         #[command(subcommand)]
@@ -376,6 +399,48 @@ enum ProjectCmd {
     /// Every trusted project file.
     #[command(alias = "ls")]
     List,
+}
+
+#[derive(Subcommand)]
+enum GuardCmd {
+    /// Shell code that checks each command line first: eval "$(swarmctl guard init zsh)".
+    Init { shell: String },
+    /// Check a command line: exit 0 runs it, 2 asks first, 3 stops it.
+    Check {
+        /// Where it runs (the current directory by default).
+        #[arg(long)]
+        cwd: Option<std::path::PathBuf>,
+        /// The session it runs in ($SWARM_SESSION_ID by default).
+        #[arg(long)]
+        session: Option<String>,
+        /// Ask on the terminal instead of exiting 2.
+        #[arg(long)]
+        ask: bool,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        line: Vec<String>,
+    },
+    /// The guards that apply here.
+    #[command(alias = "list")]
+    Ls { dir: Option<std::path::PathBuf> },
+}
+
+#[derive(Subcommand)]
+enum PkgCmd {
+    /// Clone a package and trust it at its current commit (github:owner/repo[@ref], or a git URL).
+    Add {
+        source: String,
+        /// Call it this instead of the repository's name.
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Take a package's (or every package's) latest commit.
+    Update { name: Option<String> },
+    /// Remove a package.
+    #[command(alias = "remove")]
+    Rm { name: String },
+    /// The packages.
+    #[command(alias = "list")]
+    Ls,
 }
 
 #[derive(Subcommand, Clone, Copy)]
@@ -559,6 +624,15 @@ async fn run(cli: Cli) -> Result<i32> {
     }
     if let Cmd::Service { cmd } = cmd {
         return services::service_cmd(&cli.host, cmd, cli.json).await;
+    }
+    if let Cmd::Guard { cmd } = &cmd {
+        return services::guard_cmd(cmd, cli.json).await;
+    }
+    if let Cmd::Pkg { cmd } = &cmd {
+        return services::pkg_cmd(cmd, cli.json);
+    }
+    if let Cmd::Mcp = &cmd {
+        return mcp::serve().await;
     }
     if let Cmd::Project { cmd } = &cmd {
         return services::project_cmd(cmd, cli.json).await;
@@ -941,7 +1015,7 @@ async fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         // Handled before connecting.
-        Cmd::Agents { .. } | Cmd::AgentHook { .. } | Cmd::Up { .. } | Cmd::Do { .. } | Cmd::Config { .. } | Cmd::Actions | Cmd::Service { .. } | Cmd::Project { .. } => Ok(0),
+        Cmd::Agents { .. } | Cmd::AgentHook { .. } | Cmd::Up { .. } | Cmd::Do { .. } | Cmd::Config { .. } | Cmd::Actions | Cmd::Service { .. } | Cmd::Project { .. } | Cmd::Guard { .. } | Cmd::Pkg { .. } | Cmd::Mcp => Ok(0),
         Cmd::Daemon { cmd } => match cmd {
             DaemonCmd::Status | DaemonCmd::Start => {
                 client.ping().await?;
@@ -1334,7 +1408,7 @@ async fn target(client: &Client, session: Option<String>, remote: bool) -> Resul
     }
 }
 
-fn print_json<T: serde::Serialize>(value: &T) -> Result<()> {
+pub(crate) fn print_json<T: serde::Serialize>(value: &T) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
 }

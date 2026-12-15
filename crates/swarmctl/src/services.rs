@@ -21,7 +21,7 @@ use swarm_client::Client;
 use swarm_proto::{CreateOpts, SessionInfo, Size};
 
 use crate::lua::{self, config::Service, project};
-use crate::{connect, print_json, Exit, ProjectCmd, ServiceCmd};
+use crate::{connect, print_json, Exit, GuardCmd, PkgCmd, ProjectCmd, ServiceCmd};
 
 /// The metadata key that marks a service's session.
 pub const META_SERVICE: &str = "service";
@@ -358,5 +358,88 @@ pub async fn project_cmd(cmd: &ProjectCmd, json: bool) -> Result<i32> {
             }
             Ok(0)
         }
+    }
+}
+
+/// `swarmctl guard …`: command guards from init.lua and the project's .swarm.lua.
+pub async fn guard_cmd(cmd: &GuardCmd, json: bool) -> Result<i32> {
+    use lua::guards::Verdict;
+    match cmd {
+        GuardCmd::Init { shell } => {
+            let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "swarmctl".into());
+            let Some(code) = lua::guards::shell_init(shell, &exe) else { bail!("no guard setup for {shell:?}: zsh, bash or fish") };
+            print!("{code}");
+            Ok(0)
+        }
+        GuardCmd::Ls { dir } => {
+            let dir = dir.clone().or_else(|| std::env::current_dir().ok()).unwrap_or_default();
+            let rt = lua::Runtime::new(None, None, None)?;
+            rt.load_config(&lua::config_path()).await;
+            let cfg = rt.load_project(&dir).await;
+            if json {
+                print_json(&cfg.guards)?;
+                return Ok(0);
+            }
+            if cfg.guards.is_empty() {
+                println!("no guards (swarm.guard in {})", cfg.path);
+            }
+            for g in &cfg.guards {
+                let action = serde_json::to_value(g.action).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+                println!("{action}\t{}\t{}", g.pattern, g.source);
+            }
+            Ok(0)
+        }
+        GuardCmd::Check { cwd, session, ask, line } => {
+            let line = line.join(" ");
+            let cwd = cwd.clone().or_else(|| std::env::current_dir().ok()).unwrap_or_default();
+            let rt = lua::Runtime::new(None, None, None)?;
+            let cfg = rt.load_config(&lua::config_path()).await;
+            if cfg.guards.is_empty() && crate::lua::project::find(&cwd).is_none() {
+                return Ok(0);
+            }
+            rt.load_project(&cwd).await;
+            let session = session.clone().or_else(|| std::env::var("SWARM_SESSION_ID").ok());
+            let d = rt.check_command(&line, &cwd.display().to_string(), session.as_deref()).await;
+            if json {
+                print_json(&d)?;
+            } else {
+                for m in &d.messages {
+                    eprintln!("swarm: {m}");
+                }
+            }
+            Ok(match d.verdict {
+                Verdict::Allow | Verdict::Warn => 0,
+                Verdict::Deny => 3,
+                Verdict::Confirm if *ask => {
+                    if confirm_on_tty("Run it anyway? [y/N] ") {
+                        0
+                    } else {
+                        3
+                    }
+                }
+                Verdict::Confirm => 2,
+            })
+        }
+    }
+}
+
+fn confirm_on_tty(question: &str) -> bool {
+    use std::io::{BufRead, Write};
+    let Ok(tty) = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty") else { return false };
+    let mut w = &tty;
+    let _ = write!(w, "{question}");
+    let _ = w.flush();
+    let mut answer = String::new();
+    let _ = std::io::BufReader::new(&tty).read_line(&mut answer);
+    matches!(answer.trim(), "y" | "Y" | "yes")
+}
+
+/// `swarmctl pkg …`.
+pub fn pkg_cmd(cmd: &PkgCmd, json: bool) -> Result<i32> {
+    match cmd {
+        PkgCmd::Add { source, name } => lua::packages::pkg_cmd("add", Some(source), name.as_deref(), json),
+        PkgCmd::Update { name } => lua::packages::pkg_cmd("update", name.as_deref(), None, json),
+        PkgCmd::Rm { name } => lua::packages::pkg_cmd("rm", Some(name), None, json),
+        PkgCmd::Ls => lua::packages::pkg_cmd("ls", None, None, json),
     }
 }

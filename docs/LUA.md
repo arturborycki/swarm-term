@@ -288,11 +288,44 @@ waits for a match and returns the `output` event, or nil and `"timeout"`. It
 looks at the screen first, so something already shown counts, unless
 `screen = false`.
 
+### Watching files
+
+```lua
+swarm.watch_files({ "src/**/*.rs", "Cargo.toml" }, function(ctx, ev)
+  swarm.badge{ session = "tests", text = "running" }
+  swarm.send{ session = "tests", text = "cargo test", enter = true }
+end)
+```
+
+`swarm.watch_files(globs, fn[, opts])` calls `fn(ctx, ev)` when files that
+match change: once per batch, so saving ten files is one call. `ev.files`
+lists them relative to the folder, `ev.paths` in full. Globs are relative to
+`opts.cwd`, else the session's folder, else the current one. `opts`:
+`debounce` (seconds to gather a batch, 0.2 by default), `ignore` (globs;
+`.git`, `target`, `node_modules` and `*.swp` by default, `false` for none),
+`once`. It returns an id for `swarm.off(id)`.
+
 ### Timers
 
 `swarm.after(seconds, fn)` and `swarm.every(seconds, fn)` return an id for
 `swarm.cancel(id)`; `swarm.active(id)` says whether it's still set. Their
 function gets `ctx`. `swarm.sleep(seconds)` waits without blocking other work.
+
+`swarm.cron(schedule, fn)` runs `fn` on a cron schedule in local time: five
+fields (minute, hour, day of the month, month, day of the week; `*`, lists,
+ranges, `/` steps and names like `mon-fri` or `jan`), or `@hourly`, `@daily`,
+`@weekly`, `@monthly`, `@yearly`. It returns a timer id. In a service it keeps
+running: a morning `git pull` across repositories is
+
+```lua
+-- ~/.config/swarm/scripts/morning.lua, run with swarmctl service start morning …
+swarm.cron("0 9 * * mon-fri", function()
+  for _, repo in ipairs({ "~/src/api", "~/src/web" }) do swarm.exec({ "git", "pull", "--ff-only" }, { cwd = repo }) end
+  swarm.notify{ title = "Pulled", body = "api and web are up to date" }
+end)
+```
+
+`swarm.cron_next(schedule)` is when it next runs (Unix seconds).
 
 ## Running commands
 
@@ -477,6 +510,38 @@ Codex.
 The `agent` event fires on each change, so `swarm.on("agent", …)` follows
 every agent on the machine.
 
+### Pipelines
+
+```lua
+local r, err = swarm.agent.pipeline({
+  { name = "plan", prompt = "Plan how to split the parser into modules. Reply with the plan only." },
+  { -- a list runs at once
+    { name = "lexer", worktree = true, prompt = function(plan) return "Do the lexer part of this plan:\n" .. plan.reply end },
+    { name = "ast",   worktree = true, prompt = function(plan) return "Do the AST part of this plan:\n" .. plan.reply end },
+  },
+  { name = "review", prompt = function(done) return "Review branches " .. done[1].branch .. " and " .. done[2].branch end },
+}, { cwd = "~/src/parser", approve = { "permission to use Read", "permission to use Grep" }, timeout = 3600 })
+```
+
+| Call | Does |
+|---|---|
+| `swarm.agent.run{ …start's options, approve, timeout, … }` | start one agent and wait until it's done; returns a result |
+| `swarm.agent.parallel({ def, … }, opts)` | start several at once (`worktree = true` gives each its own) and wait for all; returns the results in order |
+| `swarm.agent.pipeline(steps, opts)` | run steps in order: a step is an agent's table or a list of them run at once. A `prompt` can be a function of the previous step's result (or results). Stops at the first step that fails unless `keep_going`, returning what it has and why. |
+| `swarm.agent.drive(sessions, opts)` | wait on agents already started |
+
+A result has `name`, `session`, `state` (`done`, `error`, `timeout`), `ok`,
+`reply`, `worktree` and `branch`. Options (for the whole pipeline, or one step):
+
+- `approve`: answer permission prompts. `true` approves all of them, a list of
+  Lua patterns those whose message matches, a function `(ev, session)` decides.
+  Otherwise the user is notified (`notify = false` to skip) or `on_waiting(ev,
+  session)` is called. `max_approvals` caps how many.
+- `timeout`: seconds for the step. An agent still working then is
+  interrupted (Escape; `interrupt = false` leaves it) and reported as `timeout`.
+- `on_done(result)`, and `on_step(i, result)` for a pipeline.
+- `agent`, `cwd`, `args` as defaults for every step.
+
 ## Notifications and HTTP
 
 ```lua
@@ -537,7 +602,7 @@ work in that project:
 -- .swarm.lua at the top of the repository
 swarm.action{ name = "test", title = "Run the tests",
   run = function(ctx) swarm.new{ name = "tests", run = "cargo test" } end }
-swarm.action{ name = "dev", run = function() swarm.up("app-dev") end }
+swarm.action{ name = "dev", title = "Start the dev layout", run = function() swarm.up("app-dev") end }
 ```
 
 It only loads once you trust it, since it runs code on your machine:
@@ -552,3 +617,123 @@ swarmctl project list
 Trust is kept per file with a hash of its contents: a changed file is not
 loaded until you trust it again. A project file can't bind keys, define modes
 or change settings; those stay in init.lua.
+
+## Command guards
+
+```lua
+-- init.lua (or a trusted .swarm.lua)
+swarm.guard{ pattern = [[\brm\s+-rf\s+/(\s|$)]], action = "deny", message = "not the whole disk" }
+swarm.guard{ pattern = [[git push .*(--force|-f\b)]] }                       -- asks first
+swarm.guard{ text = "kubectl", when = function(cmd, ctx)
+  if cmd:find("prod") then return "kubectl against prod" end                  -- the reason shown
+end }
+swarm.guard{ text = "terraform apply", dir = "~/src/infra", message = "did you plan?" }
+```
+
+```
+# ~/.zshrc (or ~/.bashrc, bash 4 or later; or config.fish with `| source`)
+eval "$(swarmctl guard init zsh)"
+```
+
+Before the shell runs a command line, it asks `swarmctl guard check`. A guard
+matches by `pattern` (a regular expression) or `text`, optionally only under
+`dir` (a folder or a list), and only if `when(cmd, ctx)` returns true or a
+message (`ctx` has `cwd`, `session_id`, `match`). `action`:
+`confirm` (the default: "Run it anyway? [y/N]"), `deny`, or `warn` (prints the
+message and runs it). In zsh and fish a stopped line stays in the editor; in
+bash it goes to the history.
+
+`swarmctl guard check -- <line>` exits 0 (run it), 2 (ask) or 3 (don't), with
+the reasons on standard error (`--json` for both, `--ask` to ask on the
+terminal itself). `swarmctl guard ls` lists the guards that apply here. Guards
+are a seatbelt for slips, not a sandbox: a script can always run what it likes.
+
+## Packages
+
+```
+swarmctl pkg add github:someone/swarm-k8s      # or @v1.2, gitlab:…, codeberg:…, a git URL
+swarmctl pkg ls
+swarmctl pkg update [name]
+swarmctl pkg rm k8s
+```
+
+```lua
+local k8s = swarm.require("k8s")              -- the package's init.lua
+local prompt = swarm.require("k8s/prompt")    -- prompt.lua (or prompt/init.lua) in it
+```
+
+`pkg add` clones the repository into Swarm's state folder and lists its Lua
+files: read them, since adding a package is trusting it. A `swarm-` prefix is
+dropped from the name (`--name` picks another). `swarm.require` loads a
+package only at the commit you added or last updated to, so a changed
+checkout is refused until `swarmctl pkg update` takes it. A module is loaded
+once per script and gets its name as `...`.
+
+## Coding agents through MCP
+
+`swarmctl mcp` is a Model Context Protocol server, so Claude Code, Codex and
+other agents can use Swarm:
+
+```
+claude mcp add swarm -- swarmctl mcp
+codex mcp add swarm -- swarmctl mcp
+```
+
+| Tool | Does |
+|---|---|
+| `list_sessions` | sessions, with their folder, state and agent |
+| `read_screen` | what a session shows |
+| `send_text`, `send_keys` | type into a session, press keys |
+| `start_session` | a new tab, optionally running a command |
+| `run_command` | run a command in a tab of its own, wait, and return its exit code and output |
+| `wait_for_output` | wait for a line in a session |
+| `search_output` | search every session's scrollback |
+| `list_actions`, `run_action` | your init.lua and project actions |
+| `list_agents`, `agent_reply` | the other agents and their last replies |
+| `notify` | notify you |
+
+Each tool runs as `swarmctl do` would, as you, so an agent that can call them
+can do what your scripts can.
+
+## Status segments
+
+```lua
+-- init.lua
+swarm.segment{ name = "git", label = "", align = "left" }
+swarm.segment{ name = "ci" }
+
+-- a service that keeps them current
+swarm.segment_every("git", 5, function(s)
+  local r = swarm.exec({ "git", "branch", "--show-current" }, { cwd = s.cwd })
+  return r.ok and r.stdout:gsub("%s+$", "") or nil
+end)
+swarm.segment{ session = "api", name = "ci", text = "passing" }
+```
+
+The app shows a session's segments in its pane header, after its name and
+badge: left-aligned ones first, then the rest, each in the order init.lua
+declares them (with `label` in front). In a script, `swarm.segment{ name, text,
+session }` (or `swarm.segment(name, text[, session])`) sets one and a nil text
+clears it; it is session metadata (`segment.<name>`), so a segment set
+without declaring it shows too. `swarm.segment_every(name, seconds, fn)` sets
+it on each running session to `fn(session)` every so often, only when it
+changes, and returns a timer id.
+
+## Links in output
+
+```lua
+-- init.lua
+swarm.link{ pattern = [[#(\d+)]], url = "https://github.com/me/app/issues/$1" }
+swarm.link{ pattern = [[(?:--> )?([\w./-]+\.rs):(\d+):(\d+)]] }          -- opens the file at line and column
+swarm.link{ pattern = [[\b[A-Z]+-\d+\b]], action = "open_ticket" }        -- runs an action
+```
+
+Text in a terminal that matches a rule becomes a link, opened the way the
+app opens URLs. `url` is opened with `$0`…`$9` replaced by the
+match and its groups; it must start with `https://` or `http://`. With
+`action`, the action runs with `{ match = …, groups = { ["0"] = …, … } }` as
+its arguments and `ctx.origin` `link`. With neither, `$1` (or the whole match)
+is a file, relative to the session's folder, opened in your editor at line
+`$2` and column `$3`. Rules are matched in order, one terminal row at a
+time; the app's own URL and file detection still apply elsewhere. Links
+come from init.lua only.

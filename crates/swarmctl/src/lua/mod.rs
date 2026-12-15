@@ -8,6 +8,9 @@ pub mod config;
 mod events;
 mod exec;
 mod extras;
+mod files;
+pub mod guards;
+pub mod packages;
 pub mod keyspec;
 pub mod project;
 mod sessions;
@@ -60,7 +63,16 @@ struct Timer {
     id: u64,
     due: Instant,
     every: Option<Duration>,
+    /// A `swarm.cron` timer: due again at the schedule's next minute.
+    cron: Option<crate::cron::Schedule>,
     f: Function,
+}
+
+/// How long until `schedule` next matches.
+fn until_next(schedule: &crate::cron::Schedule) -> Option<Duration> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?;
+    let next = schedule.next_after(now.as_secs() as i64)?;
+    Some(Duration::from_secs(next as u64).saturating_sub(now))
 }
 
 /// A daemon that Lua calls go to: this machine's (or `--host`'s), or another
@@ -134,6 +146,10 @@ pub(crate) struct State {
     triggers: triggers::Set,
     /// The functions of the triggers that have one, and whether they run once.
     trigger_fns: HashMap<u64, (Function, bool)>,
+    /// `swarm.watch_files` watchers, by the id their events carry.
+    file_watches: HashMap<u64, notify::RecommendedWatcher>,
+    /// `swarm.guard` rules, for `swarmctl guard check`.
+    guards: Vec<guards::Guard>,
     next_trigger: u64,
     /// While a project's `.swarm.lua` loads: its path. It adds actions, not keys or settings.
     project: Option<String>,
@@ -377,6 +393,8 @@ impl Runtime {
             next_exec: 1,
             triggers: Arc::new(std::sync::Mutex::new(Vec::new())),
             trigger_fns: HashMap::new(),
+            file_watches: HashMap::new(),
+            guards: Vec::new(),
             next_trigger: 1,
             watch_add: None,
             project: None,
@@ -398,6 +416,7 @@ impl Runtime {
             let mut st = self.state.borrow_mut();
             st.phase = Phase::Config;
             st.config = Config { path: path.display().to_string(), ..Config::default() };
+            st.guards.clear();
         }
         match std::fs::read_to_string(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -417,6 +436,7 @@ impl Runtime {
                     let diags = std::mem::take(&mut st.config.diagnostics);
                     st.config = Config { path: path.display().to_string(), exists: true, diagnostics: diags, ..Config::default() };
                     st.action_fns.clear();
+                    st.guards.clear();
                 }
             }
         }
@@ -687,6 +707,15 @@ impl Runtime {
                     return true;
                 }
                 out.push((t.id, t.f.clone()));
+                if let Some(c) = &t.cron {
+                    return match until_next(c) {
+                        Some(d) => {
+                            t.due = now + d.max(Duration::from_secs(1));
+                            true
+                        }
+                        None => false,
+                    };
+                }
                 match t.every {
                     Some(every) => {
                         t.due = now + every;
@@ -721,12 +750,13 @@ impl Runtime {
             .map(|(_, f)| f.clone())
             .collect();
         // An output match also goes to its trigger's own function.
-        if ev.kind == "output" {
+        if ev.kind == "output" || ev.kind == "files" {
             if let Some(id) = ev.fields.get("trigger").and_then(|t| t.as_u64()) {
                 let mut s = self.state.borrow_mut();
                 if let Some((f, once)) = s.trigger_fns.get(&id).cloned() {
                     if once {
                         s.trigger_fns.remove(&id);
+                        s.file_watches.remove(&id);
                         s.triggers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|t| t.id != id);
                     }
                     handlers.insert(0, f);
@@ -1115,11 +1145,36 @@ impl Runtime {
                     }
                     let id = s.next_timer;
                     s.next_timer += 1;
-                    s.timers.push(Timer { id, due: Instant::now() + d, every: repeat.then_some(d), f });
+                    s.timers.push(Timer { id, due: Instant::now() + d, every: repeat.then_some(d), cron: None, f });
                     Ok(id)
                 })?,
             )?;
         }
+
+        let st = self.state.clone();
+        swarm.set(
+            "cron",
+            lua.create_function(move |_, (spec, f): (String, Function)| {
+                if st.borrow().phase == Phase::Config {
+                    return Err(rt_err("swarm.cron isn't available while init.lua loads (use it in a script or a service)"));
+                }
+                let schedule = crate::cron::Schedule::parse(&spec).map_err(|e| rt_err(format!("swarm.cron: {e}")))?;
+                let d = until_next(&schedule).ok_or_else(|| rt_err(format!("swarm.cron: {spec:?} never comes")))?;
+                let mut s = st.borrow_mut();
+                let id = s.next_timer;
+                s.next_timer += 1;
+                s.timers.push(Timer { id, due: Instant::now() + d, every: None, cron: Some(schedule), f });
+                Ok(id)
+            })?,
+        )?;
+        swarm.set(
+            "cron_next",
+            lua.create_function(move |_, spec: String| {
+                let schedule = crate::cron::Schedule::parse(&spec).map_err(|e| rt_err(format!("swarm.cron_next: {e}")))?;
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+                Ok(schedule.next_after(now))
+            })?,
+        )?;
 
         let st = self.state.clone();
         swarm.set(
@@ -1474,6 +1529,8 @@ impl Runtime {
         raw.set("app_actions", config::APP_ACTIONS.to_vec())?;
 
         extras::install(lua, &raw, &self.state)?;
+        guards::install(lua, &raw, &self.state)?;
+        packages::install(lua, &raw, &self.state)?;
 
         lua.globals().set("swarm", swarm)?;
         lua.load(PRELUDE).set_name("=swarm").call::<()>(raw.clone())?;

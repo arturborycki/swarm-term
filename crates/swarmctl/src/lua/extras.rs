@@ -2,14 +2,15 @@
 //! notifications and HTTP, services, search and broadcast, badges. The Rust
 //! side is in `raw`; the Lua prelude at the end builds the `swarm.*` API on it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use mlua::{Lua, MultiValue, Table, Value};
+use mlua::{Function, Lua, MultiValue, Table, Value};
 use tokio::io::AsyncWriteExt;
 
 use super::config::{self, Service};
+use super::{exec, files};
 use super::triggers::{self, Trigger};
 use super::{event_table, ext, from_lua, here, rt_err, seconds, to_lua, wait, Phase, Shared};
 
@@ -76,6 +77,7 @@ fn add_trigger(st: &Shared, t: TriggerOpts) -> u64 {
 fn remove_trigger(st: &Shared, id: u64) -> bool {
     let mut s = st.borrow_mut();
     let had = s.trigger_fns.remove(&id).is_some();
+    s.file_watches.remove(&id);
     let mut set = s.triggers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let before = set.len();
     set.retain(|t| t.id != id);
@@ -362,7 +364,67 @@ fn declare_service(lua: &Lua, st: &Shared, def: Table) -> mlua::Result<()> {
     Ok(())
 }
 
+/// `swarm.segment{ name, label, align }` while init.lua loads.
+fn declare_segment(lua: &Lua, st: &Shared, def: Table) -> mlua::Result<()> {
+    let at = here(lua);
+    let res = (|| -> Result<config::Segment, String> {
+        let s = |k: &str| def.get::<Option<String>>(k).map_err(|_| format!("swarm.segment: {k} must be text"));
+        let name = s("name")?.ok_or("swarm.segment: name is required")?;
+        if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') || name.is_empty() {
+            return Err(format!("swarm.segment: name {name:?}: letters, digits, - and _"));
+        }
+        let align = s("align")?.unwrap_or_else(|| "right".into());
+        if align != "left" && align != "right" {
+            return Err(format!("swarm.segment: align {align:?}: left or right"));
+        }
+        Ok(config::Segment { name, label: s("label")?, align, source: at.clone() })
+    })();
+    let mut s = st.borrow_mut();
+    match res {
+        Ok(seg) => {
+            if let Some(old) = s.config.segments.iter_mut().find(|x| x.name == seg.name) {
+                *old = seg;
+            } else {
+                s.config.segments.push(seg);
+            }
+        }
+        Err(e) => s.config.error(&at, e),
+    }
+    Ok(())
+}
+
+/// `swarm.link{ pattern, open, target }` while init.lua (or a project file) loads.
+fn declare_link(lua: &Lua, st: &Shared, def: Table) -> mlua::Result<()> {
+    let at = here(lua);
+    let res = (|| -> Result<config::Link, String> {
+        let s = |k: &str| def.get::<Option<String>>(k).map_err(|_| format!("swarm.link: {k} must be text"));
+        let pattern = s("pattern")?.ok_or("swarm.link: pattern is required")?;
+        regex::Regex::new(&pattern).map_err(|e| format!("swarm.link: pattern {pattern:?}: {e}"))?;
+        let (open, target) = match (s("url")?, s("action")?, s("open")?.as_deref()) {
+            (Some(u), None, None | Some("url")) => ("url".to_string(), Some(u)),
+            (None, Some(a), None | Some("action")) => ("action".to_string(), Some(a)),
+            (None, None, None | Some("file")) => ("file".to_string(), None),
+            _ => return Err("swarm.link: give url = …, action = …, or neither (open the file the match names)".into()),
+        };
+        if open == "url" && !target.as_deref().is_some_and(|u| u.starts_with("https://") || u.starts_with("http://")) {
+            return Err("swarm.link: url must start with https:// or http:// ($0, $1… are the match)".into());
+        }
+        Ok(config::Link { pattern, open, target, source: at.clone() })
+    })();
+    match res {
+        Ok(l) => st.borrow_mut().config.links.push(l),
+        Err(e) => st.borrow_mut().config.error(&at, e),
+    }
+    Ok(())
+}
+
 pub fn install(lua: &Lua, raw: &Table, st0: &Shared) -> mlua::Result<()> {
+    let st = st0.clone();
+    raw.set("declare_segment", lua.create_function(move |lua, def: Table| declare_segment(lua, &st, def))?)?;
+    let st = st0.clone();
+    raw.set("declare_link", lua.create_function(move |lua, def: Table| declare_link(lua, &st, def))?)?;
+    let st = st0.clone();
+    raw.set("loading", lua.create_function(move |_, ()| Ok(st.borrow().phase == Phase::Config))?)?;
     let st = st0.clone();
     raw.set(
         "on_output",
@@ -385,6 +447,51 @@ pub fn install(lua: &Lua, raw: &Table, st0: &Shared) -> mlua::Result<()> {
                 st.borrow_mut().trigger_fns.insert(id, (f, once));
                 Ok(Value::Integer(id as i64))
             }
+        })?,
+    )?;
+    let st = st0.clone();
+    raw.set(
+        "watch_files",
+        lua.create_function(move |lua, (globs, f, opts): (Value, Function, Table)| {
+            if st.borrow().phase == Phase::Config {
+                let at = here(lua);
+                st.borrow_mut().config.warn(&at, "swarm.watch_files: watches belong in scripts run with swarmctl do, not init.lua");
+                return Ok(Value::Nil);
+            }
+            let globs: Vec<String> = match globs {
+                Value::String(s) => vec![s.to_string_lossy()],
+                Value::Table(t) => t.sequence_values::<String>().collect::<mlua::Result<_>>()?,
+                other => return Err(rt_err(format!("swarm.watch_files: expected a glob or a list of globs, got {}", other.type_name()))),
+            };
+            if globs.is_empty() {
+                return Err(rt_err("swarm.watch_files: no globs"));
+            }
+            let root: String = opts.get::<Option<String>>("cwd")?.ok_or_else(|| rt_err("swarm.watch_files: no directory"))?;
+            let ignore: Vec<String> = match opts.get::<Value>("ignore")? {
+                Value::Nil => files::DEFAULT_IGNORE.iter().map(|s| s.to_string()).collect(),
+                Value::Boolean(false) => Vec::new(),
+                Value::String(s) => vec![s.to_string_lossy()],
+                Value::Table(t) => t.sequence_values::<String>().collect::<mlua::Result<_>>()?,
+                other => return Err(rt_err(format!("swarm.watch_files: ignore is a glob, a list or false, got {}", other.type_name()))),
+            };
+            let debounce = match opts.get::<Option<f64>>("debounce")? {
+                Some(d) => seconds(d).map_err(|_| rt_err(format!("swarm.watch_files: bad debounce {d}")))?,
+                None => Duration::from_millis(200),
+            };
+            let once = opts.get::<Option<bool>>("once")?.unwrap_or(false);
+            let id = {
+                let mut s = st.borrow_mut();
+                let id = s.next_trigger;
+                s.next_trigger += 1;
+                id
+            };
+            let root = PathBuf::from(exec::expand_home(&root));
+            let tx = st.borrow().tx.clone();
+            let w = files::start(files::Spec { id, root, globs, ignore, debounce }, tx).map_err(|e| rt_err(format!("swarm.watch_files: {e}")))?;
+            let mut s = st.borrow_mut();
+            s.file_watches.insert(id, w);
+            s.trigger_fns.insert(id, (f, once));
+            Ok(Value::Integer(id as i64))
         })?,
     )?;
     let st = st0.clone();
@@ -507,6 +614,16 @@ swarm.notify = wrap("swarm.notify", raw.notify)
 swarm.service = raw.service
 swarm.services = raw.services
 swarm.search = wrap("swarm.search", raw.search)
+
+-- Globs are relative to opts.cwd, the session's directory, or the current one.
+swarm.watch_files = wrap("swarm.watch_files", function(globs, fn, opts)
+  opts = opts or {}
+  if not opts.cwd then
+    local ok, here = pcall(swarm.session)
+    opts.cwd = (ok and here and here.cwd) or os.getenv("PWD")
+  end
+  return raw.watch_files(globs, fn, opts)
+end)
 
 -- Shell quoting for a command line typed into a session.
 local function q(s)
@@ -703,12 +820,187 @@ for _, k in ipairs({ "badge", "broadcast", "find" }) do
   swarm[k] = wrap("swarm." .. k, swarm[k])
 end
 
--- Hosts get badges and broadcast too.
+-- ---- Guards, packages, links and segments ----
+swarm.guard = raw.guard
+swarm.require = wrap("swarm.require", raw.require)
+swarm.link = raw.declare_link
+
+-- In init.lua: declares a segment the app shows. In a script: sets its text.
+local function segment(api)
+  return function(o, text, session)
+    if raw.loading() then return raw.declare_segment(o) end
+    if type(o) == "string" then o = { name = o, text = text, session = session } end
+    if not o.name then error("swarm.segment: name is required", 2) end
+    if not tostring(o.name):match("^[%w_%-]+$") then error("swarm.segment: name " .. tostring(o.name) .. ": letters, digits, - and _", 2) end
+    local set = { ["segment." .. o.name] = o.text and tostring(o.text) or false }
+    return api.meta{ session = o.session, set = set }
+  end
+end
+swarm.segment = segment(swarm)
+
+-- Every `seconds`, sets segment `name` on each session to fn(session) (nil clears).
+function swarm.segment_every(name, seconds, fn, opts)
+  opts = opts or {}
+  local last = {}
+  local function tick()
+    for _, s in ipairs(swarm.sessions()) do
+      if s.state == "running" and (not opts.filter or opts.filter(s)) then
+        local ok, text = pcall(fn, s)
+        if not ok then swarm.log("warn", "segment " .. name .. ": " .. tostring(text)) text = nil end
+        local key = text == nil and "\0" or tostring(text)
+        if last[s.id] ~= key then
+          last[s.id] = key
+          pcall(swarm.segment, { name = name, text = text and tostring(text) or false, session = s.id })
+        end
+      end
+    end
+  end
+  tick()
+  return swarm.every(seconds, tick)
+end
+
+-- ---- Agent pipelines ----
+local yes_keys = { claude = { "enter" }, codex = { "y" } }
+local finished = { done = true, error = true }
+
+local function approves(rule, ev, s)
+  if rule == true then return true end
+  if type(rule) == "function" then return rule(ev, s) and true or false end
+  if type(rule) == "table" then
+    local msg = ev.msg or ""
+    for _, pat in ipairs(rule) do
+      if msg:find(pat) then return true end
+    end
+  end
+  return false
+end
+
+-- Waits until every agent in `list` (sessions or ids) is done or failed.
+function agent.drive(list, o)
+  o = o or {}
+  local pending, order, results = {}, {}, {}
+  for _, x in ipairs(list) do
+    local s = swarm.session(type(x) == "table" and x.id or x)
+    if not s then error("swarm.agent.drive: no session " .. tostring(type(x) == "table" and x.id or x), 2) end
+    pending[s.id] = s
+    table.insert(order, s.id)
+  end
+  local approvals = 0
+  local function finish(id, state)
+    local s = pending[id]
+    pending[id] = nil
+    local reply = agent.last_reply(id)
+    results[id] = { session = s, name = s.name, state = state, ok = state == "done", reply = reply,
+                    worktree = s.meta and s.meta["agent.worktree"], branch = s.meta and s.meta["agent.branch"] }
+    if o.on_done then o.on_done(results[id]) end
+  end
+  local function waiting(ev)
+    local s = pending[ev.session_id]
+    local max = o.max_approvals
+    if o.approve and (not max or approvals < max) and approves(o.approve, ev, s) then
+      approvals = approvals + 1
+      swarm.log("info", "approved for " .. s.name .. ": " .. (ev.msg or ev.kind or "?"))
+      swarm.send_key{ session = s.id, keys = yes_keys[ev.agent] or { "enter" } }
+    elseif o.on_waiting then
+      o.on_waiting(ev, s)
+    elseif o.notify ~= false then
+      pcall(swarm.notify, { title = s.name .. " is waiting", body = ev.msg or "the agent needs you", session = s.id })
+    end
+  end
+  for _, id in ipairs(order) do
+    local now = agent.state(id)
+    if now and finished[now.state] then finish(id, now.state)
+    elseif now and now.state == "waiting" then waiting({ session_id = id, agent = now.agent, state = "waiting", kind = now.kind, msg = now.msg }) end
+  end
+  local deadline = o.timeout and os.time() + o.timeout
+  while next(pending) do
+    local left
+    if deadline then
+      left = deadline - os.time()
+      if left <= 0 then break end
+    end
+    local ev = swarm.wait("agent", function(ev) return pending[ev.session_id] ~= nil end, left)
+    if not ev then break end
+    if finished[ev.state] then finish(ev.session_id, ev.state)
+    elseif ev.state == "waiting" then waiting(ev) end
+  end
+  for id, s in pairs(pending) do
+    if o.interrupt ~= false then pcall(swarm.send_key, { session = id, keys = { "escape" } }) end
+    pending[id] = nil
+    results[id] = { session = s, name = s.name, state = "timeout", ok = false, reply = agent.last_reply(id),
+                    worktree = s.meta and s.meta["agent.worktree"], branch = s.meta and s.meta["agent.branch"] }
+  end
+  local out = {}
+  for i, id in ipairs(order) do out[i] = results[id] end
+  return out
+end
+
+local function copy(t) local c = {} for k, v in pairs(t or {}) do c[k] = v end return c end
+local step_opts = { "approve", "max_approvals", "timeout", "on_waiting", "on_done", "notify", "interrupt" }
+
+-- Starts one agent and waits for it: the result has ok, state, reply, session.
+function agent.run(o)
+  local s = agent.start(o)
+  return agent.drive({ s }, o)[1]
+end
+
+-- Starts several agents at once and waits for all of them.
+function agent.parallel(list, o)
+  o = o or {}
+  local started = {}
+  for i, def in ipairs(list) do
+    local d = copy(def)
+    for _, k in ipairs({ "agent", "cwd", "args", "group" }) do if d[k] == nil then d[k] = o[k] end end
+    if d.worktree == true then d.worktree = (d.name or ("agent" .. i)) .. "-" .. os.date("%H%M%S") end
+    started[i] = agent.start(d)
+  end
+  return agent.drive(started, o)
+end
+
+-- Runs steps in order: a step is one agent's table, or a list of them run at
+-- once. A prompt can be a function of the previous step's result(s).
+function agent.pipeline(steps, o)
+  o = o or {}
+  local prev
+  for i, step in ipairs(steps) do
+    local function prep(def, j)
+      local d = copy(def)
+      if type(d.prompt) == "function" then d.prompt = d.prompt(prev, j) end
+      for _, k in ipairs({ "agent", "cwd", "args" }) do if d[k] == nil then d[k] = o[k] end end
+      for _, k in ipairs(step_opts) do if d[k] == nil then d[k] = o[k] end end
+      return d
+    end
+    if step[1] then
+      local defs = {}
+      for j, def in ipairs(step) do defs[j] = prep(def, j) end
+      local po = copy(o)
+      for _, k in ipairs(step_opts) do if step[k] ~= nil then po[k] = step[k] end end
+      prev = agent.parallel(defs, po)
+      for _, r in ipairs(prev) do
+        if not r.ok and o.keep_going ~= true then return prev, "step " .. i .. ": " .. r.name .. " " .. r.state end
+      end
+    else
+      local d = prep(step)
+      if d.worktree == true then d.worktree = (d.name or ("step" .. i)) .. "-" .. os.date("%H%M%S") end
+      prev = agent.run(d)
+      if not prev.ok and o.keep_going ~= true then return prev, "step " .. i .. ": " .. prev.name .. " " .. prev.state end
+    end
+    if o.on_step then o.on_step(i, prev) end
+  end
+  return prev
+end
+
+for _, k in ipairs({ "drive", "run", "parallel", "pipeline" }) do
+  agent[k] = wrap("swarm.agent." .. k, agent[k])
+end
+
+-- Hosts get badges, segments and broadcast too.
 local server = swarm.server
 swarm.server = function(host)
   local t = server(host)
   if not t.badge then
     t.badge = wrap("swarm.server(" .. string.format("%q", host) .. ").badge", badge(t))
+    t.segment = wrap("swarm.server(" .. string.format("%q", host) .. ").segment", segment(t))
   end
   return t
 end

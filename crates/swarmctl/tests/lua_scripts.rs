@@ -1326,3 +1326,327 @@ swarm.set("keys.prefix", "ctrl-a")
     env.run(&["project", "untrust"]).ok();
     assert_eq!(env.run(&["--json", "project", "list"]).ok().json(), serde_json::json!([]));
 }
+
+#[test]
+fn file_watches_call_back_once_per_batch_of_changes() {
+    let env = Env::new();
+    let proj = env.dir.path().join("proj");
+    std::fs::create_dir_all(proj.join("src")).unwrap();
+    std::fs::create_dir_all(proj.join("target")).unwrap();
+    let script = env.script(
+        "files.lua",
+        &format!(
+            r#"
+local calls = 0
+swarm.watch_files({{ "src/**/*.rs", "Cargo.toml" }}, function(ctx, ev)
+  calls = calls + 1
+  table.sort(ev.files)
+  print(calls, table.concat(ev.files, ","))
+  if calls == 2 then swarm.stop(0) end
+end, {{ cwd = "{proj}", debounce = 0.3 }})
+local function write(p) local f = assert(io.open("{proj}/" .. p, "w")) f:write("x") f:close() end
+swarm.after(0.3, function()
+  write("src/a.rs") write("src/b.rs") write("notes.txt") write("target/c.rs")
+end)
+swarm.after(1.5, function() write("Cargo.toml") end)
+local ok, err = pcall(swarm.watch_files, "nowhere/*.rs", function() end, {{ cwd = "{proj}" }})
+print("missing", ok, err:match("doesn't exist") ~= nil)
+"#,
+            proj = proj.display()
+        ),
+    );
+    let r = env.run(&["do", &script, "--for", "20s"]);
+    assert_eq!(r.ok().out(), "missing\tfalse\ttrue\n1\tsrc/a.rs,src/b.rs\n2\tCargo.toml\n");
+}
+
+#[test]
+fn cron_schedules_are_checked_and_report_their_next_run() {
+    let env = Env::new();
+    let r = env.run(&[
+        "do",
+        "-e",
+        r#"
+local next = swarm.cron_next("*/10 * * * *")
+local id = swarm.cron("@hourly", function() end)
+local ok, err = pcall(swarm.cron, "61 * * * *", function() end)
+swarm.cancel(id)
+return { next % 600 == 0 and next > os.time() and next - os.time() <= 600, swarm.active(id), ok, tostring(err) }
+"#,
+    ]);
+    let v = r.ok().json();
+    assert_eq!(v[0], true);
+    assert_eq!(v[1], false);
+    assert_eq!(v[2], false);
+    assert!(v[3].as_str().unwrap().contains("minute: 61 is outside 0-59"), "{v}");
+}
+
+#[test]
+fn guards_stop_confirm_or_warn_about_command_lines() {
+    let env = Env::new();
+    let here = env.dir.path().join("scripts");
+    env.init_lua(&format!(
+        r#"
+swarm.guard{{ pattern = [[\brm\s+-rf\s+/(\s|$)]], action = "deny", message = "not the whole disk" }}
+swarm.guard{{ pattern = [[git push .*(--force|-f\b)]] }}
+swarm.guard{{ text = "kubectl", when = function(cmd, ctx) if cmd:find("prod") then return "kubectl on prod in " .. ctx.cwd end end }}
+swarm.guard{{ text = "make", action = "warn", message = "make here", dir = "{here}" }}
+swarm.guard{{ text = "deploy", dir = "/somewhere/else" }}
+swarm.guard{{ pattern = "(", action = "deny" }}
+swarm.guard{{ text = "x", action = "maybe" }}
+"#,
+        here = here.display()
+    ));
+    let check = |line: &str| env.run(&["guard", "check", "--", line]);
+    let r = check("ls -la");
+    assert_eq!((r.code(), r.err()), (0, String::new()));
+    let r = check("sudo rm -rf / ");
+    assert_eq!((r.code(), r.err().trim()), (3, "swarm: not the whole disk"));
+    let r = check("git push -f origin main");
+    assert_eq!(r.code(), 2);
+    assert!(r.err().contains("git push -f"), "{}", r.err());
+    assert_eq!(check("kubectl get pods").code(), 0);
+    let r = check("kubectl --context prod delete ns x");
+    assert_eq!((r.code(), r.err().trim().to_string()), (2, format!("swarm: kubectl on prod in {}", here.display())));
+    let r = check("make all");
+    assert_eq!((r.code(), r.err().trim()), (0, "swarm: make here"));
+    assert_eq!(check("deploy now").code(), 0);
+    // --json for other programs.
+    let r = env.run(&["--json", "guard", "check", "--", "rm -rf /"]);
+    assert_eq!(r.code(), 3);
+    assert_eq!(serde_json::from_str::<Value>(&r.out()).unwrap(), serde_json::json!({ "verdict": "deny", "messages": ["not the whole disk"] }));
+    // Mistakes are reported where they are, the rest still apply.
+    let r = env.run(&["config", "check"]);
+    let all = r.out() + &r.err();
+    assert!(all.contains("guards: 5"), "{all}");
+    assert!(all.contains("init.lua:7") && all.contains("swarm.guard: pattern \"(\""), "{all}");
+    assert!(all.contains("action \"maybe\""), "{all}");
+    let r = env.run(&["guard", "ls"]);
+    assert_eq!(r.ok().out().lines().count(), 5);
+    // Shell set-up for each shell, none for others.
+    for sh in ["zsh", "bash", "fish"] {
+        let r = env.run(&["guard", "init", sh]);
+        assert!(r.ok().out().contains("guard check"), "{sh}");
+    }
+    assert_ne!(env.run(&["guard", "init", "tcsh"]).code(), 0);
+    let r = Command::new("bash").arg("-n").arg("-c").arg(env.run(&["guard", "init", "bash"]).out()).output().unwrap();
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+}
+
+#[test]
+fn packages_load_only_at_the_commit_that_was_added() {
+    let env = Env::new();
+    let src = env.dir.path().join("swarm-greet");
+    std::fs::create_dir_all(src.join("extra")).unwrap();
+    let git = |args: &[&str]| {
+        let ok = Command::new("git").args(args).current_dir(&src).env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t").output().unwrap();
+        assert!(ok.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&ok.stderr));
+    };
+    std::fs::write(src.join("init.lua"), "local M = {}\nfunction M.hello(n) return 'hello ' .. n end\nreturn M\n").unwrap();
+    std::fs::write(src.join("extra/more.lua"), "return { n = 42 }\n").unwrap();
+    git(&["init", "-q", "-b", "main"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "first"]);
+    let url = format!("file://{}", src.display());
+
+    let r = env.run(&["pkg", "add", &url]);
+    let out = r.ok().out();
+    assert!(out.starts_with("added greet at "), "{out}");
+    assert!(out.contains("  extra/more.lua\n  init.lua\n"), "{out}");
+    assert!(env.run(&["pkg", "ls"]).ok().out().starts_with("greet\t"));
+
+    let use_it = "local g = swarm.require('greet') return { g.hello('you'), swarm.require('greet/extra/more').n, swarm.require('greet') == g }";
+    assert_eq!(env.run(&["do", "-e", use_it]).ok().json(), serde_json::json!(["hello you", 42, true]));
+    let r = env.run(&["do", "-e", "return swarm.require('nope')"]);
+    assert!(r.err().contains("no package \"nope\"; add it with swarmctl pkg add"), "{}", r.err());
+    let r = env.run(&["do", "-e", "return swarm.require('greet/../x')"]);
+    assert!(r.err().contains("bad module path"), "{}", r.err());
+
+    // A new commit upstream isn't used until updated; a changed checkout isn't used at all.
+    std::fs::write(src.join("init.lua"), "return { hello = function(n) return 'hi ' .. n end }\n").unwrap();
+    git(&["commit", "-q", "-am", "second"]);
+    assert_eq!(env.run(&["do", "-e", use_it]).ok().json()[0], "hello you");
+    let r = env.run(&["pkg", "update", "greet"]);
+    assert!(r.ok().out().contains("greet: "), "{}", r.out());
+    assert_eq!(env.run(&["do", "-e", "return swarm.require('greet').hello('you')"]).ok().json(), "hi you");
+    let checkout = env.dir.path().join("state/packages/greet");
+    let moved = Command::new("git").args(["checkout", "-q", "HEAD~0", "--detach"]).current_dir(&checkout).status().unwrap();
+    assert!(moved.success());
+    std::fs::write(checkout.join("init.lua"), "return 'tampered'").unwrap();
+    let ok = Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-am", "local"]).current_dir(&checkout).status().unwrap();
+    assert!(ok.success());
+    let r = env.run(&["do", "-e", "return swarm.require('greet')"]);
+    assert!(r.err().contains("not the commit you added"), "{}", r.err());
+
+    assert!(env.run(&["pkg", "rm", "greet"]).ok().out().contains("removed greet"));
+    assert!(!checkout.exists());
+    assert!(env.run(&["pkg", "add", "left-pad"]).err().contains("expected github:owner/repo"));
+}
+
+#[test]
+fn segments_and_links_are_declared_and_set() {
+    let env = Env::new();
+    env.init_lua(
+        r#"
+swarm.action{ name = "show_issue", title = "Show issue", run = function(ctx, args) end }
+swarm.segment{ name = "git", label = "", align = "left" }
+swarm.segment{ name = "ci" }
+swarm.segment{ name = "bad name" }
+swarm.link{ pattern = [[#(\d+)]], url = "https://github.com/o/r/issues/$1" }
+swarm.link{ pattern = [[([\w/.-]+\.rs):(\d+)]] }
+swarm.link{ pattern = [[JIRA-\d+]], action = "show_issue" }
+swarm.link{ pattern = [[x]], action = "nope" }
+swarm.link{ pattern = [[y]], url = "javascript:alert(1)" }
+"#,
+    );
+    let r = env.run(&["--json", "config", "check"]);
+    let v: Value = serde_json::from_str(&r.out()).unwrap();
+    assert_eq!(v["segments"].as_array().unwrap().len(), 2);
+    assert_eq!(v["segments"][0]["align"], "left");
+    assert_eq!(v["links"].as_array().unwrap().len(), 4);
+    assert_eq!(v["links"][0], serde_json::json!({ "pattern": "#(\\d+)", "open": "url", "target": "https://github.com/o/r/issues/$1", "source": "init.lua:6" }));
+    assert_eq!(v["links"][1]["open"], "file");
+    assert_eq!(v["links"][2]["open"], "action");
+    let diags = v["diagnostics"].to_string();
+    assert!(diags.contains("bad name"), "{diags}");
+    assert!(diags.contains("runs nope, which isn't an action"), "{diags}");
+    assert!(diags.contains("url must start with https://"), "{diags}");
+
+    let script = env.script(
+        "seg.lua",
+        r#"
+local s = swarm.new{ name = "work" }
+swarm.segment("git", "main", s.id)
+swarm.segment{ session = s.id, name = "ci", text = "passing" }
+local m1 = swarm.session(s.id).meta
+swarm.segment{ session = s.id, name = "ci" }
+local m2 = swarm.session(s.id).meta
+print(m1["segment.git"], m1["segment.ci"], m2["segment.ci"])
+local id = swarm.segment_every("branch", 60, function(x) return x.name == "work" and "feature/x" or nil end)
+print(swarm.session(s.id).meta["segment.branch"])
+swarm.cancel(id)
+"#,
+    );
+    assert_eq!(env.run(&["do", &script]).ok().out(), "main\tpassing\tnil\nfeature/x\n");
+}
+
+#[test]
+fn agent_pipelines_approve_wait_and_pass_replies_along() {
+    let env = Env::new();
+    let repo = env.dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let ok = Command::new("git").args(args).current_dir(&repo).env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t").output().unwrap();
+        assert!(ok.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&ok.stderr));
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "first"]);
+    let swarmctl = env!("CARGO_BIN_EXE_swarmctl");
+    // A stand-in agent: asks for permission, waits for Enter, answers "did: <prompt>".
+    let fake = env.dir.path().join("fake-agent");
+    std::fs::write(
+        &fake,
+        format!(
+            r#"#!/bin/sh
+t=$(mktemp)
+printf '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"did: %s"}}]}}}}\n' "$1" > "$t"
+echo '{{"hook_event_name":"Notification","message":"Claude needs your permission to use Bash"}}' | {swarmctl} agent-hook claude
+read answer
+echo '{{"hook_event_name":"Stop","session_id":"c1","transcript_path":"'"$t"'"}}' | {swarmctl} agent-hook claude
+sleep 60
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let script = env.script(
+        "pipe.lua",
+        &format!(
+            r#"
+local steps = {{
+  {{ name = "plan", prompt = "plan" }},
+  {{ {{ name = "a", worktree = true, prompt = function(prev, j) return "work " .. j .. " of " .. prev.reply end }},
+     {{ name = "b", prompt = function(prev, j) return "work " .. j end }} }},
+  {{ name = "review", prompt = function(prev) return "review " .. #prev .. " " .. prev[2].reply end }},
+}}
+local done = {{}}
+local r, err = swarm.agent.pipeline(steps, {{ agent = "{fake}", cwd = "{repo}", approve = {{ "permission to use Bash" }}, timeout = 30,
+  on_done = function(x) table.insert(done, x.name) end }})
+print(err, r.name, r.state, r.reply)
+table.sort(done)
+print(table.concat(done, ","))
+local wt = swarm.session("a").meta["agent.worktree"]
+print(wt:match("repo%-a%-%d+$") ~= nil)
+
+-- Nobody approves: the time limit stops it.
+local t = swarm.agent.run{{ agent = "{fake}", cwd = "{repo}", name = "slow", prompt = "x", timeout = 2, notify = false }}
+print(t.state, t.ok)
+"#,
+            fake = fake.display(),
+            repo = repo.display()
+        ),
+    );
+    let r = env.run(&["do", &script]);
+    assert_eq!(r.ok().out(), "nil\treview\tdone\tdid: review 2 did: work 2\na,b,plan,review\ntrue\ntimeout\tfalse\n");
+}
+
+#[test]
+fn the_mcp_server_lists_and_runs_tools() {
+    let env = Env::new();
+    env.init_lua("swarm.action{ name = 'greet', title = 'Greet', args = { who = 'string' }, run = function(ctx, a) return 'hello ' .. a.who end }\n");
+    let mut child = env.swarmctl(&["mcp"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut ask = |id: u64, method: &str, params: Value| -> Value {
+        use std::io::Write;
+        let msg = serde_json::json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        writeln!(stdin, "{msg}").unwrap();
+        stdin.flush().unwrap();
+        let line = lines.next().unwrap().unwrap();
+        let v: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["id"], id, "{v}");
+        v
+    };
+    let init = ask(1, "initialize", serde_json::json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "t", "version": "1" } }));
+    assert_eq!(init["result"]["serverInfo"]["name"], "swarm");
+    assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+    let tools = ask(2, "tools/list", serde_json::json!({}));
+    let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    for want in ["list_sessions", "read_screen", "send_text", "run_command", "wait_for_output", "run_action", "list_agents"] {
+        assert!(names.contains(&want), "{names:?}");
+    }
+    let text = |v: &Value| -> String { v["result"]["content"][0]["text"].as_str().unwrap().to_string() };
+
+    let r = ask(3, "tools/call", serde_json::json!({ "name": "run_command", "arguments": { "command": "echo out-$((6*7)); exit 3", "name": "calc", "timeout": 20 } }));
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    let v: Value = serde_json::from_str(&text(&r)).unwrap();
+    assert_eq!((v["finished"].clone(), v["exit_code"].clone()), (Value::Bool(true), serde_json::json!(3)), "{v}");
+    assert!(v["output"].as_str().unwrap().contains("out-42"), "{v}");
+
+    let r = ask(4, "tools/call", serde_json::json!({ "name": "start_session", "arguments": { "name": "sh1" } }));
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    let r = ask(5, "tools/call", serde_json::json!({ "name": "send_text", "arguments": { "session": "sh1", "text": "echo mcp-$((1+1))" } }));
+    assert_eq!(text(&r), "sent");
+    let r = ask(6, "tools/call", serde_json::json!({ "name": "wait_for_output", "arguments": { "session": "sh1", "pattern": "^mcp-(\\d)", "timeout": 15 } }));
+    let v: Value = serde_json::from_str(&text(&r)).unwrap();
+    assert_eq!(v["matched"], true, "{v}");
+    assert_eq!(v["groups"][0], "2", "{v}");
+    let r = ask(7, "tools/call", serde_json::json!({ "name": "read_screen", "arguments": { "session": "sh1" } }));
+    assert!(text(&r).contains("mcp-2"), "{r}");
+    let r = ask(8, "tools/call", serde_json::json!({ "name": "list_sessions", "arguments": {} }));
+    let v: Value = serde_json::from_str(&text(&r)).unwrap();
+    let names: Vec<&str> = v.as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap()).collect();
+    assert!(names.contains(&"sh1") && names.contains(&"calc"), "{names:?}");
+
+    let r = ask(9, "tools/call", serde_json::json!({ "name": "run_action", "arguments": { "name": "greet", "args": { "who": "agent" } } }));
+    assert_eq!(text(&r), "hello agent", "{r}");
+    let r = ask(10, "tools/call", serde_json::json!({ "name": "run_action", "arguments": { "name": "greet", "args": { "who": 1 } } }));
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    let r = ask(11, "tools/call", serde_json::json!({ "name": "list_actions", "arguments": {} }));
+    assert!(text(&r).contains("\"greet\""), "{r}");
+    let r = ask(12, "tools/call", serde_json::json!({ "name": "read_screen", "arguments": { "session": "nope" } }));
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    let r = ask(13, "nope/nope", serde_json::json!({}));
+    assert_eq!(r["error"]["code"], -32601);
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}

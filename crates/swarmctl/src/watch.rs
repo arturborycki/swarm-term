@@ -28,6 +28,7 @@ pub const KINDS: &[&str] = &[
     "command",
     "agent",
     "output",
+    "files",
     "resized",
     "ports",
     "focus",

@@ -100,10 +100,43 @@ pub struct Config {
     pub settings: BTreeMap<String, serde_json::Value>,
     /// Scripts the daemon keeps running (`swarm.service`, `swarmctl service up`).
     pub services: BTreeMap<String, Service>,
+    /// Command guards (`swarm.guard`), in order.
+    pub guards: Vec<super::guards::GuardInfo>,
+    /// Status segments the app shows (`swarm.segment`), in order.
+    pub segments: Vec<Segment>,
+    /// Rules that turn output into links (`swarm.link`), in order.
+    pub links: Vec<Link>,
     /// The project file loaded after init.lua, if any (`.swarm.lua`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
     pub diagnostics: Vec<Diagnostic>,
+}
+
+/// `swarm.segment{ name, … }`: a piece of text the app shows in the status
+/// area of a session's pane, from its `segment.<name>` metadata.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct Segment {
+    pub name: String,
+    /// Shown before the text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// `left` or `right` (the default).
+    pub align: String,
+    pub source: String,
+}
+
+/// `swarm.link{ pattern, open | url | action }`: output that matches becomes a link.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct Link {
+    /// A regular expression (Rust syntax).
+    pub pattern: String,
+    /// What a click does: `file` (open `$1` at line `$2`, column `$3` in the
+    /// editor), `url` (open the expanded `target`), or `action` (run the
+    /// action named by `target`, with the match as arguments).
+    pub open: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    pub source: String,
 }
 
 /// `swarm.service{ name, script, args, all, restart }`.
@@ -375,6 +408,13 @@ impl Config {
                 }
             }
         }
+        for l in &self.links {
+            if let (true, Some(a)) = (l.open == "action", &l.target) {
+                if !self.actions.contains_key(a) {
+                    found.push((l.source.clone(), format!("the link for {:?} runs {a}, which isn't an action defined here", l.pattern)));
+                }
+            }
+        }
         for (src, msg) in found {
             self.warn(&src, msg);
         }
@@ -391,6 +431,9 @@ impl Config {
         s.push_str(&format!("actions: {}\n", self.actions.values().filter(|a| !a.hidden).count()));
         s.push_str(&format!("settings: {}\n", self.settings.len()));
         s.push_str(&format!("services: {}\n", self.services.len()));
+        s.push_str(&format!("guards: {}\n", self.guards.len()));
+        s.push_str(&format!("segments: {}\n", self.segments.len()));
+        s.push_str(&format!("links: {}\n", self.links.len()));
         if let Some(p) = &self.project {
             s.push_str(&format!("project: {p}\n"));
         }
