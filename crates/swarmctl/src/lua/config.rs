@@ -101,6 +101,55 @@ pub struct Config {
     pub diagnostics: Vec<Diagnostic>,
 }
 
+/// The app's actions under their short names: what `swarm.bind` and
+/// `swarm.app.perform` can name besides custom actions. The app also takes any
+/// of its own binding names, which have a colon (`pane_group:add_right`).
+/// Keep in step with `app_action` in swarm-app's `app/src/swarm/lua_config.rs`.
+pub const APP_ACTIONS: &[&str] = &[
+    "client.mode.enter",
+    "client.mode.exit",
+    "client.mode.exit_all",
+    "client.tab.close",
+    "client.tab.goto",
+    "client.tab.new",
+    "client.tab.next",
+    "client.tab.previous",
+    "client.window.new",
+    "config.reload",
+    "font.bigger",
+    "font.reset",
+    "font.smaller",
+    "host.connect",
+    "pane.clear",
+    "pane.close",
+    "pane.find",
+    "pane.focus",
+    "pane.navigate",
+    "pane.next",
+    "pane.open",
+    "pane.prev",
+    "pane.previous",
+    "pane.rename",
+    "pane.resize",
+    "pane.send_key",
+    "pane.split",
+    "pane.zoom",
+    "session.new",
+    "session.open",
+    "session.switch",
+    "settings.open",
+    "tab.close",
+    "tab.goto",
+    "tab.new",
+    "tab.next",
+    "tab.open",
+    "tab.prev",
+    "tab.previous",
+    "tab.rename",
+    "window.close",
+    "window.new",
+];
+
 /// The types an action argument can have.
 pub const ARG_TYPES: &[&str] = &["string", "number", "integer", "boolean", "object", "array", "any"];
 
@@ -167,14 +216,27 @@ impl Config {
         self.bindings.push(Binding { key, mode: spec.mode, keys: spec.keys, action, args, source: source.into() });
     }
 
-    /// `swarm.unbind(key[, action])`.
-    pub fn unbind(&mut self, spec: KeySpec, action: Option<String>, source: &str) {
+    /// `swarm.unbind(key[, action])`. Returns how many of this file's bindings it removed.
+    pub fn unbind(&mut self, spec: KeySpec, action: Option<String>, source: &str) -> usize {
         let key = spec.text();
+        let before = self.bindings.len();
         self.bindings.retain(|b| !(b.key == key && action.as_ref().is_none_or(|a| *a == b.action)));
+        let removed = before - self.bindings.len();
         if let Some(m) = &spec.mode {
             self.modes.entry(m.clone()).or_default();
         }
         self.removals.push(Removal { key, mode: spec.mode, action, source: source.into() });
+        removed
+    }
+
+    /// `swarm.unbind(binding)`, with a table from `swarm.bindings()`: that one
+    /// binding, and nothing of the app's. Returns 1, or 0 if it's gone already.
+    pub fn unbind_one(&mut self, key: &str, mode: Option<&str>, source: &str) -> usize {
+        let before = self.bindings.len();
+        if let Some(i) = self.bindings.iter().position(|b| b.key == key && b.mode.as_deref() == mode && b.source == source) {
+            self.bindings.remove(i);
+        }
+        before - self.bindings.len()
     }
 
     /// `swarm.unbind{ mode = "resize" }`.
@@ -234,8 +296,14 @@ impl Config {
     pub fn finish(&mut self) {
         let mut found = Vec::new();
         for b in &self.bindings {
+            if b.action.contains(':') {
+                continue; // One of the app's editable bindings by its own name (`pane_group:add_right`).
+            }
             if b.action.contains('.') {
-                continue; // The app's own actions: it checks those.
+                if !APP_ACTIONS.contains(&b.action.as_str()) {
+                    found.push((b.source.clone(), format!("{} is bound to {}, which isn't one of the app's actions", b.key, b.action)));
+                }
+                continue;
             }
             match self.actions.get(&b.action) {
                 None => found.push((b.source.clone(), format!("{} is bound to {}, which isn't an action defined here", b.key, b.action))),
@@ -315,7 +383,15 @@ pub fn check_args(action: &Action, args: &serde_json::Value) -> Result<(), Strin
 /// Turns `key=value` words from the command line into arguments, typed by the
 /// action's declaration (undeclared values are guessed: numbers, true/false,
 /// JSON objects and arrays, else strings).
+#[cfg(test)]
 pub fn parse_cli_args(action: &Action, words: &[String]) -> Result<serde_json::Value, String> {
+    let value = parse_cli_words(action, words)?;
+    check_args(action, &value)?;
+    Ok(value)
+}
+
+/// `name=value` words typed by what the action declares, unchecked.
+pub fn parse_cli_words(action: &Action, words: &[String]) -> Result<serde_json::Value, String> {
     let mut out = serde_json::Map::new();
     for w in words {
         let Some((k, v)) = w.split_once('=') else {
@@ -337,9 +413,7 @@ pub fn parse_cli_args(action: &Action, words: &[String]) -> Result<serde_json::V
         };
         out.insert(k.to_string(), value);
     }
-    let value = serde_json::Value::Object(out);
-    check_args(action, &value)?;
-    Ok(value)
+    Ok(serde_json::Value::Object(out))
 }
 
 fn guess(v: &str) -> serde_json::Value {

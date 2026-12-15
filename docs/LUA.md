@@ -4,7 +4,8 @@ Swarm has one Lua file for configuration, `init.lua`, and runs Lua scripts
 against your sessions with `swarmctl do`. Both use the `swarm` table.
 
 Status: `swarmctl` loads and checks `init.lua`, runs custom actions and runs
-scripts with event handlers and timers. The app loads `init.lua` when it
+scripts with event handlers, timers, commands and waits; scripts can drive the
+app (splits, tabs, focus, any of its actions) and hear what happens in it. The app loads `init.lua` when it
 starts and whenever the file (or a Lua file beside it) changes: its key
 bindings, sequences, modes and settings apply in every window, and custom
 actions are in the command palette. "Reload configuration (init.lua)" in the
@@ -100,9 +101,12 @@ $ swarmctl do dev_layout bogus=1
 swarmctl: no argument named "bogus"; the action takes file, ratio?
 ```
 
-`run` gets `ctx` (`session_id`, `host`, `origin`: `api` or `script`) and
-`args`. From the app, an action acts on the focused session. What it returns is
-printed as JSON. `swarm.run(name, args)` runs one action from another or from a
+`run` gets `ctx` (`session_id`, `session_name`, `host`, `app_id`, `origin`:
+`api`, `key`, `palette`, `app` or `script`, and for a key `keybinding`) and
+`args`: a binding's arguments, `name=value` words, or `--args '{"file": "x"}'`
+(`--args @file.json` reads them from a file). From the app, an action acts on
+the focused session. What it returns is printed as JSON (`--json` pretty-prints
+it). `swarm.run(name, args)` runs one action from another or from a
 script. An action that calls `swarm.on` or sets a timer keeps running like a
 script (see Scripts). `swarmctl do name` runs the action even when a file
 called `name` is in the current folder; write `./name` for the file.
@@ -126,7 +130,8 @@ swarm.action{
 text. `swarm.ui.pick{ title, items, multiple, … }` returns the chosen item's
 `id` (a list of ids with `multiple = true`). An item is a string or a table:
 `id` (required, unique), `title`, `subtitle`, `detail`, and with `multiple`,
-`selected`. At least one item and at most 2,000. `timeout` is in seconds: 300
+`selected`. `allow_other = true` also offers "Other…": typed text comes back
+as `{ text = "…" }`. At least one item and at most 2,000. `timeout` is in seconds: 300
 by default, at most 3,600; a dialog that times out is closed.
 
 Run from a terminal, the question is asked there. Run from the app (a key or
@@ -180,13 +185,16 @@ swarm.set("resume.trust.codex", false)           -- never Codex
 ## Scripts
 
 ```
-swarmctl do script.lua [words…] [-s session] [--all] [--for 10m] [--fail-fast]
+swarmctl do script.lua [words…] [-s session] [--all] [--for 10m] [--fail-fast] [--args JSON]
+swarmctl do -e 'return #swarm.sessions()'
+echo 'print(swarm.host)' | swarmctl do -
 ```
 
-The script runs top to bottom. If it called `swarm.on` or set a timer it keeps
+The script runs top to bottom. What it returns is printed as JSON. If it called `swarm.on` or set a timer it keeps
 running, calling handlers one at a time, until:
 
-- a handler calls `swarm.stop(code)` (the exit status, 0 by default);
+- anything calls `swarm.stop(code)` (the exit status, 0 by default): it stops
+  at once, from the top level, a handler or a timer;
 - `--for` runs out;
 - the session it hears is removed (not with `--all`);
 - Ctrl-C (status 130).
@@ -222,12 +230,132 @@ handler act on the event's session by default. `ev` has `type`, `session_id`,
 | `bell` | `terminal.bell` | `bells` |
 | `notification` | | `title`, `body` |
 | `command` | `command_finished` | `code`: the exit code of a shell command |
+| `resized` | `terminal.size_changed` | `cols`, `rows` |
+| `ports` | `terminal.ports_changed` | `ports`: what the session's programs listen on (checked every 3 s while a script listens) |
+| `focus` | `focus_changed` | `title`, `app`: a pane of the session got the focus in the app |
+| `keymap` | `config_reloaded` | `bindings`, `problems`: the app loaded init.lua |
+| `app` | | `name`, and what the app sent: other app events |
 | `*` | | every event |
+
+`attached` is also called `pane_opened` and `block_created`, and `detached`
+`pane_closed`: the app attaches a client for each pane that shows a session.
+
+### Waiting for something
+
+```lua
+local ev = swarm.wait("command", 60)                       -- the next one, at most 60 s
+local ev = swarm.wait("status", { state = "done", session = "agent" })
+local ev, why = swarm.wait("cwd", function(ev) return ev.cwd:match("/src$") end, 30)
+if not ev then print(why) end                              -- "timeout"
+```
+
+The filter is a table (`session` names a session; the other fields must equal
+the event's) or a function. Handlers and timers keep running while a script
+waits.
 
 ### Timers
 
 `swarm.after(seconds, fn)` and `swarm.every(seconds, fn)` return an id for
-`swarm.cancel(id)`. `swarm.sleep(seconds)` waits without blocking other work.
+`swarm.cancel(id)`; `swarm.active(id)` says whether it's still set. Their
+function gets `ctx`. `swarm.sleep(seconds)` waits without blocking other work.
+
+## Running commands
+
+```lua
+local r = swarm.exec({ "git", "status", "--short" }, { cwd = "~/code/web", timeout = 10 })
+if r.ok then print(r.stdout) else print(r.code, r.stderr) end
+
+local h = swarm.exec.start({ "tail", "-f", "app.log" }, {
+  stdout = function(line) if line:match("ERROR") then swarm.send("# saw an error") end end,
+})
+h:wait(5); h:kill()
+
+local out = swarm.exec.session("npm test", { session = "web", timeout = 120 })
+```
+
+`swarm.exec(cmd, opts)` runs a command where swarmctl runs, without blocking
+handlers and timers, and returns `code`, `signal`, `stdout`, `stderr`,
+`timed_out`, `ok` and `pid` (or nil and why, when it can't start). A list is
+run as is; a string goes to `/bin/sh -c`. Options: `cwd` (`~` works), `env`
+(a value of `false` removes a variable), `clear_env`, `stdin` (text),
+`timeout` (seconds: SIGTERM, then SIGKILL 2 s later), `stdout`/`stderr`
+(`false` drops them).
+
+`swarm.exec.start` returns a handle at once: `h.pid`, `h:wait([secs])` (the
+result, or nil while it runs), `h:running()`, `h:write(text)` and
+`h:close_stdin()` (with `stdin = true`), `h:kill([signal])`. `stdout` and
+`stderr` can be functions called with each chunk. A command still running
+when the script ends is stopped unless it was started with `detach = true`.
+
+`swarm.exec.session(cmd, opts)` runs the command in a hidden session on the
+daemon's host (with `--host`, the remote one) through your login shell, and
+returns `code`, `output`, `timed_out`, `truncated` and `ok`. `session` (or
+`block`) runs it in that session's folder; `cwd`, `timeout` (10 s by
+default) and `max_bytes` (1 MB) work too.
+
+## The app
+
+Scripts and actions can ask the app to do things; the daemon passes them on.
+
+```lua
+swarm.app.perform("pane.split", { direction = "down" })      -- now
+swarm.app.queue("tab.next")                                  -- once the action returns
+local s = swarm.split{ direction = "right", cwd = "~/code/web", run = "npm run dev" }
+swarm.focus(s.id); swarm.zoom()
+```
+
+`swarm.app.perform(name, args)` returns true, or nil and why (no app is
+connected). `args.session` picks the pane (the current session by default).
+`swarm.app.queue` waits until the action that queued it has returned, like
+Rex's `client.queue`. `swarm.app.actions()` lists the names: every short name
+under Key bindings, `pane.open` (show `session` in a pane: `direction`,
+`focus`, `beside`), `tab.open`, `pane.zoom`, `config.reload`, and any
+editable binding name with a `:` (`workspace:toggle_command_palette`).
+
+`swarm.split{ direction, focus, beside, … }` starts a session (the `swarm.new`
+options) and shows it in a pane beside the current one; it returns the
+session. `swarm.focus([s])` and `swarm.zoom([s])` bring a session's pane to
+the front and zoom it.
+
+An action run from the app asks that app instance (`ctx.app_id`); a script run
+elsewhere asks whichever app shows the session, or the front window when none
+does.
+
+## Layouts
+
+```lua
+local sessions = swarm.up("dev")                              -- ~/.config/swarm/layouts/dev.toml
+swarm.up{ name = "logs", tabs = { { panes = { { run = "tail -f a.log" }, { run = "tail -f b.log", split = "down" } } } } }
+```
+
+`swarm.up(layout[, { host = … }])` starts a layout by name, or one written as
+a table shaped like the TOML file, and returns its sessions. The app opens
+them as it does for `swarmctl up`.
+
+## Other hosts
+
+```lua
+for _, host in ipairs(swarm.servers()) do
+  local srv = swarm.server(host)
+  for _, s in ipairs(srv.sessions()) do print(host, s.name, s.state) end
+end
+swarm.server("build-box").send{ session = "ci", text = "make", enter = true }
+```
+
+`swarm.servers()` lists the hosts Swarm knows. `swarm.server(host)` has the
+session calls below for that host's daemon, connected over ssh when first
+used; they need `session =` (there is no current session there), except
+`srv.new{…}`, which starts a session there. `swarm.up(layout, { host = … })`
+starts a layout there.
+
+## JSON, logs and the configuration
+
+`swarm.json.encode(value)` and `swarm.json.decode(text)` return nil and why on
+failure. `swarm.log([level,] message)` writes to standard error (`debug` only
+with `SWARM_DEBUG` set). `swarm.bindings{ key, mode, action }` lists init.lua's
+bindings (`key`, `mode`, `action`, `args`, `source`; `fn` for a function
+binding) and `swarm.modes()` its modes. `swarm.bind`, `swarm.unbind` and
+`swarm.mode` only have an effect while init.lua loads.
 
 ## Sessions
 

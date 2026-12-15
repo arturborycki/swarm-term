@@ -249,10 +249,23 @@ enum Cmd {
     /// Run a Lua script, or a custom action from init.lua (`swarmctl do scratch`).
     /// A script that calls swarm.on or sets timers keeps running until it stops.
     Do {
-        /// A .lua file, or the name of an action defined in init.lua.
-        script: String,
-        /// For an action: name=value arguments. For a script: words in swarm.args.
+        /// A .lua file, `-` for standard input, or the name of an action defined in init.lua.
+        #[arg(required_unless_present = "eval")]
+        script: Option<String>,
+        /// name=value arguments (n=2 is a number, on=true a boolean). A script also gets every word in swarm.args.
         args: Vec<String>,
+        /// Run this Lua instead of a file.
+        #[arg(short = 'e', long = "eval", value_name = "CODE", conflicts_with = "script")]
+        eval: Option<String>,
+        /// Arguments as a JSON object, or @file to read them from a file.
+        #[arg(long = "args", value_name = "JSON")]
+        json_args: Option<String>,
+        /// Who runs an action: the app passes key or palette.
+        #[arg(long, hide = true, default_value = "api")]
+        origin: String,
+        /// The key that ran the action, for ctx.keybinding (the app passes it).
+        #[arg(long = "key", hide = true, value_name = "KEY")]
+        keybinding: Option<String>,
         #[command(flatten)]
         target: Target,
         /// Hear events from every session, not only this one (or -s's).
@@ -473,8 +486,9 @@ async fn run(cli: Cli) -> Result<i32> {
     if let Cmd::Actions = &cmd {
         return actions_cmd(cli.json).await;
     }
-    if let Cmd::Do { script, args, target, all, run_for, fail_fast } = cmd {
-        return do_cmd(&cli.host, script, args, target.session, all, run_for, fail_fast).await;
+    if let Cmd::Do { script, args, eval, json_args, origin, keybinding, target, all, run_for, fail_fast } = cmd {
+        let req = DoRequest { script, args, eval, json_args, origin, keybinding, session: target.session, all, run_for, fail_fast, json: cli.json };
+        return do_cmd(&cli.host, req).await;
     }
     if let Cmd::Up { layout } = &cmd {
         return up(layout.as_deref(), cli.host.as_deref()).await;
@@ -928,11 +942,25 @@ async fn up(name: Option<&str>, host: Option<&str>) -> Result<i32> {
     let text = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
     let plan = layout::plan(&layout::parse(&text)?, host)?;
     let title = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| name.to_string());
+    let started = start_layout(&plan, &title, None).await?;
+    let tabs = plan.iter().map(|p| p.tab).max().map_or(0, |t| t + 1);
     let title = swarm_proto::clean_text(&title);
+    println!("started {title}: {} session{} in {tabs} tab{}", started.len(), plural(started.len()), plural(tabs));
+    Ok(0)
+}
+
+/// Starts a layout's sessions, each on its host, and types each one's command
+/// once its shell is ready. The app opens them as tabs with their panes split.
+/// `local` is the connection to use for sessions on this machine (or `--host`'s).
+pub(crate) async fn start_layout(plan: &[layout::Planned], title: &str, local: Option<(&Option<String>, Client)>) -> Result<Vec<(layout::Planned, SessionInfo)>> {
+    let title = swarm_proto::clean_text(title);
     let token = format!("{:x}{:x}", now_ms(), std::process::id());
     let mut clients: HashMap<Option<String>, Client> = HashMap::new();
+    if let Some((host, c)) = local {
+        clients.insert(host.clone(), c);
+    }
     let mut started = Vec::new();
-    for p in &plan {
+    for p in plan {
         if !clients.contains_key(&p.host) {
             clients.insert(p.host.clone(), connect(&p.host).await?);
         }
@@ -946,14 +974,14 @@ async fn up(name: Option<&str>, host: Option<&str>) -> Result<i32> {
             ui: layout::metadata(p, &title, &token),
         };
         let info = client.create(opts).await.with_context(|| format!("start {}", p.name.as_deref().unwrap_or("a session")))?;
-        started.push((p.clone(), info.id));
+        started.push((p.clone(), info));
     }
     // Commands are typed once each shell has drawn its prompt.
     let mut runs = Vec::new();
-    for (p, id) in &started {
+    for (p, info) in &started {
         let Some(cmd) = p.run.clone() else { continue };
         let client = clients[&p.host].clone();
-        let id = id.clone();
+        let id = info.id.clone();
         runs.push(tokio::spawn(async move {
             let deadline = Instant::now() + Duration::from_secs(10);
             while Instant::now() < deadline {
@@ -969,9 +997,30 @@ async fn up(name: Option<&str>, host: Option<&str>) -> Result<i32> {
     for r in runs {
         r.await??;
     }
-    let tabs = plan.iter().map(|p| p.tab).max().map_or(0, |t| t + 1);
-    println!("started {title}: {} session{} in {tabs} tab{}", started.len(), plural(started.len()), plural(tabs));
-    Ok(0)
+    Ok(started)
+}
+
+/// Everything a session's output still holds, as plain text (escapes taken out).
+#[cfg_attr(not(feature = "lua"), allow(dead_code))]
+pub(crate) async fn history_text(client: &Client, id: &str) -> Result<String> {
+    let mut att = client.attach(id, AttachMode::History, None, true).await?;
+    let end = att.live_from;
+    let mut text = TextFilter::default();
+    let mut out = Vec::new();
+    let mut at = att.replay_from;
+    while at < end {
+        match att.recv().await {
+            Some(StreamEvent::Output { offset, data, .. }) => {
+                let keep = &data[..data.len().min(end.saturating_sub(offset) as usize)];
+                out.extend(text.feed(keep));
+                at = offset + data.len() as u64;
+            }
+            Some(StreamEvent::Exited { .. }) => {}
+            Some(StreamEvent::Lagged { .. } | StreamEvent::Closed { .. }) | None => break,
+        }
+    }
+    let _ = att.detach().await;
+    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
 fn plural(n: usize) -> &'static str {
@@ -1499,7 +1548,7 @@ fn terminal_size() -> Size {
     }
 }
 
-fn parse_signal(s: &str) -> Result<i32> {
+pub(crate) fn parse_signal(s: &str) -> Result<i32> {
     if let Ok(n) = s.parse::<i32>() {
         return Ok(n);
     }
@@ -2000,47 +2049,111 @@ fn report_config_errors(cfg: &lua::config::Config) {
     }
 }
 
-#[cfg(feature = "lua")]
-async fn do_cmd(
-    host: &Option<String>,
-    script: String,
+/// What `swarmctl do` was asked.
+#[cfg_attr(not(feature = "lua"), allow(dead_code))]
+struct DoRequest {
+    script: Option<String>,
     args: Vec<String>,
+    eval: Option<String>,
+    json_args: Option<String>,
+    origin: String,
+    keybinding: Option<String>,
     session: Option<String>,
     all: bool,
     run_for: Option<Duration>,
     fail_fast: bool,
-) -> Result<i32> {
+    json: bool,
+}
+
+/// `--args`: a JSON object, or `@file` holding one.
+#[cfg_attr(not(feature = "lua"), allow(dead_code))]
+fn json_args(text: Option<&str>) -> Result<Option<serde_json::Value>> {
+    let Some(text) = text else { return Ok(None) };
+    let text = match text.strip_prefix('@') {
+        Some(path) => std::fs::read_to_string(path).with_context(|| format!("read {path}"))?,
+        None => text.to_string(),
+    };
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| Exit(2, format!("--args: bad JSON: {e}")))?;
+    if !v.is_object() {
+        return Err(Exit(2, "--args: expected a JSON object, like {\"name\": \"x\"}".into()).into());
+    }
+    Ok(Some(v))
+}
+
+#[cfg(feature = "lua")]
+async fn do_cmd(host: &Option<String>, req: DoRequest) -> Result<i32> {
     let client = connect(host).await?;
-    let session = match session {
+    let session = match req.session {
         Some(q) => Some(find(&client, &q).await?.id),
         None if host.is_none() => std::env::var("SWARM_SESSION_ID").ok().filter(|s| !s.is_empty()),
         None => None,
     };
-    let rt = lua::Runtime::new(Some(client), host.clone(), session)?;
+    let rt = lua::Runtime::new(Some(client), host.clone(), session.clone())?;
+    if req.all || session.is_none() {
+        rt.hear_all();
+    }
+    rt.set_keybinding(req.keybinding.clone());
     let cfg = rt.load_config(&lua::config_path()).await;
-    let path = std::path::Path::new(&script);
-    // An action defined in init.lua wins over a file of the same name in this folder.
-    let is_script = script.ends_with(".lua") || script.contains('/') || (!cfg.actions.contains_key(&script) && path.is_file());
-    if is_script {
-        rt.run_script(path, &args).await?;
-    } else {
-        report_config_errors(&cfg);
-        let Some(action) = cfg.actions.get(&script) else {
-            return Err(Exit(2, format!("no action named {script:?} in {} (see swarmctl actions)", cfg.path)).into());
-        };
-        let args = lua::config::parse_cli_args(action, &args).map_err(|e| Exit(2, e))?;
-        if let Some(out) = rt.run_action(&script, args, "api").await? {
+    let extra = json_args(req.json_args.as_deref())?;
+    let source = match (&req.eval, &req.script) {
+        (Some(code), _) => Some(lua::Source::Text { name: "-e".into(), code: code.clone() }),
+        (None, Some(s)) if s == "-" => {
+            let mut code = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut code).context("read the script from standard input")?;
+            Some(lua::Source::Text { name: "stdin".into(), code })
+        }
+        (None, Some(s)) => {
+            let path = std::path::Path::new(s);
+            // An action defined in init.lua wins over a file of the same name in this folder.
+            let is_script = s.ends_with(".lua") || s.contains('/') || (!cfg.actions.contains_key(s) && path.is_file());
+            is_script.then(|| lua::Source::File(path.to_path_buf()))
+        }
+        (None, None) => None,
+    };
+    let result = match source {
+        Some(source) => rt.run_script(source, &req.args, extra).await,
+        None => {
+            let name = req.script.unwrap_or_default();
+            report_config_errors(&cfg);
+            let Some(action) = cfg.actions.get(&name) else {
+                return Err(Exit(2, format!("no action named {name:?} in {} (see swarmctl actions)", cfg.path)).into());
+            };
+            let mut args = lua::config::parse_cli_words(action, &req.args).map_err(|e| Exit(2, e))?;
+            if let (Some(serde_json::Value::Object(extra)), Some(obj)) = (extra, args.as_object_mut()) {
+                obj.extend(extra);
+            }
+            // A function bound to a key gets the key as ev.keybinding.
+            if let (true, Some(key), Some(obj)) = (name.starts_with("_key_"), &req.keybinding, args.as_object_mut()) {
+                obj.entry("keybinding").or_insert_with(|| key.clone().into());
+            }
+            lua::config::check_args(action, &args).map_err(|e| Exit(2, e))?;
+            rt.run_action(&name, args, &req.origin).await
+        }
+    };
+    let out = match result {
+        Ok(out) => out,
+        Err(e) => {
+            rt.finish();
+            return Err(e);
+        }
+    };
+    if let Some(out) = out {
+        if req.json {
             print_json(&out)?;
+        } else {
+            println!("{}", serde_json::to_string(&out)?);
         }
     }
     // A script or an action that set handlers or timers keeps running until they're done.
-    if let Some(code) = rt.stopped() {
-        return Ok(code);
-    }
-    if !rt.has_work() {
-        return Ok(0);
-    }
-    rt.listen(&lua::DoOpts { all, run_for, fail_fast }).await
+    let code = if let Some(code) = rt.stopped() {
+        code
+    } else if !rt.has_work() {
+        0
+    } else {
+        rt.listen(&lua::DoOpts { all: req.all, run_for: req.run_for, fail_fast: req.fail_fast }).await?
+    };
+    rt.finish();
+    Ok(code)
 }
 
 #[cfg(not(feature = "lua"))]
@@ -2054,14 +2167,6 @@ async fn actions_cmd(_: bool) -> Result<i32> {
 }
 
 #[cfg(not(feature = "lua"))]
-async fn do_cmd(
-    _: &Option<String>,
-    _: String,
-    _: Vec<String>,
-    _: Option<String>,
-    _: bool,
-    _: Option<Duration>,
-    _: bool,
-) -> Result<i32> {
+async fn do_cmd(_: &Option<String>, _: DoRequest) -> Result<i32> {
     bail!("this swarmctl was built without Lua")
 }

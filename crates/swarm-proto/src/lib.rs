@@ -201,7 +201,40 @@ pub enum Request {
     Unshare { id: Option<SessionId> },
     /// The sessions being shared. Answered with [`Response::Shares`].
     Shares,
+    /// Start receiving [`ServerMsg::App`] on this connection: requests for the
+    /// app to perform one of its actions (`actions`, what the app asks for),
+    /// and what the app reports happened in it (`events`, what scripts ask for).
+    SubscribeApp { actions: bool, events: bool },
+    /// Pass `msg` to the connections that asked for its kind with
+    /// [`Request::SubscribeApp`]. Answered with [`Response::Delivered`].
+    App(AppMsg),
 }
+
+/// A message between scripts and the app, passed on by the daemon: an action
+/// for the app to perform, or something that happened in the app.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct AppMsg {
+    pub kind: AppMsgKind,
+    /// The action (`pane.split`) or the event (`focus`).
+    pub name: String,
+    /// The session it's about, if any.
+    pub session: Option<SessionId>,
+    /// For an action, the app instance that should perform it (`None`: any app
+    /// that shows the session, or every app when there is no session). For an
+    /// event, the app instance it came from.
+    pub app: Option<String>,
+    /// Arguments (an action) or fields (an event), as JSON text.
+    pub args: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppMsgKind {
+    Action,
+    Event,
+}
+
+/// Longest [`AppMsg::args`] the daemon passes on.
+pub const MAX_APP_ARGS: usize = 64 * 1024;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub enum Response {
@@ -227,6 +260,8 @@ pub enum Response {
     Found(SearchResults),
     Shared(ShareInfo),
     Shares(Vec<ShareInfo>),
+    /// How many connections an [`AppMsg`] was passed to.
+    Delivered(u32),
 }
 
 /// A session shared read-only with another local user.
@@ -384,6 +419,8 @@ pub enum ServerMsg {
     // New variants go last. Sent only after `Request::SubscribeStatus`.
     /// A session's program status changed.
     Status { id: SessionId, status: ProgramStatus },
+    /// Sent only after `Request::SubscribeApp`.
+    App(AppMsg),
 }
 
 // ---------------------------------------------------------------------------

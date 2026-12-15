@@ -26,6 +26,11 @@ pub const KINDS: &[&str] = &[
     "bell",
     "notification",
     "command",
+    "resized",
+    "ports",
+    "focus",
+    "keymap",
+    "app",
 ];
 
 /// One thing that happened to a session.
@@ -56,12 +61,6 @@ impl Watcher {
         let events = client.subscribe().await?;
         let infos = client.list().await?.into_iter().map(|s| (s.id.clone(), s)).collect();
         Ok(Watcher { infos, statuses, events, changes })
-    }
-
-    /// The sessions as last seen.
-    #[cfg_attr(not(feature = "lua"), allow(dead_code))]
-    pub fn session(&self, id: &str) -> Option<&SessionInfo> {
-        self.infos.get(id)
     }
 
     /// Waits for the next update and returns its events (maybe none).
@@ -131,6 +130,10 @@ pub fn session_changes(old: &SessionInfo, new: &SessionInfo, out: &mut Vec<Event
         let fg = new.foreground.clone().unwrap_or_default();
         out.push(event("foreground", new, fg, serde_json::json!({ "foreground": new.foreground })));
     }
+    if old.size != new.size {
+        let (cols, rows) = (new.size.cols, new.size.rows);
+        out.push(event("resized", new, format!("{cols}x{rows}"), serde_json::json!({ "cols": cols, "rows": rows })));
+    }
     for c in new.clients.iter().filter(|c| !old.clients.iter().any(|o| o.client_id == c.client_id)) {
         out.push(event("attached", new, c.name.clone(), serde_json::json!({ "client": c.name, "readonly": c.readonly })));
     }
@@ -180,6 +183,13 @@ pub fn canonical(name: &str) -> Option<&'static str> {
         "terminal.bell" => "bell",
         "program.status" | "status_changed" => "status",
         "command_finished" => "command",
+        "terminal.size_changed" | "size_changed" => "resized",
+        "terminal.ports_changed" | "ports_changed" => "ports",
+        "focus_changed" | "active_window_changed" | "focused" => "focus",
+        // The app attaches a client for each pane that shows a session.
+        "block_created" | "pane_created" | "pane_opened" => "attached",
+        "block_closed" | "pane_closed" => "detached",
+        "keymap_changed" | "config_reloaded" => "keymap",
         _ => return None,
     })
 }

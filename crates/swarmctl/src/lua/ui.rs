@@ -24,12 +24,16 @@ pub struct Question {
     /// `None` asks for text; `Some` for a choice from the list.
     pub items: Option<Vec<Item>>,
     pub multiple: bool,
+    /// A pick that also takes typed text matching no item.
+    pub allow_other: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Answer {
     Text(String),
     Picked(Vec<String>),
+    /// Typed text that matches no item, with `allow_other`.
+    Other(String),
     /// Why there's no answer: `cancelled`, `timeout` or `unavailable`.
     None(&'static str),
 }
@@ -87,7 +91,11 @@ fn ask_terminal(q: &Question) -> Answer {
                 let mark = if it.selected { "*" } else { " " };
                 let _ = writeln!(err, "{mark}{:>3}. {}{sub}", i + 1, it.title);
             }
-            let prompt = if q.multiple { "Numbers (like 1 3), or text to match: " } else { "Number, or text to match: " };
+            let prompt = match (q.multiple, q.allow_other) {
+                (true, _) => "Numbers (like 1 3), or text to match: ",
+                (false, false) => "Number, or text to match: ",
+                (false, true) => "Number, text to match, or your own answer: ",
+            };
             loop {
                 let Some(line) = read(prompt, &mut err) else { return Answer::None("cancelled") };
                 let line = line.trim();
@@ -100,6 +108,7 @@ fn ask_terminal(q: &Question) -> Answer {
                 }
                 match pick_from(items, line, q.multiple) {
                     Ok(ids) => return Answer::Picked(ids),
+                    Err(_) if q.allow_other && line.parse::<usize>().is_err() => return Answer::Other(line.to_string()),
                     Err(why) => {
                         let _ = writeln!(err, "{why}");
                     }
@@ -143,6 +152,9 @@ end run"#,
         Some(items) => {
             let mut args = vec![q.title.clone(), if q.multiple { "1".into() } else { "0".into() }, q.confirm.clone().unwrap_or_else(|| "OK".into())];
             args.extend(items.iter().enumerate().map(|(i, it)| label(i, it)));
+            if q.allow_other {
+                args.push(OTHER.to_string());
+            }
             (
                 r#"on run argv
   set theItems to items 4 thru -1 of argv
@@ -174,6 +186,13 @@ end run"#,
     let text = String::from_utf8_lossy(&out.stdout).trim_end_matches('\n').to_string();
     match &q.items {
         None => Answer::Text(text),
+        Some(_) if q.allow_other && text.lines().any(|l| l == OTHER) => {
+            let ask = Question { items: None, allow_other: false, value: None, ..q.clone() };
+            match Box::pin(ask_dialog(&ask)).await {
+                Answer::Text(t) => Answer::Other(t),
+                other => other,
+            }
+        }
         Some(items) => {
             let ids = text
                 .lines()
@@ -184,6 +203,9 @@ end run"#,
         }
     }
 }
+
+/// The last row of a dialog's list when the person may type their own answer.
+const OTHER: &str = "Other…";
 
 /// A list row with its number in front, so equal titles stay apart.
 fn label(i: usize, it: &Item) -> String {

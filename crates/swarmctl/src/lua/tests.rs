@@ -89,8 +89,15 @@ swarm.set("someday.maybe", 1)
 
 #[test]
 fn session_calls_wait_for_an_action() {
-    let (_, c) = load(&[("init.lua", "local s = swarm.sessions()\n")]);
-    assert!(errors(&c)[0].contains("isn't available while init.lua loads"), "{:?}", errors(&c));
+    // Skipped with a warning at its line; the rest of the file still loads.
+    let (_, c) = load(&[(
+        "init.lua",
+        "swarm.bind(\"cmd+t\", \"tab.new\")\nlocal s, why = swarm.sessions()\nassert(s == nil and why)\nswarm.bind(\"cmd+d\", \"pane.split\")\n",
+    )]);
+    assert!(errors(&c).is_empty(), "{:?}", errors(&c));
+    assert_eq!(c.bindings.len(), 2);
+    let w: Vec<String> = c.diagnostics.iter().map(|d| d.to_string()).collect();
+    assert_eq!(w, vec!["warning init.lua:2: swarm.sessions isn't available while init.lua loads; call it from an action, or run it in a script"]);
 }
 
 #[test]

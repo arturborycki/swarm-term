@@ -1,27 +1,33 @@
 //! Lua configuration and automation: `~/.config/swarm/init.lua` (key bindings,
 //! modes, custom actions, settings) and scripts run with `swarmctl do`, which
-//! can drive sessions and react to their events.
+//! can drive sessions and the app, run commands and react to events.
 //!
 //! The API is the `swarm` table. See `docs/LUA.md` for the reference.
 
 pub mod config;
+mod events;
+mod exec;
 pub mod keyspec;
+mod sessions;
 pub mod ui;
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use mlua::{Function, Lua, LuaSerdeExt, MultiValue, Table, Value};
 use swarm_client::Client;
-use swarm_proto::{CreateOpts, MetaUpdate, SessionInfo, SessionState, Size};
+use swarm_proto::{AppMsg, AppMsgKind, SessionInfo, SessionState};
 use tokio::time::Instant;
 
-use crate::watch::{self, Watcher};
+use crate::watch;
 use config::{Action, Config};
+use events::Item;
 
 /// `$SWARM_CONFIG`, else `$XDG_CONFIG_HOME/swarm/init.lua`, else `~/.config/swarm/init.lua`.
 pub fn config_path() -> PathBuf {
@@ -54,7 +60,42 @@ struct Timer {
     f: Function,
 }
 
-struct State {
+/// A daemon that Lua calls go to: this machine's (or `--host`'s), or another
+/// host's through `swarm.server`, connected when first used.
+pub struct Conn {
+    pub host: Option<String>,
+    /// The daemon `swarmctl do` was started against: calls default to its current session.
+    pub primary: bool,
+    client: RefCell<Option<Client>>,
+}
+
+impl Conn {
+    async fn client(&self) -> Result<Client, String> {
+        if let Some(c) = self.client.borrow().clone() {
+            return Ok(c);
+        }
+        if self.primary {
+            return Err("not connected to a daemon".into());
+        }
+        let c = match &self.host {
+            Some(h) => Client::connect_ssh(h, "swarmctl").await,
+            None => Client::connect_local("swarmctl").await,
+        }
+        .map_err(|e| format!("{e:#}"))?;
+        *self.client.borrow_mut() = Some(c.clone());
+        Ok(c)
+    }
+}
+
+/// An app action asked for with `swarm.app.queue` while an action the app
+/// started runs: performed once it returns.
+struct Queued {
+    name: String,
+    session: Option<String>,
+    args: serde_json::Value,
+}
+
+pub(crate) struct State {
     phase: Phase,
     config: Config,
     action_fns: HashMap<String, Function>,
@@ -65,8 +106,42 @@ struct State {
     stop: Option<i32>,
     /// The session API calls act on by default.
     session: Option<String>,
-    client: Option<Client>,
-    host: Option<String>,
+    conn: Rc<Conn>,
+    servers: HashMap<String, Rc<Conn>>,
+    /// The sessions a script hears: its own and the ones it started. `None`: every session.
+    scope: Option<HashSet<String>>,
+    /// Events `swarm.wait` passed over, for the handlers.
+    pending: events::Pending,
+    tx: events::Tx,
+    rx: Rc<tokio::sync::Mutex<events::Rx>>,
+    following: bool,
+    ports: Arc<AtomicBool>,
+    lost: Option<String>,
+    /// The app instance that started this action (`$SWARM_APP_ID`).
+    app_id: Option<String>,
+    /// The key that ran the action (`ctx.keybinding`), when the app ran it.
+    keybinding: Option<String>,
+    /// While an action the app started runs: what `swarm.app.queue` asked for.
+    queued: Option<Vec<Queued>>,
+    execs: HashMap<u64, Rc<exec::Exec>>,
+    next_exec: u64,
+}
+
+impl State {
+    /// The script hears session `id` from now on.
+    fn hear(&mut self, id: &str) {
+        if let Some(s) = &mut self.scope {
+            s.insert(id.to_string());
+        }
+    }
+
+    fn in_scope(&self, id: &str) -> bool {
+        id.is_empty() || self.scope.as_ref().is_none_or(|s| s.contains(id))
+    }
+
+    fn client(&self) -> Option<Client> {
+        self.conn.client.borrow().clone()
+    }
 }
 
 /// One Lua state: the configuration, then maybe a script or an action.
@@ -82,15 +157,29 @@ pub struct DoOpts {
     pub fail_fast: bool,
 }
 
-type Shared = Rc<RefCell<State>>;
+/// Where a script's code comes from.
+pub enum Source {
+    File(PathBuf),
+    /// `-e`, or standard input with `-`.
+    Text { name: String, code: String },
+}
 
-fn rt_err(msg: impl std::fmt::Display) -> mlua::Error {
+pub(crate) type Shared = Rc<RefCell<State>>;
+
+pub(crate) fn rt_err(msg: impl std::fmt::Display) -> mlua::Error {
     mlua::Error::runtime(msg)
 }
 
+/// What `swarm.stop` raises to end the Lua that called it; never reported.
+const STOP: &str = "swarm.stop";
+
 /// `init.lua:3`: where the Lua code calling into Rust is.
 fn here(lua: &Lua) -> String {
-    lua.inspect_stack(1, |d| {
+    here_at(lua, 1)
+}
+
+fn here_at(lua: &Lua, level: usize) -> String {
+    lua.inspect_stack(level, |d| {
         let src = d.source();
         let file = src.short_src.map(|s| s.to_string()).unwrap_or_default();
         let file = Path::new(&file).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or(file);
@@ -127,6 +216,22 @@ fn args_json(lua: &Lua, v: Value) -> mlua::Result<serde_json::Value> {
     })
 }
 
+/// `n=2` is a number, `on=true` a boolean, anything else a string.
+pub fn typed_word(v: &str) -> serde_json::Value {
+    match v {
+        "true" => return true.into(),
+        "false" => return false.into(),
+        _ => {}
+    }
+    if let Ok(n) = v.parse::<i64>() {
+        return n.into();
+    }
+    match v.parse::<f64>() {
+        Ok(f) if f.is_finite() && !v.starts_with(['+', '.']) && !v.ends_with('.') => serde_json::json!(f),
+        _ => v.into(),
+    }
+}
+
 /// A session as Lua sees it.
 pub fn session_json(s: &SessionInfo, host: Option<&str>) -> serde_json::Value {
     let (state, code, signal) = match &s.state {
@@ -147,6 +252,7 @@ pub fn session_json(s: &SessionInfo, host: Option<&str>) -> serde_json::Value {
         "alt_screen": s.alt_screen,
         "clients": s.clients.len(),
         "meta": s.ui,
+        "size": { "cols": s.size.cols, "rows": s.size.rows },
         "created_ms": s.created_ms,
         "last_output_ms": s.last_output_ms,
         "last_input_ms": s.last_input_ms,
@@ -154,9 +260,79 @@ pub fn session_json(s: &SessionInfo, host: Option<&str>) -> serde_json::Value {
     })
 }
 
+/// The hosts the app connects to, as `swarm.servers()` lists them.
+fn known_hosts() -> Vec<String> {
+    std::fs::read_to_string(swarm_proto::paths::state_dir().join("hosts"))
+        .map(|s| s.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// The next thing for the script's Lua, waiting until `deadline` at most.
+/// `None` when the deadline passed, or when someone else is reading (a
+/// handler inside `swarm.wait`); then only `deadline` ends the wait.
+async fn next_item(st: &Shared, deadline: Option<Instant>) -> Option<Item> {
+    let rx = st.borrow().rx.clone();
+    let wait = async {
+        match rx.try_lock() {
+            Ok(mut rx) => rx.recv().await,
+            Err(_) => std::future::pending().await,
+        }
+    };
+    match deadline {
+        Some(d) => tokio::time::timeout_at(d, wait).await.ok().flatten(),
+        None => wait.await,
+    }
+}
+
+/// Runs a started command's output callback.
+async fn on_output(lua: &Lua, st: &Shared, exec: u64, stderr: bool, data: Vec<u8>) {
+    let f = st.borrow().execs.get(&exec).and_then(|e| if stderr { e.stderr_cb.clone() } else { e.stdout_cb.clone() });
+    let Some(f) = f else { return };
+    let Ok(s) = lua.create_string(&data) else { return };
+    if let Err(e) = f.call_async::<()>(s).await {
+        if st.borrow().stop.is_none() {
+            eprintln!("Error: {}", short_error(&e));
+        }
+    }
+}
+
+/// Handles what arrives while Lua waits for something else: output goes to
+/// its callbacks, events are kept for the handlers.
+async fn absorb(lua: &Lua, st: &Shared, item: Item) {
+    match item {
+        Item::Output { exec, stderr, data } => on_output(lua, st, exec, stderr, data).await,
+        Item::Event(ev) => st.borrow_mut().pending.push(ev),
+        Item::Lost(why) => st.borrow_mut().lost = Some(why),
+    }
+}
+
+/// Waits for `fut` (or `deadline`), running output callbacks meanwhile.
+/// `None`: the deadline passed first.
+pub(crate) async fn idle_until<T>(lua: &Lua, st: &Shared, fut: impl std::future::Future<Output = T>, deadline: Option<Instant>) -> mlua::Result<Option<T>> {
+    tokio::pin!(fut);
+    loop {
+        let timeout = async {
+            match deadline {
+                Some(d) => tokio::time::sleep_until(d).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            out = &mut fut => return Ok(Some(out)),
+            _ = timeout => return Ok(None),
+            item = next_item(st, None) => match item {
+                Some(item) => absorb(lua, st, item).await,
+                None => std::future::pending::<()>().await,
+            },
+        }
+    }
+}
+
 impl Runtime {
     pub fn new(client: Option<Client>, host: Option<String>, session: Option<String>) -> Result<Runtime> {
         let lua = Lua::new();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let scope = session.as_ref().map(|s| HashSet::from([s.clone()]));
         let state = Rc::new(RefCell::new(State {
             phase: Phase::Config,
             config: Config::default(),
@@ -167,12 +343,29 @@ impl Runtime {
             next_timer: 1,
             stop: None,
             session,
-            client,
-            host,
+            conn: Rc::new(Conn { host, primary: true, client: RefCell::new(client) }),
+            servers: HashMap::new(),
+            scope,
+            pending: events::Pending::default(),
+            tx,
+            rx: Rc::new(tokio::sync::Mutex::new(rx)),
+            following: false,
+            ports: Arc::new(AtomicBool::new(false)),
+            lost: None,
+            app_id: std::env::var("SWARM_APP_ID").ok().filter(|s| !s.is_empty()),
+            keybinding: None,
+            queued: None,
+            execs: HashMap::new(),
+            next_exec: 1,
         }));
         let rt = Runtime { lua, state };
         rt.install().map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(rt)
+    }
+
+    /// `--all`: hear every session, not only the script's own.
+    pub fn hear_all(&self) {
+        self.state.borrow_mut().scope = None;
     }
 
     /// Loads `path` as the configuration. Bad calls are recorded and skipped;
@@ -194,7 +387,8 @@ impl Runtime {
                 let chunk = self.lua.load(text).set_name(format!("@{}", path.display()));
                 if let Err(e) = chunk.exec_async().await {
                     let msg = short_error(&e);
-                    self.state.borrow_mut().config.error("", msg);
+                    let (src, msg) = split_source(&msg);
+                    self.state.borrow_mut().config.error(&src, msg);
                     // Like a reload that fails: nothing from this load is kept.
                     let mut st = self.state.borrow_mut();
                     let diags = std::mem::take(&mut st.config.diagnostics);
@@ -217,17 +411,42 @@ impl Runtime {
         Ok(())
     }
 
-    /// Runs custom action `name` with `args` (already checked), as `origin`.
+    /// The key that ran the action, for `ctx.keybinding`.
+    pub fn set_keybinding(&self, key: Option<String>) {
+        self.state.borrow_mut().keybinding = key;
+    }
+
+    /// Starts following the daemon's events, once.
+    fn follow(&self) {
+        follow(&self.state);
+    }
+
+    /// Runs custom action `name` with `args` (already checked), as `origin`:
+    /// `api` (the command line), `key` or `palette` (the app), or `script`.
     pub async fn run_action(&self, name: &str, args: serde_json::Value, origin: &str) -> Result<Option<serde_json::Value>> {
         let f = self.state.borrow().action_fns.get(name).cloned();
         let Some(f) = f else { bail!("no action named {name:?} in {}", config_path().display()) };
+        let from_app = matches!(origin, "key" | "palette" | "app");
+        if from_app {
+            self.state.borrow_mut().queued = Some(Vec::new());
+        }
         let ctx = self.ctx(origin, None)?;
         let args = to_lua(&self.lua, &args).map_err(lua_anyhow)?;
         let args = match args {
             Value::Table(t) => t,
             _ => self.lua.create_table().map_err(lua_anyhow)?,
         };
-        let out: Value = f.call_async((ctx, args)).await.map_err(lua_anyhow)?;
+        let out = f.call_async::<Value>((ctx, args)).await;
+        let queued = self.state.borrow_mut().queued.take();
+        let out = match out {
+            Ok(v) => v,
+            Err(_) if self.stopped().is_some() => Value::Nil,
+            Err(e) => return Err(lua_anyhow(e)),
+        };
+        // What the action queued for the app, in order, now that it has returned.
+        for q in queued.unwrap_or_default() {
+            send_app_action(&self.state, q).await.map_err(lua_anyhow)?;
+        }
         if matches!(out, Value::Nil) {
             return Ok(None);
         }
@@ -235,40 +454,46 @@ impl Runtime {
     }
 
     fn ctx(&self, origin: &str, ev_session: Option<(&str, &str)>) -> Result<Table> {
-        let t = self.lua.create_table().map_err(lua_anyhow)?;
-        let st = self.state.borrow();
-        let (id, name) = match ev_session {
-            Some((id, name)) => (Some(id.to_string()), Some(name.to_string())),
-            None => (st.session.clone(), None),
-        };
-        t.set("session_id", id).map_err(lua_anyhow)?;
-        t.set("session_name", name).map_err(lua_anyhow)?;
-        t.set("host", st.host.clone()).map_err(lua_anyhow)?;
-        t.set("origin", origin).map_err(lua_anyhow)?;
-        Ok(t)
+        ctx_table(&self.lua, &self.state, origin, ev_session).map_err(lua_anyhow)
     }
 
-    /// Runs a script file; `args` become `swarm.args`.
-    pub async fn run_script(&self, path: &Path, args: &[String]) -> Result<()> {
-        let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    /// Runs a script; `words` and `json` become `swarm.args`. Returns what the script returned.
+    pub async fn run_script(&self, source: Source, words: &[String], json: Option<serde_json::Value>) -> Result<Option<serde_json::Value>> {
+        let (name, text, dir) = match source {
+            Source::File(path) => {
+                let text = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+                let dir = path.parent().map(|d| if d.as_os_str().is_empty() { PathBuf::from(".") } else { d.to_path_buf() });
+                (path.display().to_string(), text, dir)
+            }
+            Source::Text { name, code } => (name, code, Some(PathBuf::from("."))),
+        };
         let swarm: Table = self.lua.globals().get("swarm").map_err(lua_anyhow)?;
         let t = self.lua.create_table().map_err(lua_anyhow)?;
-        for (i, a) in args.iter().enumerate() {
+        for (i, a) in words.iter().enumerate() {
             t.set(i + 1, a.as_str()).map_err(lua_anyhow)?;
             if let Some((k, v)) = a.split_once('=') {
-                t.set(k, v).map_err(lua_anyhow)?;
+                t.set(k, to_lua(&self.lua, &typed_word(v)).map_err(lua_anyhow)?).map_err(lua_anyhow)?;
+            }
+        }
+        if let Some(serde_json::Value::Object(m)) = json {
+            for (k, v) in m {
+                t.set(k, to_lua(&self.lua, &v).map_err(lua_anyhow)?).map_err(lua_anyhow)?;
             }
         }
         swarm.set("args", t).map_err(lua_anyhow)?;
-        if let Some(dir) = path.parent() {
-            self.set_require_dir(if dir.as_os_str().is_empty() { Path::new(".") } else { dir }).map_err(lua_anyhow)?;
+        if let Some(dir) = dir {
+            self.set_require_dir(&dir).map_err(lua_anyhow)?;
         }
-        self.lua
-            .load(text)
-            .set_name(format!("@{}", path.display()))
-            .exec_async()
-            .await
-            .map_err(|e| anyhow::anyhow!("{}", short_error(&e)))
+        if self.state.borrow().client().is_some() {
+            self.follow();
+        }
+        let out = self.lua.load(text).set_name(format!("@{name}")).call_async::<Value>(()).await;
+        match out {
+            Ok(Value::Nil) => Ok(None),
+            Ok(v) => Ok(Some(from_lua(&self.lua, v).map_err(lua_anyhow)?)),
+            Err(_) if self.stopped().is_some() => Ok(None),
+            Err(e) => Err(anyhow::anyhow!("{}", short_error(&e))),
+        }
     }
 
     /// Whether the script asked to hear events or set timers, so it keeps running.
@@ -281,20 +506,34 @@ impl Runtime {
         self.state.borrow().stop
     }
 
+    /// Stops the commands the script started, unless they were detached.
+    pub fn finish(&self) {
+        for e in self.state.borrow().execs.values() {
+            e.stop_unless_detached();
+        }
+    }
+
     /// Runs handlers and timers until the script stops. Returns the exit status.
     pub async fn listen(&self, opts: &DoOpts) -> Result<i32> {
-        let client = self.state.borrow().client.clone().context("not connected")?;
-        let scope = if opts.all { None } else { self.state.borrow().session.clone() };
-        let mut watcher = Watcher::start(&client).await?;
+        let client = self.state.borrow().client().context("not connected")?;
+        self.follow();
+        let primary = self.state.borrow().session.clone().filter(|_| !opts.all);
         {
-            let st = self.state.borrow();
-            let n = st.handlers.len();
-            let what = match &scope {
-                Some(id) => format!("session {}", watcher.session(id).map(|s| s.display_name().to_string()).unwrap_or_else(|| id.clone())),
+            let (n, timers) = {
+                let st = self.state.borrow();
+                (st.handlers.len(), st.timers.len())
+            };
+            let what = match &primary {
+                Some(id) => {
+                    let name = client.list().await.ok().and_then(|l| l.into_iter().find(|s| s.id == *id)).map(|s| s.display_name().to_string());
+                    format!("session {}", name.unwrap_or_else(|| id.clone()))
+                }
                 None => "every session".to_string(),
             };
             if n > 0 {
                 eprintln!("listening: {n} handler{}, {what}; Ctrl-C to stop", if n == 1 { "" } else { "s" });
+            } else if timers > 0 {
+                eprintln!("running: {timers} timer{}; Ctrl-C to stop", if timers == 1 { "" } else { "s" });
             }
         }
         let deadline = opts.run_for.map(|d| Instant::now() + d);
@@ -307,6 +546,19 @@ impl Runtime {
             if !self.has_work() {
                 return Ok(0);
             }
+            // Events swarm.wait passed over come first.
+            let held = self.state.borrow_mut().pending.pop();
+            if let Some(ev) = held {
+                if let Some(code) = self.on_event(ev, primary.as_deref(), opts).await? {
+                    return Ok(code);
+                }
+                continue;
+            }
+            if let Some(why) = self.state.borrow_mut().lost.take() {
+                if !self.state.borrow().handlers.is_empty() {
+                    bail!("{why}");
+                }
+            }
             let next_timer = self.state.borrow().timers.iter().map(|t| t.due).min();
             let wake = match (next_timer, deadline) {
                 (Some(a), Some(b)) => Some(a.min(b)),
@@ -318,7 +570,6 @@ impl Runtime {
                     None => std::future::pending().await,
                 }
             };
-            let no_handlers = self.state.borrow().handlers.is_empty();
             tokio::select! {
                 _ = &mut ctrl_c => return Ok(130),
                 _ = sleep => {
@@ -327,22 +578,34 @@ impl Runtime {
                     }
                     self.run_due_timers(opts).await?;
                 }
-                evs = watcher.next(&client), if !no_handlers => {
-                    for ev in evs? {
-                        if scope.as_ref().is_some_and(|s| *s != ev.id) {
-                            continue;
-                        }
-                        self.dispatch(&ev, opts).await?;
-                        if ev.kind == "removed" && scope.is_some() {
-                            return Ok(self.stopped().unwrap_or(0));
-                        }
-                        if self.stopped().is_some() {
-                            break;
+                item = next_item(&self.state, None) => match item {
+                    Some(Item::Event(ev)) => {
+                        if let Some(code) = self.on_event(ev, primary.as_deref(), opts).await? {
+                            return Ok(code);
                         }
                     }
-                }
+                    Some(Item::Lost(why)) => {
+                        if !self.state.borrow().handlers.is_empty() {
+                            bail!("{why}");
+                        }
+                    }
+                    Some(other) => absorb(&self.lua, &self.state, other).await,
+                    None => {}
+                },
             }
         }
+    }
+
+    /// An event for the handlers. `Some(code)`: the script is over.
+    async fn on_event(&self, ev: watch::Event, primary: Option<&str>, opts: &DoOpts) -> Result<Option<i32>> {
+        if !self.state.borrow().in_scope(&ev.id) {
+            return Ok(None);
+        }
+        self.dispatch(&ev, opts).await?;
+        if ev.kind == "removed" && primary == Some(ev.id.as_str()) {
+            return Ok(Some(self.stopped().unwrap_or(0)));
+        }
+        Ok(self.stopped())
     }
 
     async fn run_due_timers(&self, opts: &DoOpts) -> Result<()> {
@@ -366,8 +629,11 @@ impl Runtime {
             out
         };
         for (_, f) in due {
-            if let Err(e) = f.call_async::<()>(()).await {
-                report(&e, opts)?;
+            let ctx = self.ctx("timer", None)?;
+            if let Err(e) = f.call_async::<()>(ctx).await {
+                if self.stopped().is_none() {
+                    report(&e, opts)?;
+                }
             }
             if self.stopped().is_some() {
                 break;
@@ -388,21 +654,20 @@ impl Runtime {
         if handlers.is_empty() {
             return Ok(());
         }
-        let mut fields = ev.fields.clone();
-        if let Some(obj) = fields.as_object_mut() {
-            obj.insert("type".into(), ev.kind.into());
-            obj.insert("session_id".into(), ev.id.clone().into());
-            obj.insert("text".into(), ev.text.clone().into());
-        }
-        let ev_table = to_lua(&self.lua, &fields).map_err(lua_anyhow)?;
+        let ev_table = event_table(&self.lua, ev).map_err(lua_anyhow)?;
         let ctx = self.ctx("event", Some((&ev.id, &ev.name)))?;
         // API calls in a handler act on the event's session.
-        let saved = self.state.borrow_mut().session.replace(ev.id.clone());
+        let saved = if ev.id.is_empty() { None } else { Some(self.state.borrow_mut().session.replace(ev.id.clone())) };
         for f in handlers {
             let r = f.call_async::<()>((ctx.clone(), ev_table.clone())).await;
             if let Err(e) = r {
+                if self.stopped().is_some() {
+                    break;
+                }
                 if let Err(fatal) = report(&e, opts) {
-                    self.state.borrow_mut().session = saved;
+                    if let Some(saved) = saved {
+                        self.state.borrow_mut().session = saved;
+                    }
                     return Err(fatal);
                 }
             }
@@ -410,7 +675,9 @@ impl Runtime {
                 break;
             }
         }
-        self.state.borrow_mut().session = saved;
+        if let Some(saved) = saved {
+            self.state.borrow_mut().session = saved;
+        }
         Ok(())
     }
 
@@ -419,8 +686,9 @@ impl Runtime {
         let swarm = lua.create_table()?;
         swarm.set("version", swarm_proto::VERSION)?;
         swarm.set("config_path", config_path().display().to_string())?;
-        swarm.set("host", self.state.borrow().host.clone())?;
+        swarm.set("host", self.state.borrow().conn.host.clone())?;
         swarm.set("args", lua.create_table()?)?;
+        swarm.set("app_id", self.state.borrow().app_id.clone())?;
 
         // ---- Configuration (init.lua only) ----
         let st = self.state.clone();
@@ -428,7 +696,9 @@ impl Runtime {
             "bind",
             lua.create_function(move |lua, args: MultiValue| {
                 let at = here(lua);
-                config_only(&st, "swarm.bind")?;
+                if st.borrow().phase != Phase::Config {
+                    return Ok(Value::Nil); // A script's bindings reach no keymap.
+                }
                 let mut args = args.into_iter();
                 let key = args.next().unwrap_or(Value::Nil);
                 let target = args.next().unwrap_or(Value::Nil);
@@ -436,14 +706,14 @@ impl Runtime {
                 let mut s = st.borrow_mut();
                 let Value::String(key) = key else {
                     s.config.error(&at, format!("swarm.bind: expected a string, got {}", key.type_name()));
-                    return Ok(());
+                    return Ok(Value::Nil);
                 };
                 let key = key.to_string_lossy();
                 let spec = match config::parse_key(&key) {
                     Ok(spec) => spec,
                     Err(e) => {
                         s.config.error(&at, format!("swarm.bind: {e}"));
-                        return Ok(());
+                        return Ok(Value::Nil);
                     }
                 };
                 let action = match target {
@@ -451,7 +721,7 @@ impl Runtime {
                     Value::Function(f) => {
                         if spec.mode.is_some() {
                             s.config.error(&at, "swarm.bind: a binding in a mode must name an action; define one with swarm.action");
-                            return Ok(());
+                            return Ok(Value::Nil);
                         }
                         s.key_fns += 1;
                         let name = format!("_key_{}", s.key_fns);
@@ -472,23 +742,23 @@ impl Runtime {
                     }
                     other => {
                         s.config.error(&at, format!("swarm.bind: expected an action name or a function, got {}", other.type_name()));
-                        return Ok(());
+                        return Ok(Value::Nil);
                     }
                 };
                 if !matches!(extra, Value::Nil | Value::Table(_)) {
                     s.config.error(&at, format!("swarm.bind: arguments must be a table, got {}", extra.type_name()));
-                    return Ok(());
+                    return Ok(Value::Nil);
                 }
                 drop(s);
                 let args = match args_json(lua, extra) {
                     Ok(a) => a,
                     Err(e) => {
                         st.borrow_mut().config.error(&at, format!("swarm.bind: arguments: {e}"));
-                        return Ok(());
+                        return Ok(Value::Nil);
                     }
                 };
                 st.borrow_mut().config.bind(spec, action, args, &at);
-                Ok(())
+                Ok(Value::Nil)
             })?,
         )?;
 
@@ -497,12 +767,15 @@ impl Runtime {
             "unbind",
             lua.create_function(move |lua, (key, action): (Value, Value)| {
                 let at = here(lua);
-                config_only(&st, "swarm.unbind")?;
+                if st.borrow().phase != Phase::Config {
+                    return Ok(0);
+                }
                 // Everything is read before borrowing the state: a table's metamethods could
                 // call back into swarm.*.
                 enum Unbind {
                     Key(keyspec::KeySpec, Option<String>),
                     Mode(String),
+                    One(String, Option<String>, String),
                 }
                 let what = match key {
                     Value::String(k) => match config::parse_key(&k.to_string_lossy()) {
@@ -513,6 +786,13 @@ impl Runtime {
                             other => Err(format!("swarm.unbind: expected an action name, got {}", other.type_name())),
                         },
                     },
+                    // A binding from swarm.bindings(): that one binding.
+                    Value::Table(t) if t.contains_key("source").unwrap_or(false) => {
+                        match (t.get::<Option<String>>("key"), t.get::<Option<String>>("mode"), t.get::<Option<String>>("source")) {
+                            (Ok(Some(k)), Ok(m), Ok(Some(src))) => Ok(Unbind::One(k, m, src)),
+                            _ => Err("swarm.unbind: expected a binding from swarm.bindings()".to_string()),
+                        }
+                    }
                     Value::Table(t) => match t.get::<Option<String>>("mode") {
                         Ok(Some(m)) => Ok(Unbind::Mode(m)),
                         _ => Err("swarm.unbind: expected a key, or a table with mode = \"name\"".to_string()),
@@ -520,12 +800,24 @@ impl Runtime {
                     other => Err(format!("swarm.unbind: expected a string, got {}", other.type_name())),
                 };
                 let mut s = st.borrow_mut();
-                match what {
+                Ok(match what {
                     Ok(Unbind::Key(spec, action)) => s.config.unbind(spec, action, &at),
-                    Ok(Unbind::Mode(m)) => s.config.remove_mode(&m),
-                    Err(e) => s.config.error(&at, e),
-                }
-                Ok(())
+                    Ok(Unbind::Mode(m)) => {
+                        s.config.remove_mode(&m);
+                        0
+                    }
+                    Ok(Unbind::One(key, mode, src)) => {
+                        let full = match &mode {
+                            Some(m) => format!("{m}/{key}"),
+                            None => key,
+                        };
+                        s.config.unbind_one(&full, mode.as_deref(), &src)
+                    }
+                    Err(e) => {
+                        s.config.error(&at, e);
+                        0
+                    }
+                })
             })?,
         )?;
 
@@ -534,7 +826,9 @@ impl Runtime {
             "mode",
             lua.create_function(move |lua, (name, opts): (Value, Value)| {
                 let at = here(lua);
-                config_only(&st, "swarm.mode")?;
+                if st.borrow().phase != Phase::Config {
+                    return Ok(());
+                }
                 let Value::String(name) = name else {
                     st.borrow_mut().config.error(&at, format!("swarm.mode: expected a mode name, got {}", name.type_name()));
                     return Ok(());
@@ -575,7 +869,6 @@ impl Runtime {
             "action",
             lua.create_function(move |lua, def: Value| {
                 let at = here(lua);
-                config_only(&st, "swarm.action")?;
                 let Value::Table(def) = def else {
                     st.borrow_mut().config.error(&at, format!("swarm.action: expected a table, got {}", def.type_name()));
                     return Ok(());
@@ -690,7 +983,8 @@ impl Runtime {
             })?,
         )?;
 
-        // ---- Events and timers (scripts) ----
+
+        // ---- Events, timers and waiting ----
         let st = self.state.clone();
         swarm.set(
             "on",
@@ -700,18 +994,15 @@ impl Runtime {
                     st.borrow_mut().config.warn(&at, "swarm.on: handlers belong in scripts run with swarmctl do, not init.lua");
                     return Ok(());
                 }
-                let kind = if name == "*" || name == "any" {
-                    "*"
-                } else {
-                    match watch::canonical(&name) {
-                        Some(k) => k,
-                        None => {
-                            eprintln!("swarmctl: warning {}: swarm.on: no event is named {name:?} (one of {})", here(lua), watch::KINDS.join(", "));
-                            return Ok(());
-                        }
-                    }
+                let Some(kind) = event_kind(&name) else {
+                    eprintln!("swarmctl: warning {}: swarm.on: no event is named {name:?} (one of {})", here(lua), watch::KINDS.join(", "));
+                    return Ok(());
                 };
+                if kind == "ports" {
+                    st.borrow().ports.store(true, Ordering::Relaxed);
+                }
                 st.borrow_mut().handlers.push((kind, f));
+                follow(&st);
                 Ok(())
             })?,
         )?;
@@ -729,6 +1020,11 @@ impl Runtime {
                     }
                     let d = seconds(secs).map_err(|_| rt_err(format!("swarm.{fname}: bad interval {secs}")))?;
                     let mut s = st.borrow_mut();
+                    if s.timers.len() >= MAX_TIMERS {
+                        s.stop = Some(1);
+                        eprintln!("swarmctl: more than {MAX_TIMERS} timers at once: stopping (a handler that sets a timer for every event?)");
+                        return Err(rt_err(STOP));
+                    }
                     let id = s.next_timer;
                     s.next_timer += 1;
                     s.timers.push(Timer { id, due: Instant::now() + d, every: repeat.then_some(d), f });
@@ -741,416 +1037,896 @@ impl Runtime {
         swarm.set(
             "cancel",
             lua.create_function(move |_, id: u64| {
-                st.borrow_mut().timers.retain(|t| t.id != id);
-                Ok(())
+                let mut s = st.borrow_mut();
+                let before = s.timers.len();
+                s.timers.retain(|t| t.id != id);
+                Ok(s.timers.len() < before)
             })?,
         )?;
 
         let st = self.state.clone();
         swarm.set(
+            "active",
+            lua.create_function(move |_, id: u64| Ok(st.borrow().timers.iter().any(|t| t.id == id)))?,
+        )?;
+
+        // swarm.stop ends the Lua that called it right away.
+        let st = self.state.clone();
+        swarm.set(
             "stop",
-            lua.create_function(move |_, code: Option<i32>| {
+            lua.create_function(move |_, code: Option<i32>| -> mlua::Result<()> {
                 st.borrow_mut().stop = Some(code.unwrap_or(0));
-                Ok(())
+                Err(rt_err(STOP))
             })?,
         )?;
 
+        let st = self.state.clone();
         swarm.set(
             "sleep",
-            lua.create_async_function(|_, secs: f64| async move {
-                let d = seconds(secs).map_err(|_| rt_err(format!("swarm.sleep: bad duration {secs}")))?;
-                tokio::time::sleep(d).await;
-                Ok(())
+            lua.create_async_function(move |lua, secs: f64| {
+                let st = st.clone();
+                async move {
+                    let d = seconds(secs).map_err(|_| rt_err(format!("swarm.sleep: bad duration {secs}")))?;
+                    idle_until(&lua, &st, tokio::time::sleep(d), None).await?;
+                    Ok(())
+                }
+            })?,
+        )?;
+
+        let st = self.state.clone();
+        swarm.set(
+            "wait",
+            lua.create_async_function(move |lua, (name, a, b): (String, Value, Value)| {
+                let st = st.clone();
+                async move { wait(&lua, &st, &name, a, b).await }
             })?,
         )?;
 
         // ---- Sessions ----
-        let st = self.state.clone();
-        swarm.set(
-            "sessions",
-            lua.create_async_function(move |lua, ()| {
-                let st = st.clone();
-                async move {
-                    let (client, host) = live(&st, "swarm.sessions")?;
-                    let list = client.list().await.map_err(ext)?;
-                    let v: Vec<serde_json::Value> = list.iter().map(|s| session_json(s, host.as_deref())).collect();
-                    to_lua(&lua, &serde_json::Value::Array(v))
-                }
-            })?,
-        )?;
+        let conn = self.state.borrow().conn.clone();
+        sessions::install(lua, &swarm, &self.state, &conn)?;
 
+        // swarm.run(name, args): another custom action (swarm.invoke too, as in Rex).
         let st = self.state.clone();
-        swarm.set(
-            "session",
-            lua.create_async_function(move |lua, q: Value| {
-                let st = st.clone();
-                async move {
-                    let (client, host) = live(&st, "swarm.session")?;
-                    let list = client.list().await.map_err(ext)?;
-                    let query = match q {
-                        Value::Nil => match st.borrow().session.clone() {
-                            Some(id) => id,
-                            None => return Ok(Value::Nil),
-                        },
-                        Value::String(s) => s.to_string_lossy(),
-                        Value::Table(t) => t.get::<Option<String>>("session")?.unwrap_or_default(),
-                        other => return Err(rt_err(format!("swarm.session: expected a session id or name, got {}", other.type_name()))),
-                    };
-                    match swarm_client::resolve(&list, &query) {
-                        Ok(s) => to_lua(&lua, &session_json(s, host.as_deref())),
-                        Err(_) => Ok(Value::Nil),
-                    }
-                }
-            })?,
-        )?;
-
-        let st = self.state.clone();
-        swarm.set(
-            "new",
-            lua.create_async_function(move |lua, opts: Option<Table>| {
-                let st = st.clone();
-                async move {
-                    let (client, host) = live(&st, "swarm.new")?;
-                    let opts = match opts {
-                        Some(t) => t,
-                        None => lua.create_table()?,
-                    };
-                    let command = match opts.get::<Value>("command")? {
-                        Value::Nil => Vec::new(),
-                        Value::String(s) => vec!["/bin/sh".to_string(), "-c".to_string(), s.to_string_lossy()],
-                        Value::Table(t) => t.sequence_values::<String>().collect::<mlua::Result<Vec<_>>>()?,
-                        other => return Err(rt_err(format!("swarm.new: command must be a string or a list, got {}", other.type_name()))),
-                    };
-                    let run: Option<String> = opts.get("run")?;
-                    if let Some(r) = &run {
-                        swarm_proto::check_restart_command(r).map_err(|why| rt_err(format!("swarm.new: run {r:?}: {why}")))?;
-                    }
-                    let mut env = Vec::new();
-                    if let Some(t) = opts.get::<Option<Table>>("env")? {
-                        for pair in t.pairs::<String, String>() {
-                            env.push(pair?);
-                        }
-                    }
-                    let mut ui: BTreeMap<String, String> = BTreeMap::new();
-                    ui.insert("created_by".into(), "swarmctl".into());
-                    if opts.get::<Option<bool>>("open")?.unwrap_or(true) {
-                        ui.insert("auto_attach".into(), "true".into());
-                    }
-                    if let Some(g) = opts.get::<Option<String>>("group")? {
-                        ui.insert("group".into(), g);
-                    }
-                    if let Some(t) = opts.get::<Option<Table>>("meta")? {
-                        for pair in t.pairs::<String, String>() {
-                            let (k, v) = pair?;
-                            ui.insert(k, v);
-                        }
-                    }
-                    if let Some(r) = &run {
-                        ui.insert(swarm_proto::META_RESTART.into(), r.clone());
-                    }
-                    let cwd: Option<String> = opts.get("cwd")?;
-                    let cwd = cwd.map(|c| match c.strip_prefix("~/") {
-                        Some(rest) if host.is_none() => home().join(rest).display().to_string(),
-                        _ => c,
-                    });
-                    let create = CreateOpts {
-                        command,
-                        cwd,
-                        env,
-                        size: Size { cols: 120, rows: 32 },
-                        name: opts.get("name")?,
-                        ui,
-                    };
-                    let info = client.create(create).await.map_err(ext)?;
-                    if let Some(cmd) = run {
-                        // Typed once the shell has drawn its prompt, as `swarmctl up` does.
-                        let deadline = Instant::now() + Duration::from_secs(10);
-                        while Instant::now() < deadline {
-                            if client.list().await.is_ok_and(|v| v.iter().any(|s| s.id == info.id && s.last_output_ms > 0)) {
-                                break;
-                            }
-                            tokio::time::sleep(Duration::from_millis(100)).await;
-                        }
-                        tokio::time::sleep(Duration::from_millis(500)).await;
-                        client.write(&info.id, format!("{cmd}\r").into_bytes()).await.map_err(ext)?;
-                    }
-                    to_lua(&lua, &session_json(&info, host.as_deref()))
-                }
-            })?,
-        )?;
-
-        let st = self.state.clone();
-        swarm.set(
-            "send",
-            lua.create_async_function(move |_, v: Value| {
-                let st = st.clone();
-                async move {
-                    let (text, enter, sess) = match v {
-                        Value::String(s) => (s.to_string_lossy(), false, None),
-                        Value::Table(t) => (
-                            t.get::<Option<String>>("text")?.unwrap_or_default(),
-                            t.get::<Option<bool>>("enter")?.unwrap_or(false),
-                            t.get::<Option<String>>("session")?,
-                        ),
-                        other => return Err(rt_err(format!("swarm.send: expected text or a table, got {}", other.type_name()))),
-                    };
-                    let (client, id) = target(&st, "swarm.send", sess).await?;
-                    let mut data = text.into_bytes();
-                    if enter {
-                        data.push(b'\r');
-                    }
-                    if !data.is_empty() {
-                        client.write(&id, data).await.map_err(ext)?;
-                    }
-                    Ok(())
-                }
-            })?,
-        )?;
-
-        let st = self.state.clone();
-        swarm.set(
-            "send_key",
-            lua.create_async_function(move |_, v: Value| {
-                let st = st.clone();
-                async move {
-                    let (keys, sess) = match v {
-                        Value::String(s) => (vec![s.to_string_lossy()], None),
-                        Value::Table(t) => {
-                            let mut keys: Vec<String> = match t.get::<Value>("keys")? {
-                                Value::Table(k) => k.sequence_values::<String>().collect::<mlua::Result<_>>()?,
-                                _ => Vec::new(),
-                            };
-                            if let Some(k) = t.get::<Option<String>>("key")? {
-                                keys.push(k);
-                            }
-                            (keys, t.get::<Option<String>>("session")?)
-                        }
-                        other => return Err(rt_err(format!("swarm.send_key: expected a key or a table, got {}", other.type_name()))),
-                    };
-                    let (client, id) = target(&st, "swarm.send_key", sess).await?;
-                    let app_cursor = if keys.iter().any(|k| crate::keys::mode_dependent(k)) {
-                        client.screen(&id).await.map(|c| c.application_cursor).unwrap_or(false)
-                    } else {
-                        false
-                    };
-                    let mut data = Vec::new();
-                    for k in &keys {
-                        data.extend(crate::keys::encode(k, app_cursor).map_err(|e| rt_err(format!("swarm.send_key: {e}")))?);
-                    }
-                    client.write(&id, data).await.map_err(ext)?;
-                    Ok(())
-                }
-            })?,
-        )?;
-
-        let st = self.state.clone();
-        swarm.set(
-            "capture",
-            lua.create_async_function(move |lua, v: Value| {
-                let st = st.clone();
-                async move {
-                    let (sess, unwrap) = session_and_flag(&v, "unwrap")?;
-                    let (client, id) = target(&st, "swarm.capture", sess).await?;
-                    let screen = client.screen(&id).await.map_err(ext)?;
-                    let lines = crate::screen_lines(&screen, unwrap);
-                    let j = serde_json::json!({
-                        "lines": lines,
-                        "text": lines.join("\n"),
-                        "cols": screen.size.cols,
-                        "rows": screen.size.rows,
-                        "cursor": { "row": screen.cursor.0, "col": screen.cursor.1 },
-                        "alt_screen": screen.alt_screen,
-                    });
-                    to_lua(&lua, &j)
-                }
-            })?,
-        )?;
-
-        let st = self.state.clone();
-        swarm.set(
-            "rename",
-            lua.create_async_function(move |_, v: Value| {
-                let st = st.clone();
-                async move {
-                    let (name, sess) = match v {
-                        Value::String(s) => (s.to_string_lossy(), None),
-                        Value::Table(t) => (t.get::<Option<String>>("name")?.unwrap_or_default(), t.get::<Option<String>>("session")?),
-                        other => return Err(rt_err(format!("swarm.rename: expected a name or a table, got {}", other.type_name()))),
-                    };
-                    let (client, id) = target(&st, "swarm.rename", sess).await?;
-                    let name = if name.is_empty() { None } else { Some(name) };
-                    client.set_meta(&id, MetaUpdate { name: Some(name), ui: BTreeMap::new() }).await.map_err(ext)?;
-                    Ok(())
-                }
-            })?,
-        )?;
-
-        let st = self.state.clone();
-        swarm.set(
-            "meta",
-            lua.create_async_function(move |lua, v: Option<Table>| {
-                let st = st.clone();
-                async move {
-                    let t = match v {
-                        Some(t) => t,
-                        None => lua.create_table()?,
-                    };
-                    let (client, id) = target(&st, "swarm.meta", t.get::<Option<String>>("session")?).await?;
-                    let mut ui = BTreeMap::new();
-                    if let Some(set) = t.get::<Option<Table>>("set")? {
-                        for pair in set.pairs::<String, Value>() {
-                            let (k, v) = pair?;
-                            let v = match v {
-                                Value::Nil | Value::Boolean(false) => String::new(),
-                                Value::String(s) => s.to_string_lossy(),
-                                other => other.to_string()?,
-                            };
-                            ui.insert(k, v);
-                        }
-                    }
-                    let info = client.set_meta(&id, MetaUpdate { name: None, ui }).await.map_err(ext)?;
-                    to_lua(&lua, &serde_json::to_value(&info.ui).map_err(rt_err)?)
-                }
-            })?,
-        )?;
-
-        let st = self.state.clone();
-        swarm.set(
-            "kill",
-            lua.create_async_function(move |_, v: Value| {
-                let st = st.clone();
-                async move {
-                    let (sess, signal) = match &v {
-                        Value::Table(t) => (t.get::<Option<String>>("session")?, t.get::<Option<String>>("signal")?),
-                        Value::String(s) => (Some(s.to_string_lossy()), None),
-                        Value::Nil => (None, None),
-                        other => return Err(rt_err(format!("swarm.kill: expected a session or a table, got {}", other.type_name()))),
-                    };
-                    let (client, id) = target(&st, "swarm.kill", sess).await?;
-                    let sig = crate::parse_signal(signal.as_deref().unwrap_or("HUP")).map_err(|e| rt_err(format!("swarm.kill: {e}")))?;
-                    client.kill(&id, sig).await.map_err(ext)?;
-                    Ok(())
-                }
-            })?,
-        )?;
-
-        let st = self.state.clone();
-        swarm.set(
-            "remove",
-            lua.create_async_function(move |_, v: Value| {
-                let st = st.clone();
-                async move {
-                    let (sess, _) = session_and_flag(&v, "")?;
-                    let (client, id) = target(&st, "swarm.remove", sess).await?;
-                    client.remove(&id).await.map_err(ext)?;
-                    Ok(())
-                }
-            })?,
-        )?;
-
-        let st = self.state.clone();
-        swarm.set(
-            "status",
-            lua.create_async_function(move |lua, v: Value| {
-                let st = st.clone();
-                async move {
-                    let (sess, _) = session_and_flag(&v, "")?;
-                    let (client, id) = target(&st, "swarm.status", sess).await?;
-                    let all = client.status().await.map_err(ext)?;
-                    let Some((_, status)) = all.into_iter().find(|(i, _)| *i == id) else { return Ok(Value::Nil) };
-                    let headline = status.headline().map(|r| {
-                        serde_json::json!({
-                            "state": r.state.as_str(),
-                            "kind": r.kind.map(|k| k.as_str()),
-                            "progress": r.progress,
-                            "app": status.app_of(r),
-                            "title": r.title,
-                            "msg": r.msg,
-                        })
-                    });
-                    let j = serde_json::json!({
-                        "state": headline.as_ref().and_then(|h| h.get("state").cloned()),
-                        "headline": headline,
-                        "bells": status.bells,
-                        "last_exit": status.last_exit.map(|(c, _)| c),
-                        "notification": status.notification.as_ref().map(|n| serde_json::json!({ "title": n.title, "body": n.body })),
-                    });
-                    to_lua(&lua, &j)
-                }
-            })?,
-        )?;
-
-        // swarm.run(name, args): another custom action.
-        let st = self.state.clone();
-        swarm.set(
-            "run",
-            lua.create_async_function(move |lua, (name, args): (String, Value)| {
-                let st = st.clone();
-                async move {
-                    let (f, action) = {
-                        let s = st.borrow();
-                        (s.action_fns.get(&name).cloned(), s.config.actions.get(&name).cloned())
-                    };
-                    let (Some(f), Some(action)) = (f, action) else {
-                        return Err(rt_err(format!("swarm.run: no action named {name:?}")));
-                    };
-                    let j = args_json(&lua, args.clone())?;
-                    config::check_args(&action, &j).map_err(|e| rt_err(format!("swarm.run {name}: {e}")))?;
-                    let ctx = lua.create_table()?;
-                    ctx.set("session_id", st.borrow().session.clone())?;
-                    ctx.set("host", st.borrow().host.clone())?;
-                    ctx.set("origin", "script")?;
-                    let args = match args {
-                        Value::Table(t) => t,
-                        _ => lua.create_table()?,
-                    };
-                    f.call_async::<Value>((ctx, args)).await
-                }
-            })?,
-        )?;
+        let run = lua.create_async_function(move |lua, (name, args): (String, Value)| {
+            let st = st.clone();
+            async move {
+                let (f, action) = {
+                    let s = st.borrow();
+                    (s.action_fns.get(&name).cloned(), s.config.actions.get(&name).cloned())
+                };
+                let (Some(f), Some(action)) = (f, action) else {
+                    return Err(rt_err(format!("swarm.run: no action named {name:?}")));
+                };
+                let j = args_json(&lua, args.clone())?;
+                config::check_args(&action, &j).map_err(|e| rt_err(format!("swarm.run {name}: {e}")))?;
+                let ctx = ctx_table(&lua, &st, "script", None)?;
+                let args = match args {
+                    Value::Table(t) => t,
+                    _ => lua.create_table()?,
+                };
+                f.call_async::<Value>((ctx, args)).await
+            }
+        })?;
+        swarm.set("run", run.clone())?;
+        swarm.set("invoke", run)?;
 
         // ---- Questions (swarm.ui) ----
         let ui_table = lua.create_table()?;
         for (fname, pick) in [("input", false), ("pick", true)] {
-            let st = self.state.clone();
             ui_table.set(
                 fname,
-                lua.create_async_function(move |lua, opts: Table| {
-                    let st = st.clone();
-                    async move {
-                        if st.borrow().phase == Phase::Config {
-                            return Err(rt_err(format!("swarm.ui.{fname} isn't available while init.lua loads")));
+                lua.create_async_function(move |lua, opts: Table| async move {
+                    let q = question(&opts, pick).map_err(|e| rt_err(format!("swarm.ui.{fname}: {e}")))?;
+                    let mut out = MultiValue::new();
+                    match ui::ask(q).await {
+                        ui::Answer::Text(t) => out.push_back(Value::String(lua.create_string(&t)?)),
+                        ui::Answer::Other(t) => {
+                            let r = lua.create_table()?;
+                            r.set("text", t)?;
+                            out.push_back(Value::Table(r));
                         }
-                        let q = question(&opts, pick).map_err(|e| rt_err(format!("swarm.ui.{fname}: {e}")))?;
-                        let mut out = MultiValue::new();
-                        match ui::ask(q).await {
-                            ui::Answer::Text(t) => out.push_back(Value::String(lua.create_string(&t)?)),
-                            ui::Answer::Picked(ids) => {
-                                if opts.get::<Option<bool>>("multiple")?.unwrap_or(false) {
-                                    let t = lua.create_sequence_from(ids)?;
-                                    out.push_back(Value::Table(t));
-                                } else if let Some(id) = ids.into_iter().next() {
-                                    out.push_back(Value::String(lua.create_string(&id)?));
-                                } else {
-                                    out.push_back(Value::Nil);
-                                    out.push_back(Value::String(lua.create_string("cancelled")?));
-                                }
-                            }
-                            ui::Answer::None(why) => {
+                        ui::Answer::Picked(ids) => {
+                            if opts.get::<Option<bool>>("multiple")?.unwrap_or(false) {
+                                let t = lua.create_sequence_from(ids)?;
+                                out.push_back(Value::Table(t));
+                            } else if let Some(id) = ids.into_iter().next() {
+                                out.push_back(Value::String(lua.create_string(&id)?));
+                            } else {
                                 out.push_back(Value::Nil);
-                                out.push_back(Value::String(lua.create_string(why)?));
+                                out.push_back(Value::String(lua.create_string("cancelled")?));
                             }
                         }
-                        Ok(out)
+                        ui::Answer::None(why) => {
+                            out.push_back(Value::Nil);
+                            out.push_back(Value::String(lua.create_string(why)?));
+                        }
                     }
+                    Ok(out)
                 })?,
             )?;
         }
         swarm.set("ui", ui_table)?;
 
+        // ---- JSON and logging ----
+        let json = lua.create_table()?;
+        json.set(
+            "encode",
+            lua.create_function(|lua, (v, opts): (Value, Option<Table>)| {
+                let indent = opts.and_then(|o| o.get::<Option<bool>>("indent").ok().flatten()).unwrap_or(false);
+                let strict = mlua::serde::DeserializeOptions::new().deny_unsupported_types(true).deny_recursive_tables(true);
+                let v = match lua.from_value_with::<serde_json::Value>(v, strict) {
+                    Ok(v) => v,
+                    Err(e) => return Ok(MultiValue::from_vec(vec![Value::Nil, Value::String(lua.create_string(short_error(&e))?)])),
+                };
+                let text = if indent { serde_json::to_string_pretty(&v) } else { serde_json::to_string(&v) };
+                match text {
+                    Ok(t) => Ok(MultiValue::from_vec(vec![Value::String(lua.create_string(&t)?)])),
+                    Err(e) => Ok(MultiValue::from_vec(vec![Value::Nil, Value::String(lua.create_string(e.to_string())?)])),
+                }
+            })?,
+        )?;
+        json.set(
+            "decode",
+            lua.create_function(|lua, text: mlua::LuaString| match serde_json::from_slice::<serde_json::Value>(&text.as_bytes()) {
+                Ok(v) => Ok(MultiValue::from_vec(vec![to_lua(lua, &v)?])),
+                Err(e) => Ok(MultiValue::from_vec(vec![Value::Nil, Value::String(lua.create_string(format!("bad JSON: {e}"))?)])),
+            })?,
+        )?;
+        swarm.set("json", json)?;
+
+        let st = self.state.clone();
+        swarm.set(
+            "log",
+            lua.create_function(move |_, args: MultiValue| {
+                let mut v: Vec<Value> = args.into_iter().collect();
+                let (level, msg) = match v.len() {
+                    0 => return Ok(()),
+                    1 => ("info".to_string(), v.remove(0)),
+                    _ => (v.remove(0).to_string()?, v.remove(0)),
+                };
+                if !["debug", "info", "warn", "error"].contains(&level.as_str()) {
+                    return Err(rt_err(format!("swarm.log: level is debug, info, warn or error, not {level:?}")));
+                }
+                if st.borrow().phase == Phase::Config {
+                    return Ok(());
+                }
+                let msg = match msg {
+                    Value::String(s) => s.to_string_lossy(),
+                    other => other.to_string()?,
+                };
+                if level != "debug" || std::env::var_os("SWARM_DEBUG").is_some() {
+                    eprintln!("[{level}] {msg}");
+                }
+                Ok(())
+            })?,
+        )?;
+
+        // ---- What the configuration set up ----
+        let st = self.state.clone();
+        swarm.set(
+            "bindings",
+            lua.create_function(move |lua, filter: Option<Table>| {
+                let get = |k: &str| filter.as_ref().and_then(|f| f.get::<Option<String>>(k).ok().flatten());
+                let (key, mode, action) = (get("key"), get("mode"), get("action"));
+                let list: Vec<serde_json::Value> = st
+                    .borrow()
+                    .config
+                    .bindings
+                    .iter()
+                    .filter(|b| mode.as_ref().is_none_or(|m| b.mode.as_ref() == Some(m)))
+                    .filter(|b| action.as_ref().is_none_or(|a| *a == b.action))
+                    .filter(|b| key.as_ref().is_none_or(|k| *k == b.keys.join(">")))
+                    .map(|b| {
+                        let fn_binding = b.action.starts_with("_key_");
+                        serde_json::json!({
+                            "key": b.keys.join(">"),
+                            "mode": b.mode,
+                            "action": if fn_binding { None } else { Some(&b.action) },
+                            "args": if b.args.as_object().is_some_and(|o| o.is_empty()) { None } else { Some(&b.args) },
+                            "source": b.source,
+                        })
+                    })
+                    .collect();
+                let t = to_lua(lua, &serde_json::Value::Array(list))?;
+                // Function bindings get their function back.
+                if let Value::Table(t) = &t {
+                    let s = st.borrow();
+                    let fns: Vec<_> = s.config.bindings.iter().filter(|b| mode.as_ref().is_none_or(|m| b.mode.as_ref() == Some(m))).filter(|b| action.as_ref().is_none_or(|a| *a == b.action)).filter(|b| key.as_ref().is_none_or(|k| *k == b.keys.join(">"))).map(|b| s.action_fns.get(&b.action).filter(|_| b.action.starts_with("_key_")).cloned()).collect();
+                    for (i, f) in fns.into_iter().enumerate() {
+                        if let (Some(f), Ok(Value::Table(row))) = (f, t.get::<Value>(i + 1)) {
+                            row.set("fn", f)?;
+                        }
+                    }
+                }
+                Ok(t)
+            })?,
+        )?;
+
+        let st = self.state.clone();
+        swarm.set(
+            "modes",
+            lua.create_function(move |lua, ()| {
+                let s = st.borrow();
+                let list: Vec<serde_json::Value> = s
+                    .config
+                    .modes
+                    .iter()
+                    .map(|(name, m)| {
+                        let source = s.config.bindings.iter().find(|b| b.mode.as_ref() == Some(name)).map(|b| b.source.clone());
+                        serde_json::json!({ "name": name, "exclusive": m.exclusive, "source": source })
+                    })
+                    .collect();
+                to_lua(lua, &serde_json::Value::Array(list))
+            })?,
+        )?;
+
+        // ---- Commands ----
+        let raw = lua.create_table()?;
+        let st = self.state.clone();
+        raw.set(
+            "exec",
+            lua.create_async_function(move |lua, (cmd, opts): (Value, Option<Table>)| {
+                let st = st.clone();
+                async move {
+                    let mut out = MultiValue::new();
+                    let started = start_exec(&lua, &st, &cmd, opts.as_ref(), false, "swarm.exec");
+                    let e = match started {
+                        Ok(e) => e,
+                        Err(msg) => {
+                            out.push_back(Value::Nil);
+                            out.push_back(Value::String(lua.create_string(msg)?));
+                            return Ok(out);
+                        }
+                    };
+                    let status = idle_until(&lua, &st, e.wait(), None).await?.expect("no deadline");
+                    st.borrow_mut().execs.remove(&e.id);
+                    out.push_back(Value::Table(e.result(&lua, status)?));
+                    Ok(out)
+                }
+            })?,
+        )?;
+        let st = self.state.clone();
+        raw.set(
+            "exec_start",
+            lua.create_function(move |lua, (cmd, opts): (Value, Option<Table>)| {
+                let mut out = MultiValue::new();
+                match start_exec(lua, &st, &cmd, opts.as_ref(), true, "swarm.exec.start") {
+                    Ok(e) => out.push_back(Value::UserData(lua.create_userdata(exec::Handle { exec: e, state: st.clone() })?)),
+                    Err(msg) => {
+                        out.push_back(Value::Nil);
+                        out.push_back(Value::String(lua.create_string(msg)?));
+                    }
+                }
+                Ok(out)
+            })?,
+        )?;
+        let st = self.state.clone();
+        raw.set(
+            "exec_session",
+            lua.create_async_function(move |lua, (cmd, opts): (Value, Option<Table>)| {
+                let st = st.clone();
+                async move { exec_session(&lua, &st, cmd, opts).await }
+            })?,
+        )?;
+
+        // ---- The app ----
+        let st = self.state.clone();
+        raw.set(
+            "app_send",
+            lua.create_async_function(move |lua, (name, args, queue): (String, Value, bool)| {
+                let st = st.clone();
+                async move { app_call(&lua, &st, name, args, queue).await }
+            })?,
+        )?;
+        let st = self.state.clone();
+        raw.set(
+            "split",
+            lua.create_async_function(move |lua, opts: Option<Table>| {
+                let st = st.clone();
+                async move { split(&lua, &st, opts).await }
+            })?,
+        )?;
+        let st = self.state.clone();
+        raw.set(
+            "up",
+            lua.create_async_function(move |lua, (spec, opts): (Value, Option<Table>)| {
+                let st = st.clone();
+                async move { up(&lua, &st, spec, opts).await }
+            })?,
+        )?;
+
+        // ---- Other hosts ----
+        raw.set("servers", lua.create_function(|_, ()| Ok(known_hosts()))?)?;
+        let st = self.state.clone();
+        raw.set(
+            "server",
+            lua.create_function(move |lua, host: String| {
+                swarm_client::check_ssh_host(&host).map_err(|e| rt_err(format!("swarm.server: {e:#}")))?;
+                let conn = {
+                    let mut s = st.borrow_mut();
+                    let primary = s.conn.clone();
+                    if primary.host.as_deref() == Some(host.as_str()) {
+                        primary
+                    } else {
+                        s.servers.entry(host.clone()).or_insert_with(|| Rc::new(Conn { host: Some(host.clone()), primary: false, client: RefCell::new(None) })).clone()
+                    }
+                };
+                let t = lua.create_table()?;
+                sessions::install(lua, &t, &st, &conn)?;
+                t.set("host", host)?;
+                Ok(t)
+            })?,
+        )?;
+
+        // ---- The phase check every call that needs a daemon makes ----
+        let st = self.state.clone();
+        raw.set(
+            "loadtime",
+            lua.create_function(move |lua, name: String| {
+                if st.borrow().phase != Phase::Config {
+                    return Ok(false);
+                }
+                let at = here_at(lua, 2);
+                st.borrow_mut().config.warn(&at, format!("{name} isn't available while init.lua loads; call it from an action, or run it in a script"));
+                Ok(true)
+            })?,
+        )?;
+        raw.set(
+            "clean",
+            lua.create_function(|_, e: Value| {
+                Ok(match e {
+                    Value::Error(e) => short_error(&e),
+                    Value::String(s) => s.to_string_lossy(),
+                    other => other.to_string().unwrap_or_default(),
+                })
+            })?,
+        )?;
+        raw.set("stop_marker", STOP)?;
+        raw.set("app_actions", config::APP_ACTIONS.to_vec())?;
+
         lua.globals().set("swarm", swarm)?;
+        lua.load(PRELUDE).set_name("=swarm").call::<()>(raw)?;
         Ok(())
     }
+}
+
+/// Wraps the calls that need a daemon or a person: while init.lua loads they
+/// return nil and a message (and the load goes on, with a warning at the
+/// call's line); later, an error they raise reads `script.lua:3: message`.
+const PRELUDE: &str = r#"
+local raw = ...
+local swarm = swarm
+local pack, unpack = table.pack, table.unpack
+
+local function wrap(name, f, keep_errors)
+  return function(...)
+    if raw.loadtime(name) then
+      return nil, name .. " isn't available while init.lua loads"
+    end
+    if keep_errors then
+      return f(...)
+    end
+    local r = pack(pcall(f, ...))
+    if r[1] then
+      return unpack(r, 2, r.n)
+    end
+    local msg = raw.clean(r[2])
+    if msg == raw.stop_marker then
+      error(msg, 0)
+    end
+    error(msg, 2)
+  end
+end
+raw.wrap = wrap
+
+for _, name in ipairs({ "sessions", "session", "new", "send", "send_key", "capture", "rename", "meta",
+                        "kill", "remove", "status", "wait" }) do
+  swarm[name] = wrap("swarm." .. name, swarm[name])
+end
+swarm.run = wrap("swarm.run", swarm.run, true)
+
+-- Errors from the rest read `script.lua:3: message` too.
+local function clean(name, f)
+  return function(...)
+    local r = pack(pcall(f, ...))
+    if r[1] then
+      return unpack(r, 2, r.n)
+    end
+    local msg = raw.clean(r[2])
+    if msg == raw.stop_marker then
+      error(msg, 0)
+    end
+    error(msg, 2)
+  end
+end
+for _, name in ipairs({ "after", "every", "cancel", "active", "sleep", "log" }) do
+  swarm[name] = clean("swarm." .. name, swarm[name])
+end
+swarm.json.encode = clean("swarm.json.encode", swarm.json.encode)
+swarm.json.decode = clean("swarm.json.decode", swarm.json.decode)
+swarm.invoke = swarm.run
+swarm.ui.input = wrap("swarm.ui.input", swarm.ui.input)
+swarm.ui.pick = wrap("swarm.ui.pick", swarm.ui.pick)
+
+local exec = wrap("swarm.exec", raw.exec)
+swarm.exec = setmetatable({
+  start = clean("swarm.exec.start", raw.exec_start),
+  session = wrap("swarm.exec.session", raw.exec_session),
+}, { __call = function(_, ...) return exec(...) end })
+
+local send = wrap("swarm.app", raw.app_send)
+swarm.app = {
+  perform = function(name, args) return send(name, args, false) end,
+  queue = function(name, args) return send(name, args, true) end,
+  actions = function() return { unpack(raw.app_actions) } end,
+}
+swarm.split = wrap("swarm.split", raw.split)
+swarm.up = wrap("swarm.up", raw.up)
+swarm.focus = function(s) return send("pane.focus", { session = s }, false) end
+swarm.zoom = function(s) return send("pane.zoom", { session = s }, false) end
+
+swarm.servers = raw.servers
+local servers = {}
+swarm.server = function(host)
+  if servers[host] then return servers[host] end
+  local t = raw.server(host)
+  for k, f in pairs(t) do
+    if type(f) == "function" then
+      t[k] = wrap("swarm.server(" .. string.format("%q", host) .. ")." .. k, f)
+    end
+  end
+  servers[host] = t
+  return t
+end
+"#;
+
+/// Timers a script may have at once: more almost always means a handler sets
+/// one for every event and never cancels it.
+const MAX_TIMERS: usize = 1024;
+
+/// `swarm.on` / `swarm.wait` names: ours, Rex's, `*` (or `any`) for all.
+fn event_kind(name: &str) -> Option<&'static str> {
+    if name == "*" || name == "any" {
+        return Some("*");
+    }
+    watch::canonical(name)
+}
+
+/// Starts following the daemon's events for `st`, once, if connected.
+fn follow(st: &Shared) {
+    let mut s = st.borrow_mut();
+    if s.following {
+        return;
+    }
+    let Some(client) = s.client() else { return };
+    s.following = true;
+    events::start(client, s.conn.host.clone(), s.tx.clone(), s.ports.clone());
+}
+
+/// `ctx`: where a handler, action or timer runs.
+fn ctx_table(lua: &Lua, st: &Shared, origin: &str, ev_session: Option<(&str, &str)>) -> mlua::Result<Table> {
+    let t = lua.create_table()?;
+    let s = st.borrow();
+    let (id, name) = match ev_session {
+        Some((id, name)) if !id.is_empty() => (Some(id.to_string()), Some(name.to_string()).filter(|n| !n.is_empty())),
+        _ => (s.session.clone(), None),
+    };
+    t.set("session_id", id)?;
+    t.set("session_name", name)?;
+    t.set("host", s.conn.host.clone())?;
+    t.set("origin", origin)?;
+    t.set("app_id", s.app_id.clone())?;
+    if origin == "key" {
+        t.set("keybinding", s.keybinding.clone())?;
+    }
+    Ok(t)
+}
+
+/// `ev` for a handler or `swarm.wait`.
+fn event_table(lua: &Lua, ev: &watch::Event) -> mlua::Result<Value> {
+    let mut fields = ev.fields.clone();
+    if let Some(obj) = fields.as_object_mut() {
+        obj.insert("type".into(), ev.kind.into());
+        obj.insert("session_id".into(), if ev.id.is_empty() { serde_json::Value::Null } else { ev.id.clone().into() });
+        obj.insert("text".into(), ev.text.clone().into());
+    }
+    to_lua(lua, &fields)
+}
+
+/// A Lua error from loading a file: `init.lua:3: msg` → (`init.lua:3`, `msg`).
+fn split_source(msg: &str) -> (String, String) {
+    let mut parts = msg.splitn(3, ':');
+    if let (Some(file), Some(line), Some(rest)) = (parts.next(), parts.next(), parts.next()) {
+        if file.ends_with(".lua") && line.chars().all(|c| c.is_ascii_digit()) && !line.is_empty() {
+            return (format!("{file}:{line}"), rest.trim_start().to_string());
+        }
+    }
+    (String::new(), msg.to_string())
+}
+
+/// `swarm.wait(event[, filter][, timeout])`: the next matching event, as
+/// `ev, ctx`; or `nil, "timeout"`.
+async fn wait(lua: &Lua, st: &Shared, name: &str, a: Value, b: Value) -> mlua::Result<MultiValue> {
+    let kind = event_kind(name).ok_or_else(|| rt_err(format!("swarm.wait: no event is named {name:?} (one of {})", watch::KINDS.join(", "))))?;
+    let (filter, timeout) = match (a, b) {
+        (Value::Integer(n), Value::Nil) => (Value::Nil, Some(n as f64)),
+        (Value::Number(n), Value::Nil) => (Value::Nil, Some(n)),
+        (f, Value::Integer(n)) => (f, Some(n as f64)),
+        (f, Value::Number(n)) => (f, Some(n)),
+        (f, Value::Nil) => (f, None),
+        (_, other) => return Err(rt_err(format!("swarm.wait: timeout must be a number of seconds, got {}", other.type_name()))),
+    };
+    let deadline = match timeout {
+        Some(t) => Some(Instant::now() + seconds(t).map_err(|_| rt_err(format!("swarm.wait: bad timeout {t}")))?),
+        None => None,
+    };
+    if kind == "ports" {
+        st.borrow().ports.store(true, Ordering::Relaxed);
+    }
+    if st.borrow().client().is_none() {
+        return Err(rt_err("swarm.wait: not connected to a daemon"));
+    }
+    follow(st);
+    // A table's `session` names a session (id, prefix or name); its other
+    // fields must equal the event's.
+    let mut fields: Vec<(String, serde_json::Value)> = Vec::new();
+    let mut session: Option<String> = None;
+    let mut func: Option<Function> = None;
+    match filter {
+        Value::Nil => {}
+        Value::Function(f) => func = Some(f),
+        Value::Table(t) => {
+            for pair in t.pairs::<String, Value>() {
+                let (k, v) = pair?;
+                if k == "session" || k == "session_id" {
+                    let q = match v {
+                        Value::String(s) => s.to_string_lossy(),
+                        Value::Table(t) => t.get::<String>("id").map_err(|_| rt_err("swarm.wait: session must be a session id or name, or a session table"))?,
+                        other => return Err(rt_err(format!("swarm.wait: session must be a session id or name, got {}", other.type_name()))),
+                    };
+                    let client = st.borrow().client().ok_or_else(|| rt_err("swarm.wait: not connected"))?;
+                    let list = client.list().await.map_err(ext)?;
+                    session = Some(swarm_client::resolve(&list, &q).map(|s| s.id.clone()).unwrap_or(q));
+                } else {
+                    fields.push((k, from_lua(lua, v)?));
+                }
+            }
+        }
+        other => return Err(rt_err(format!("swarm.wait: filter must be a table or a function, got {}", other.type_name()))),
+    }
+    // Events swarm.wait passed over before are looked at first.
+    let mut held: Vec<watch::Event> = Vec::new();
+    while let Some(ev) = st.borrow_mut().pending.pop() {
+        held.push(ev);
+    }
+    let mut queue = held.into_iter();
+    loop {
+        let ev = match queue.next() {
+            Some(ev) => ev,
+            None => {
+                let item = match deadline {
+                    Some(d) if Instant::now() >= d => None,
+                    d => next_item(st, d).await,
+                };
+                match item {
+                    Some(Item::Event(ev)) => ev,
+                    Some(Item::Lost(why)) => return Ok(MultiValue::from_vec(vec![Value::Nil, Value::String(lua.create_string(format!("lost: {why}"))?)])),
+                    Some(other) => {
+                        absorb(lua, st, other).await;
+                        continue;
+                    }
+                    None => {
+                        if deadline.is_some_and(|d| Instant::now() >= d) {
+                            return Ok(MultiValue::from_vec(vec![Value::Nil, Value::String(lua.create_string("timeout")?)]));
+                        }
+                        continue;
+                    }
+                }
+            }
+        };
+        let kind_ok = kind == "*" || ev.kind == kind;
+        let session_ok = match &session {
+            Some(id) => ev.id == *id,
+            None => st.borrow().in_scope(&ev.id),
+        };
+        let fields_ok = kind_ok && session_ok && fields.iter().all(|(k, v)| ev.fields.get(k) == Some(v) || (k == "type" && v.as_str() == Some(ev.kind)) || (k == "text" && v.as_str() == Some(&ev.text)));
+        let mut matched = fields_ok;
+        let ev_table = event_table(lua, &ev)?;
+        let ctx = ctx_table(lua, st, "event", Some((&ev.id, &ev.name)))?;
+        if matched {
+            if let Some(f) = &func {
+                matched = f.call_async::<bool>((ev_table.clone(), ctx.clone())).await.unwrap_or(false);
+            }
+        }
+        if matched {
+            // What's left of the passed-over events goes back, in order.
+            let rest: Vec<watch::Event> = queue.collect();
+            let mut s = st.borrow_mut();
+            let mut later = Vec::new();
+            while let Some(e) = s.pending.pop() {
+                later.push(e);
+            }
+            for e in rest.into_iter().chain(later) {
+                s.pending.push(e);
+            }
+            return Ok(MultiValue::from_vec(vec![ev_table, Value::Table(ctx)]));
+        }
+        st.borrow_mut().pending.push(ev);
+    }
+}
+
+/// Starts a command from `swarm.exec` / `swarm.exec.start`.
+fn start_exec(lua: &Lua, st: &Shared, cmd: &Value, opts: Option<&Table>, start: bool, what: &str) -> Result<Rc<exec::Exec>, String> {
+    let argv = exec::argv(cmd, what)?;
+    let (spec, warnings) = exec::spec(argv, opts, start, what)?;
+    for w in warnings {
+        if st.borrow().phase == Phase::Config {
+            let at = here_at(lua, 2);
+            st.borrow_mut().config.warn(&at, w);
+        } else {
+            eprintln!("swarmctl: warning {}: {w}", here_at(lua, 2));
+        }
+    }
+    let (id, tx) = {
+        let mut s = st.borrow_mut();
+        s.next_exec += 1;
+        (s.next_exec, s.tx.clone())
+    };
+    let e = exec::spawn(spec, id, tx)?;
+    st.borrow_mut().execs.insert(id, e.clone());
+    Ok(e)
+}
+
+/// `swarm.exec.session(argv, opts)`: runs a command in a session of its own
+/// on the daemon's host, with the person's login shell setup, and returns
+/// what it printed.
+async fn exec_session(lua: &Lua, st: &Shared, cmd: Value, opts: Option<Table>) -> mlua::Result<MultiValue> {
+    let what = "swarm.exec.session";
+    let fail = |msg: String| -> mlua::Result<MultiValue> { Ok(MultiValue::from_vec(vec![Value::Nil, Value::String(lua.create_string(msg)?)])) };
+    let argv = match exec::argv(&cmd, what) {
+        Ok(a) => a,
+        Err(e) => return fail(e),
+    };
+    let conn = st.borrow().conn.clone();
+    let (client, _) = match sessions::live(st, &conn, what).await {
+        Ok(c) => c,
+        Err(e) => return fail(short_error(&e)),
+    };
+    let opts = match opts {
+        Some(t) => t,
+        None => lua.create_table()?,
+    };
+    let timeout = match opts.get::<Option<f64>>("timeout")? {
+        Some(t) => seconds(t).map_err(|_| rt_err(format!("{what}: bad timeout {t}")))?,
+        None => Duration::from_secs(10),
+    };
+    let max_bytes = opts.get::<Option<usize>>("max_bytes")?.unwrap_or(1024 * 1024);
+    let interactive = opts.get::<Option<bool>>("interactive")?.unwrap_or(false);
+    // The folder: cwd, else that of the program in `session` (Rex's `block`).
+    let mut cwd: Option<String> = opts.get("cwd")?;
+    let from: Option<String> = match opts.get::<Value>("session")? {
+        Value::String(s) => Some(s.to_string_lossy()),
+        Value::Nil => match opts.get::<Value>("block")? {
+            Value::String(s) => Some(s.to_string_lossy()),
+            _ => None,
+        },
+        _ => None,
+    };
+    if cwd.is_none() {
+        if let Some(q) = from {
+            let list = client.list().await.map_err(ext)?;
+            match swarm_client::resolve(&list, &q) {
+                Ok(s) => cwd = s.cwd.clone(),
+                Err(e) => return fail(format!("{what}: {e}")),
+            }
+        }
+    }
+    let mut env = vec![("PAGER".to_string(), "cat".to_string()), ("GIT_PAGER".to_string(), "cat".to_string())];
+    if let Some(t) = opts.get::<Option<Table>>("env")? {
+        for pair in t.pairs::<String, String>() {
+            let (k, v) = pair.map_err(|_| rt_err(format!("{what}: env maps names to strings")))?;
+            env.retain(|(n, _)| *n != k);
+            env.push((k, v));
+        }
+    }
+    let marker = format!("__swarm_exec_{:x}{:x}__", std::process::id(), crate::now_ms());
+    let script = exec::session_script(&argv, &marker);
+    let shell = if interactive { "exec \"${SHELL:-/bin/sh}\" -i -l -c \"$1\"" } else { "exec \"${SHELL:-/bin/sh}\" -l -c \"$1\"" };
+    let mut ui = BTreeMap::new();
+    ui.insert("created_by".to_string(), "swarmctl".to_string());
+    ui.insert("exec".to_string(), "true".to_string());
+    let create = swarm_proto::CreateOpts {
+        command: vec!["/bin/sh".into(), "-c".into(), shell.into(), "sh".into(), script],
+        cwd,
+        env,
+        size: swarm_proto::Size { cols: 200, rows: 50 },
+        name: Some(format!("exec: {}", argv.join(" ")).chars().take(60).collect()),
+        ui,
+    };
+    let info = match client.create(create).await {
+        Ok(i) => i,
+        Err(e) => return fail(format!("{what}: {e:#}")),
+    };
+    let deadline = Instant::now() + timeout;
+    let mut timed_out = false;
+    let mut code = -1;
+    loop {
+        let list = client.list().await.map_err(ext)?;
+        match list.iter().find(|s| s.id == info.id).map(|s| s.state.clone()) {
+            Some(SessionState::Exited { code: c, .. }) => {
+                code = c.unwrap_or(-1);
+                break;
+            }
+            None => break,
+            Some(SessionState::Running) => {}
+        }
+        if Instant::now() >= deadline {
+            timed_out = true;
+            let _ = client.kill(&info.id, libc::SIGTERM).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            break;
+        }
+        idle_until(lua, st, tokio::time::sleep(Duration::from_millis(40)), None).await?;
+    }
+    let text = crate::history_text(&client, &info.id).await.unwrap_or_default();
+    let _ = client.remove(&info.id).await;
+    let mut output = exec::after_marker(&text, &marker);
+    let truncated = output.len() > max_bytes;
+    if truncated {
+        let mut cut = max_bytes;
+        while !output.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        output.truncate(cut);
+    }
+    let r = lua.create_table()?;
+    r.set("code", if timed_out { -1 } else { code })?;
+    r.set("output", output)?;
+    r.set("timed_out", timed_out)?;
+    r.set("truncated", truncated)?;
+    r.set("ok", code == 0 && !timed_out)?;
+    Ok(MultiValue::from_vec(vec![Value::Table(r)]))
+}
+
+/// Sends an app action now, through the daemon.
+async fn send_app_action(st: &Shared, q: Queued) -> mlua::Result<u32> {
+    let (client, app) = {
+        let s = st.borrow();
+        (s.client(), s.app_id.clone())
+    };
+    let client = client.ok_or_else(|| rt_err("swarm.app: not connected to a daemon"))?;
+    let args = serde_json::to_string(&q.args).map_err(rt_err)?;
+    let msg = AppMsg { kind: AppMsgKind::Action, name: q.name, session: q.session, app, args };
+    client.send_app(msg).await.map_err(|e| rt_err(format!("swarm.app: {e:#}")))
+}
+
+/// `swarm.app.perform` / `swarm.app.queue`: asks the app to perform one of its actions.
+async fn app_call(lua: &Lua, st: &Shared, name: String, args: Value, queue: bool) -> mlua::Result<MultiValue> {
+    if !(config::APP_ACTIONS.contains(&name.as_str()) || name.contains(':')) {
+        return Err(rt_err(format!("swarm.app: the app has no action {name:?} (swarm.app.actions() lists them)")));
+    }
+    let mut args = args_json(lua, args)?;
+    if !args.is_object() {
+        return Err(rt_err("swarm.app: arguments must be a table"));
+    }
+    // `session` names the pane the action is for: the current session by default.
+    let session = match args.as_object_mut().and_then(|o| o.remove("session")) {
+        Some(serde_json::Value::String(q)) => {
+            let client = st.borrow().client().ok_or_else(|| rt_err("swarm.app: not connected to a daemon"))?;
+            let list = client.list().await.map_err(ext)?;
+            Some(swarm_client::resolve(&list, &q).map_err(|e| rt_err(format!("swarm.app {name}: {e}")))?.id.clone())
+        }
+        Some(serde_json::Value::Object(o)) => o.get("id").and_then(|v| v.as_str()).map(str::to_string),
+        Some(_) => return Err(rt_err(format!("swarm.app {name}: session must be a session id or name"))),
+        None => st.borrow().session.clone(),
+    };
+    let q = Queued { name, session, args };
+    if queue {
+        if let Some(list) = st.borrow_mut().queued.as_mut() {
+            list.push(q);
+            return Ok(MultiValue::from_vec(vec![Value::Boolean(true)]));
+        }
+    }
+    let n = send_app_action(st, q).await?;
+    if n == 0 {
+        let place = st.borrow().conn.host.clone().unwrap_or_else(|| "this machine".into());
+        return Ok(MultiValue::from_vec(vec![Value::Nil, Value::String(lua.create_string(format!("no app is connected to the daemon on {place}"))?)]));
+    }
+    Ok(MultiValue::from_vec(vec![Value::Boolean(true)]))
+}
+
+/// `swarm.split{ direction, … }`: a new session in a pane beside the current one.
+async fn split(lua: &Lua, st: &Shared, opts: Option<Table>) -> mlua::Result<MultiValue> {
+    let opts = match opts {
+        Some(t) => t,
+        None => lua.create_table()?,
+    };
+    let direction = opts.get::<Option<String>>("direction")?.unwrap_or_else(|| "right".into());
+    if !["left", "right", "up", "down"].contains(&direction.as_str()) {
+        return Err(rt_err(format!("swarm.split: direction is left, right, up or down, not {direction:?}")));
+    }
+    let focus = opts.get::<Option<bool>>("focus")?.unwrap_or(true);
+    let beside = match opts.get::<Value>("beside")? {
+        Value::Nil => st.borrow().session.clone(),
+        Value::String(s) => {
+            let client = st.borrow().client().ok_or_else(|| rt_err("swarm.split: not connected"))?;
+            let list = client.list().await.map_err(ext)?;
+            Some(swarm_client::resolve(&list, &s.to_string_lossy()).map_err(|e| rt_err(format!("swarm.split: {e}")))?.id.clone())
+        }
+        Value::Table(t) => t.get::<Option<String>>("id")?,
+        other => return Err(rt_err(format!("swarm.split: beside must be a session, got {}", other.type_name()))),
+    };
+    let conn = st.borrow().conn.clone();
+    let (info, host) = sessions::create_session(lua, st, &conn, &opts, "swarm.split", false).await?;
+    let mut args = serde_json::json!({ "direction": direction, "focus": focus });
+    if let Some(b) = beside {
+        args["beside"] = b.into();
+    }
+    let n = send_app_action(st, Queued { name: "pane.open".into(), session: Some(info.id.clone()), args }).await?;
+    let mut out = vec![to_lua(lua, &session_json(&info, host.as_deref()))?];
+    if n == 0 {
+        out.push(Value::String(lua.create_string("no app is connected to show it")?));
+    }
+    Ok(MultiValue::from_vec(out))
+}
+
+/// `swarm.up(layout[, opts])`: starts a layout (a name from
+/// ~/.config/swarm/layouts, or a table shaped like one) and returns its sessions.
+async fn up(lua: &Lua, st: &Shared, spec: Value, opts: Option<Table>) -> mlua::Result<Value> {
+    let (layout, title) = match spec {
+        Value::String(name) => {
+            let name = name.to_string_lossy();
+            let path = crate::layout::path_of(&name).map_err(ext)?;
+            let text = std::fs::read_to_string(&path).map_err(|e| rt_err(format!("swarm.up: read {}: {e}", path.display())))?;
+            let title = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or(name);
+            (crate::layout::parse(&text).map_err(ext)?, title)
+        }
+        Value::Table(t) => {
+            let mut j = from_lua(lua, Value::Table(t))?;
+            let title = j.get("name").and_then(|v| v.as_str()).unwrap_or("lua").to_string();
+            if let Some(o) = j.as_object_mut() {
+                o.remove("name");
+                if let Some(tabs) = o.remove("tabs") {
+                    o.insert("tab".into(), tabs);
+                }
+                if let Some(serde_json::Value::Array(tabs)) = o.get_mut("tab") {
+                    for tab in tabs {
+                        if let Some(t) = tab.as_object_mut() {
+                            if let Some(p) = t.remove("panes") {
+                                t.insert("pane".into(), p);
+                            }
+                        }
+                    }
+                }
+            }
+            let layout: crate::layout::Layout = serde_json::from_value(j).map_err(|e| rt_err(format!("swarm.up: {e}")))?;
+            (layout, title)
+        }
+        other => return Err(rt_err(format!("swarm.up: expected a layout name or table, got {}", other.type_name()))),
+    };
+    let host: Option<String> = match &opts {
+        Some(o) => o.get("host")?,
+        None => None,
+    };
+    let (primary_host, client) = {
+        let s = st.borrow();
+        (s.conn.host.clone(), s.client())
+    };
+    let host = host.or(primary_host.clone());
+    let plan = crate::layout::plan(&layout, host.as_deref()).map_err(ext)?;
+    let local = client.map(|c| (&primary_host, c));
+    let started = crate::start_layout(&plan, &title, local).await.map_err(ext)?;
+    let list: Vec<serde_json::Value> = started
+        .iter()
+        .map(|(p, info)| {
+            if p.host == primary_host {
+                st.borrow_mut().hear(&info.id);
+            }
+            session_json(info, p.host.as_deref())
+        })
+        .collect();
+    to_lua(lua, &serde_json::Value::Array(list))
 }
 
 /// A `swarm.ui` question from its table.
@@ -1200,67 +1976,25 @@ fn question(t: &Table, pick: bool) -> Result<ui::Question, String> {
     } else {
         None
     };
-    Ok(ui::Question { title, placeholder: s("placeholder")?, value: s("value")?, confirm: s("confirm")?, timeout, items, multiple })
+    let allow_other = pick && t.get::<Option<bool>>("allow_other").map_err(|_| "allow_other must be true or false".to_string())?.unwrap_or(false);
+    if allow_other && multiple {
+        return Err("allow_other doesn't go with multiple = true".into());
+    }
+    Ok(ui::Question { title, placeholder: s("placeholder")?, value: s("value")?, confirm: s("confirm")?, timeout, items, multiple, allow_other })
 }
 
 /// The longest wait a timer or `swarm.sleep` takes: longer ones are cut to this.
 const MAX_WAIT: Duration = Duration::from_secs(366 * 24 * 3600);
 
 /// Seconds from Lua as a duration: not negative, NaN or infinite; at most [`MAX_WAIT`].
-fn seconds(secs: f64) -> Result<Duration, ()> {
+pub(crate) fn seconds(secs: f64) -> Result<Duration, ()> {
     if !(secs.is_finite() && secs >= 0.0) {
         return Err(());
     }
     Ok(Duration::try_from_secs_f64(secs).unwrap_or(MAX_WAIT).min(MAX_WAIT))
 }
 
-fn config_only(st: &Shared, what: &str) -> mlua::Result<()> {
-    if st.borrow().phase != Phase::Config {
-        return Err(rt_err(format!("{what} works only in init.lua")));
-    }
-    Ok(())
-}
-
-/// The connection, for a call that needs the daemon; refused while init.lua loads.
-fn live(st: &Shared, what: &str) -> mlua::Result<(Client, Option<String>)> {
-    let s = st.borrow();
-    if s.phase == Phase::Config {
-        return Err(rt_err(format!("{what} isn't available while init.lua loads; call it from an action or a script")));
-    }
-    let client = s.client.clone().ok_or_else(|| rt_err(format!("{what}: not connected to a daemon")))?;
-    Ok((client, s.host.clone()))
-}
-
-/// The session a call acts on: `session` if given (id, id prefix or name), else the current one.
-async fn target(st: &Shared, what: &str, session: Option<String>) -> mlua::Result<(Client, String)> {
-    let (client, _) = live(st, what)?;
-    let current = st.borrow().session.clone();
-    let id = match session {
-        Some(q) => {
-            let list = client.list().await.map_err(ext)?;
-            swarm_client::resolve(&list, &q).map_err(|e| rt_err(format!("{what}: {e}")))?.id.clone()
-        }
-        None => current.ok_or_else(|| {
-            rt_err(format!("{what}: no session (pass session = …, run inside a Swarm session, or use swarmctl do -s)"))
-        })?,
-    };
-    Ok((client, id))
-}
-
-/// `nil`, `"session"` or `{ session = …, <flag> = true }`.
-fn session_and_flag(v: &Value, flag: &str) -> mlua::Result<(Option<String>, bool)> {
-    Ok(match v {
-        Value::Nil => (None, false),
-        Value::String(s) => (Some(s.to_string_lossy()), false),
-        Value::Table(t) => (
-            t.get::<Option<String>>("session")?,
-            if flag.is_empty() { false } else { t.get::<Option<bool>>(flag)?.unwrap_or(false) },
-        ),
-        other => return Err(rt_err(format!("expected a session or a table, got {}", other.type_name()))),
-    })
-}
-
-fn ext(e: anyhow::Error) -> mlua::Error {
+pub(crate) fn ext(e: anyhow::Error) -> mlua::Error {
     rt_err(format!("{e:#}"))
 }
 

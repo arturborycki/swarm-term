@@ -63,7 +63,14 @@ impl Env {
 
     /// Runs swarmctl to the end (at most 60 s).
     fn run(&self, args: &[&str]) -> Run {
-        let mut child = self.swarmctl(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        self.run_env(args, &[])
+    }
+
+    /// Runs swarmctl to the end with extra environment variables.
+    fn run_env(&self, args: &[&str], vars: &[(&str, &str)]) -> Run {
+        let mut cmd = self.swarmctl(args);
+        cmd.envs(vars.iter().copied());
+        let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let start = Instant::now();
         while child.try_wait().unwrap().is_none() {
             if start.elapsed() > Duration::from_secs(60) {
@@ -471,9 +478,17 @@ swarm.new{}
     assert!(has("error init.lua:7 swarm.mode"), "{diags:#?}");
     assert!(has("error init.lua:8 swarm.action: title is required"), "{diags:#?}");
     assert!(has("warning init.lua:9 swarm.on: handlers belong in scripts"), "{diags:#?}");
-    // swarm.new raised a Lua error: that stops the file, and nothing from it is kept.
-    assert!(has("isn't available while init.lua loads"), "{diags:#?}");
+    // swarm.new is skipped with a warning at its line; the rest of the file is kept.
+    assert!(has("warning init.lua:10 swarm.new isn't available while init.lua loads"), "{diags:#?}");
+    assert_eq!(j["bindings"].as_array().unwrap().len(), 2);
+
+    // A mistake Lua itself can't get past stops the file, and nothing from it is kept.
+    env.init_lua("swarm.bind(\"cmd+d\", \"pane.split\")\nerror(\"boom\")\n");
+    let r = env.run(&["--json", "config", "check"]);
+    assert_eq!(r.code(), 1, "{r:?}");
+    let j = r.json();
     assert_eq!(j["bindings"], serde_json::json!([]));
+    assert_eq!(j["diagnostics"][0]["source"], "init.lua:2", "{j}");
 
     // Without the Lua error: what's right is kept, and bindings to actions that don't
     // exist are pointed out.
@@ -510,15 +525,19 @@ fn script_mistakes_say_where_they_are() {
     assert_eq!(r.code(), 1, "{r:?}");
     assert!(r.err().contains("broken.lua:2:"), "{r:?}");
 
-    let script = env.script("bind.lua", "swarm.bind(\"cmd+d\", \"pane.split\")\n");
-    let r = env.run(&["do", &script]);
-    assert_eq!(r.code(), 1, "{r:?}");
-    assert!(r.err().contains("swarm.bind works only in init.lua"), "{r:?}");
+    // A script's bindings reach no keymap: no effect, as in Rex.
+    let script = env.script("bind.lua", "swarm.bind(\"cmd+d\", \"pane.split\")\nprint('ok')\n");
+    assert_eq!(env.run(&["do", &script]).ok().out(), "ok\n");
 
-    let script = env.script("send.lua", "swarm.send('hi')\n");
+    let script = env.script("send.lua", "\nswarm.send('hi')\n");
     let r = env.run(&["do", &script]);
     assert_eq!(r.code(), 1, "{r:?}");
-    assert!(r.err().contains("swarm.send: no session"), "{r:?}");
+    assert!(r.err().contains("send.lua:2: swarm.send: no session"), "{r:?}");
+
+    // Caught with pcall, the message is one clean line.
+    let script = env.script("pcall.lua", "local ok, e = pcall(swarm.send, { session = 'nope', text = 'x' })\nprint(ok, e)\n");
+    let out = env.run(&["do", &script]).ok().out();
+    assert!(out.starts_with("false\t") && out.contains("swarm.send: no session matches") && !out.contains("traceback"), "{out}");
 
     let script = env.script("timer.lua", "swarm.after(-1, function() end)\n");
     let r = env.run(&["do", &script]);
@@ -549,4 +568,428 @@ print(ok, tostring(err):match("title is required") ~= nil)
     );
     let r = env.run(&["do", &script]);
     assert_eq!(r.ok().out(), "nil\tunavailable\nnil\tunavailable\nfalse\ttrue\nfalse\ttrue\n");
+}
+
+// ---------------------------------------------------------------------------
+// Rex parity: commands, waiting, JSON, the app, layouts, other hosts.
+
+impl Env {
+    /// Runs swarmctl in the background (to talk to it while it runs).
+    fn spawn(&self, args: &[&str], extra_env: &[(&str, &str)]) -> Child {
+        let mut cmd = self.swarmctl(args);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+    }
+
+    /// A client of the test's daemon, as the app would be.
+    fn client(&self, rt: &tokio::runtime::Runtime) -> swarm_client::Client {
+        let sock = self.dir.path().join("run/swarmd.sock");
+        rt.block_on(async {
+            let s = tokio::net::UnixStream::connect(&sock).await.unwrap();
+            let (rd, wr) = s.into_split();
+            swarm_client::Client::handshake(rd, wr, "test-app").await.unwrap()
+        })
+    }
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
+}
+
+/// Reads `child`'s stderr until a line contains `needle` (at most 20 s).
+fn wait_for_stderr(child: &mut Child, needle: &str) -> Vec<String> {
+    let err = child.stderr.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(err).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut seen = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        if let Ok(line) = rx.recv_timeout(Duration::from_millis(100)) {
+            let hit = line.contains(needle);
+            seen.push(line);
+            if hit {
+                return seen;
+            }
+        }
+    }
+    panic!("never saw {needle:?} on stderr: {seen:?}");
+}
+
+fn finish(child: Child) -> Run {
+    let start = Instant::now();
+    let mut child = child;
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > Duration::from_secs(60) {
+            let _ = child.kill();
+            panic!("swarmctl didn't finish");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Run(child.wait_with_output().unwrap())
+}
+
+#[test]
+fn commands_run_without_a_shell_and_without_blocking() {
+    let env = Env::new();
+    let script = env.script(
+        "exec.lua",
+        r#"
+local r = swarm.exec{ "sh", "-c", "echo out; echo err >&2; exit 3" }
+print("exec", r.code, r.ok, r.stdout, r.stderr)
+r = swarm.exec({ "cat" }, { stdin = "piped in", env = { WHO = "x" } })
+print("stdin", r.stdout)
+r = swarm.exec({ "sh", "-c", "echo $WHO-$HOME" }, { env = { WHO = "y", HOME = false } })
+print("env", r.stdout)
+r = swarm.exec({ "pwd" }, { cwd = "/" })
+print("cwd", r.stdout)
+r = swarm.exec({ "sleep", "5" }, { timeout = 0.2 })
+print("timeout", r.timed_out, r.ok, r.signal)
+print("missing", swarm.exec{ "/no/such/program" })
+
+local chunks = {}
+local h = assert(swarm.exec.start({ "sh", "-c", "for i in 1 2 3; do echo line$i; sleep 0.05; done" },
+  { stdout = function(data) chunks[#chunks + 1] = data end }))
+print("running", h:running(), type(h.pid))
+local done = h:wait()
+print("streamed", done.code, (table.concat(chunks):gsub("\n", " ")))
+print("running after", h:running())
+
+local cat = swarm.exec.start({ "cat" }, { stdin = true })
+cat:write("abc")
+cat:close_stdin()
+print("cat", cat:wait().stdout)
+
+local slow = swarm.exec.start({ "sleep", "10" })
+print("wait 0.1", slow:wait(0.1))
+print("kill", slow:kill("INT"))
+print("signal", slow:wait().signal)
+
+-- A timer fires while a command runs.
+local fired = false
+swarm.after(0.1, function() fired = true end)
+local t = swarm.exec.start({ "sleep", "0.4" })
+t:wait()
+"#,
+    );
+    let r = env.run(&["do", &script]);
+    r.ok();
+    assert_eq!(
+        r.out(),
+        "exec\t3\tfalse\tout\n\terr\n\n\
+         stdin\tpiped in\n\
+         env\ty-\n\n\
+         cwd\t/\n\n\
+         timeout\ttrue\tfalse\tSIGTERM\n\
+         missing\tnil\t/no/such/program: No such file or directory (os error 2)\n\
+         running\ttrue\tnumber\n\
+         streamed\t0\tline1 line2 line3 \n\
+         running after\tfalse\n\
+         cat\tabc\n\
+         wait 0.1\tnil\ttimeout\n\
+         kill\ttrue\n\
+         signal\tSIGINT\n"
+    );
+}
+
+#[test]
+fn a_command_runs_in_a_session_of_its_own() {
+    let env = Env::new();
+    let script = env.script(
+        "on_host.lua",
+        r#"
+local r = assert(swarm.exec.session({ "sh", "-c", "pwd; echo 'two words'; exit 4" }, { cwd = "/tmp" }))
+print(r.code, r.ok, r.timed_out)
+print(r.output)
+local slow = swarm.exec.session({ "sleep", "5" }, { timeout = 0.3 })
+print("slow", slow.timed_out, slow.ok)
+print("left", #swarm.sessions())
+"#,
+    );
+    let r = env.run(&["do", &script]);
+    assert_eq!(r.ok().out(), "4\tfalse\tfalse\n/tmp\ntwo words\nslow\ttrue\tfalse\nleft\t0\n");
+}
+
+#[test]
+fn wait_returns_the_next_matching_event() {
+    let env = Env::new();
+    let script = env.script(
+        "wait.lua",
+        r#"
+local s = swarm.new{ name = "job", command = { "sh", "-c", "sleep 0.3; exit 5" }, open = false }
+local ev, ctx = swarm.wait("terminal.child_exited", { session = s.id }, 10)
+print("exited", ev.code, ctx.session_name, ev.session_id == s.id)
+print("timeout", swarm.wait("bell", 0.2))
+local t = swarm.new{ name = "t2", open = false }
+swarm.send{ session = t.id, text = "printf '\\a'", enter = true }
+local bell = swarm.wait("bell", function(ev) return ev.session_id == t.id end, 10)
+print("bell", bell.bells)
+-- What wait passed over still reaches the handlers: the `created` of job first.
+swarm.on("created", function(ctx, ev) print("handler", ctx.session_name) swarm.stop(0) end)
+"#,
+    );
+    let r = env.run(&["do", &script, "--for", "20s"]);
+    assert_eq!(r.ok().out(), "exited\t5\tjob\ttrue\ntimeout\tnil\ttimeout\nbell\t1\nhandler\tjob\n");
+}
+
+#[test]
+fn scripts_return_values_take_json_and_stop_at_once() {
+    let env = Env::new();
+    let r = env.run(&["do", "-e", "return { a = 1, list = { 1, 2 } }"]);
+    assert_eq!(r.ok().json(), serde_json::json!({ "a": 1, "list": [1, 2] }));
+
+    let mut child = env
+        .swarmctl_piped(&["do", "-", "n=2", "on=true", "who=bob", "--args", "{\"j\": [1, 2]}"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let mut stdin = child.stdin.take().unwrap_or_else(|| panic!("no stdin"));
+        stdin.write_all(b"local a = swarm.args\nreturn { n = a.n + 1, on = a.on, who = a.who, j = a.j[2] }\n").unwrap();
+    }
+    assert_eq!(finish(child).ok().json(), serde_json::json!({ "n": 3, "on": true, "who": "bob", "j": 2 }));
+
+    let r = env.run(&["do", "-e", "print('before') swarm.stop(4) print('after')"]);
+    assert_eq!(r.code(), 4, "{r:?}");
+    assert_eq!(r.out(), "before\n");
+
+    let script = env.script(
+        "json.lua",
+        r#"
+print(swarm.json.encode({ list = { 1, 2 } }))
+local v = swarm.json.decode('{"a": {"b": [true, 2.5]}, "n": null}')
+print(v.a.b[1], v.a.b[2], v.n)
+print(swarm.json.decode("{bad") == nil)
+print(swarm.json.encode({ f = print }) == nil)
+swarm.log("warn", "careful")
+"#,
+    );
+    let r = env.run(&["do", &script]);
+    assert_eq!(r.ok().out(), "{\"list\":[1,2]}\ntrue\t2.5\tnil\ntrue\ntrue\n");
+    assert!(r.err().contains("[warn] careful"), "{r:?}");
+}
+
+impl Env {
+    /// Like `swarmctl`, with standard input piped.
+    fn swarmctl_piped(&self, args: &[&str]) -> Command {
+        let mut c = self.swarmctl(args);
+        c.stdin(Stdio::piped());
+        c
+    }
+}
+
+#[test]
+fn actions_get_arguments_from_the_app_and_json() {
+    let env = Env::new();
+    env.init_lua(
+        r#"
+swarm.action{ name = "hello", title = "Hello", args = { who = "string", n = "integer?" },
+  run = function(ctx, args) return { hi = args.who, n = args.n, origin = ctx.origin } end }
+swarm.bind("cmd+j", function(ctx, ev) return { key = ev.keybinding, origin = ctx.origin } end)
+"#,
+    );
+    let r = env.run(&["do", "hello", "--args", "{\"who\": \"bob\", \"n\": 2}", "--origin", "key"]);
+    assert_eq!(r.ok().json(), serde_json::json!({ "hi": "bob", "n": 2, "origin": "key" }));
+    let r = env.run(&["do", "hello", "--args", "{\"n\": 2}"]);
+    assert_eq!(r.code(), 2, "{r:?}");
+    assert!(r.err().contains("missing argument who"), "{r:?}");
+    let r = env.run(&["do", "_key_1", "--args", "{\"keybinding\": \"cmd+j\"}", "--origin", "key"]);
+    assert_eq!(r.ok().json(), serde_json::json!({ "key": "cmd+j", "origin": "key" }));
+    // The app passes the key apart from the arguments.
+    let r = env.run(&["do", "_key_1", "--key", "cmd+j", "--origin", "key"]);
+    assert_eq!(r.ok().json(), serde_json::json!({ "key": "cmd+j", "origin": "key" }));
+    env.init_lua(
+        r#"
+swarm.action{ name = "which", title = "Which", args = { n = "integer?" },
+  run = function(ctx, args) return { key = ctx.keybinding, origin = ctx.origin, app = ctx.app_id } end }
+"#,
+    );
+    let r = env.run_env(&["do", "which", "--key", "cmd+w", "--origin", "key"], &[("SWARM_APP_ID", "app-1")]);
+    assert_eq!(r.ok().json(), serde_json::json!({ "key": "cmd+w", "origin": "key", "app": "app-1" }));
+    let r = env.run(&["do", "which", "--key", "cmd+w"]);
+    assert_eq!(r.ok().json(), serde_json::json!({ "origin": "api" }));
+}
+
+#[test]
+fn bindings_and_modes_can_be_read_and_taken_back() {
+    let env = Env::new();
+    env.init_lua(
+        r#"
+swarm.bind("cmd+d", "pane.split", { direction = "right" })
+swarm.bind("resize/left", "pane.resize", { direction = "left" })
+swarm.bind("cmd+j", function() end)
+swarm.bind("cmd+k", "pane_group:add_right")
+swarm.bind("cmd+l", "pane.nonsense")
+local list = swarm.bindings()
+assert(#list == 5, "five bindings")
+assert(list[1].key == "cmd+d" and list[1].action == "pane.split" and list[1].args.direction == "right" and list[1].source == "init.lua:2")
+assert(list[2].mode == "resize" and list[2].key == "left")
+assert(type(list[3].fn) == "function" and list[3].action == nil)
+assert(#swarm.bindings{ mode = "resize" } == 1)
+assert(swarm.modes()[1].name == "resize")
+assert(swarm.unbind(list[1]) == 1)
+assert(swarm.unbind("cmd+j") == 1)
+"#,
+    );
+    let r = env.run(&["--json", "config", "check"]);
+    let j = r.json();
+    let keys: Vec<&str> = j["bindings"].as_array().unwrap().iter().map(|b| b["key"].as_str().unwrap()).collect();
+    assert_eq!(keys, vec!["resize/left", "cmd+k", "cmd+l"], "{r:?}");
+    let diags: Vec<String> = j["diagnostics"].as_array().unwrap().iter().map(|d| d["message"].as_str().unwrap().to_string()).collect();
+    // The app's own binding names are fine; a dotted name the app doesn't have isn't.
+    assert_eq!(diags, vec!["cmd+l is bound to pane.nonsense, which isn't one of the app's actions"], "{r:?}");
+}
+
+#[test]
+fn scripts_ask_the_app_and_hear_from_it() {
+    let env = Env::new();
+    let rt = runtime();
+    let app = env.client(&rt);
+    let mut msgs = rt.block_on(app.subscribe_app(true, false)).unwrap();
+    env.init_lua(
+        r#"
+swarm.action{ name = "layout", title = "Layout", run = function(ctx)
+  swarm.app.queue("tab.new")
+  swarm.app.perform("pane.zoom")
+  return "ok"
+end }
+swarm.action{ name = "broken", title = "Broken", run = function(ctx)
+  swarm.app.queue("tab.new")
+  error("no")
+end }
+"#,
+    );
+    let script = env.script(
+        "app.lua",
+        r#"
+local s = swarm.new{ name = "here", open = false }
+print(swarm.app.perform("pane.focus", { session = s.id }))
+local split = swarm.split{ direction = "down", command = { "sh" }, beside = s.id, focus = false }
+print(split.name ~= nil, split.meta.auto_attach)
+print(pcall(swarm.app.perform, "pane.bogus"))
+"#,
+    );
+    let r = env.run(&["do", &script]);
+    r.ok();
+    let out = r.out();
+    assert!(out.starts_with("true\ntrue\tnil\nfalse\t"), "{out}");
+    assert!(out.contains("the app has no action \"pane.bogus\""), "{out}");
+
+    let mut got = Vec::new();
+    rt.block_on(async {
+        while let Ok(Ok(m)) = tokio::time::timeout(Duration::from_millis(500), msgs.recv()).await {
+            got.push(m);
+        }
+    });
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(got[0].name, "pane.focus");
+    assert!(got[0].session.is_some());
+    assert_eq!(got[1].name, "pane.open");
+    let args: Value = serde_json::from_str(&got[1].args).unwrap();
+    assert_eq!(args["direction"], "down");
+    assert_eq!(args["focus"], false);
+    assert_eq!(Some(args["beside"].as_str().unwrap()), got[0].session.as_deref());
+
+    // From the app: queued actions come after run returns, after what it performed;
+    // and never when the action fails.
+    let mut cmd = env.swarmctl(&["do", "layout", "--origin", "key"]);
+    cmd.env("SWARM_APP_ID", "app-1");
+    let out = Run(cmd.output().unwrap());
+    out.ok();
+    let mut cmd = env.swarmctl(&["do", "broken", "--origin", "key"]);
+    cmd.env("SWARM_APP_ID", "app-1");
+    assert_eq!(Run(cmd.output().unwrap()).code(), 1);
+    let mut got = Vec::new();
+    rt.block_on(async {
+        while let Ok(Ok(m)) = tokio::time::timeout(Duration::from_millis(500), msgs.recv()).await {
+            got.push(m);
+        }
+    });
+    let names: Vec<&str> = got.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(names, vec!["pane.zoom", "tab.new"], "{got:?}");
+    assert!(got.iter().all(|m| m.app.as_deref() == Some("app-1")));
+
+    // What the app reports reaches handlers.
+    let script = env.script(
+        "hear.lua",
+        r#"
+swarm.on("focus", function(ctx, ev) print("focus", ev.session_id, ev.window, ev.name) swarm.stop(0) end)
+"#,
+    );
+    let mut child = env.spawn(&["do", &script, "--all", "--for", "20s"], &[]);
+    wait_for_stderr(&mut child, "listening");
+    rt.block_on(app.send_app(swarm_client::swarm_proto::AppMsg {
+        kind: swarm_client::swarm_proto::AppMsgKind::Event,
+        name: "focus".into(),
+        session: Some("S1".into()),
+        app: Some("app-1".into()),
+        args: "{\"window\": 2}".into(),
+    }))
+    .unwrap();
+    assert_eq!(finish(child).ok().out(), "focus\tS1\t2\tfocus\n");
+
+    // With no app connected, perform says so.
+    drop(msgs);
+    app.close();
+    std::thread::sleep(Duration::from_millis(200));
+    let r = env.run(&["do", "-e", "return { swarm.app.perform('tab.new') }"]);
+    assert_eq!(r.ok().json(), serde_json::json!([null, "no app is connected to the daemon on this machine"]));
+}
+
+#[test]
+fn layouts_start_from_lua() {
+    let env = Env::new();
+    let script = env.script(
+        "up.lua",
+        r#"
+local list = swarm.up{ name = "web", tabs = {
+  { name = "server", cwd = "/tmp", panes = { { name = "tests", split = "down" } } },
+  { name = "logs" },
+} }
+local out = {}
+for _, s in ipairs(list) do
+  out[#out + 1] = s.name .. ":" .. s.meta["layout.tab"] .. "." .. s.meta["layout.pane"] .. ":" .. s.meta["layout.split"]
+end
+print(table.concat(out, " "))
+"#,
+    );
+    assert_eq!(env.run(&["do", &script]).ok().out(), "server:0.0:right tests:0.1:down logs:1.0:right\n");
+}
+
+#[test]
+fn another_host_through_ssh() {
+    let env = Env::new();
+    // An ssh that runs the command here: the "other host" is this machine.
+    let bin = env.dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let ssh = bin.join("ssh");
+    std::fs::write(&ssh, "#!/bin/sh\nwhile [ \"$1\" != \"--\" ]; do shift; done\nshift; shift\nexec sh -c \"$1\"\n").unwrap();
+    std::fs::set_permissions(&ssh, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}:{}", bin.display(), sibling("swarmd").parent().unwrap().display(), std::env::var("PATH").unwrap_or_default());
+    let script = env.script(
+        "hosts.lua",
+        r#"
+local box = swarm.server("devbox")
+local s = box.new{ name = "remote", open = false }
+print(box.host, s.name, s.host)
+print(#box.sessions())
+print(pcall(box.send, "x"))
+box.remove(s.id)
+"#,
+    );
+    let mut cmd = env.swarmctl(&["do", &script]);
+    cmd.env("PATH", path);
+    let r = Run(cmd.output().unwrap());
+    let out = r.ok().out();
+    assert!(out.starts_with("devbox\tremote\tdevbox\n1\nfalse\t"), "{out}");
+    assert!(out.contains("name the session (session = …) on devbox"), "{out}");
 }
