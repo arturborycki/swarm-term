@@ -18,6 +18,17 @@ mod layout;
 mod resume;
 #[cfg(feature = "lua")]
 mod lua;
+#[cfg(feature = "lua")]
+mod services;
+#[cfg(not(feature = "lua"))]
+mod services {
+    pub async fn service_cmd(_: &Option<String>, _: super::ServiceCmd, _: bool) -> anyhow::Result<i32> {
+        anyhow::bail!("this swarmctl was built without Lua")
+    }
+    pub async fn project_cmd(_: &super::ProjectCmd, _: bool) -> anyhow::Result<i32> {
+        anyhow::bail!("this swarmctl was built without Lua")
+    }
+}
 mod watch;
 
 /// Ctrl-\ detaches, as in dtach.
@@ -283,8 +294,18 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ConfigCmd,
     },
-    /// List the custom actions defined in init.lua.
+    /// List the custom actions defined in init.lua (and this folder's trusted .swarm.lua).
     Actions,
+    /// Lua scripts the daemon keeps running: declared in init.lua (swarm.service) or started here.
+    Service {
+        #[command(subcommand)]
+        cmd: ServiceCmd,
+    },
+    /// A repository's own .swarm.lua: trust it so its actions load when you work there.
+    Project {
+        #[command(subcommand)]
+        cmd: ProjectCmd,
+    },
     /// Run by a coding agent's hook: reports the agent's event to the session it runs in.
     #[command(hide = true)]
     AgentHook {
@@ -305,6 +326,56 @@ enum ConfigCmd {
     },
     /// Print where the file is.
     Path,
+}
+
+#[derive(Subcommand)]
+enum ServiceCmd {
+    /// Start the services init.lua declares (restarting ones whose declaration changed).
+    Up,
+    /// Run a script as a service: kept running in a session of its own, and after a reboot.
+    Start {
+        name: String,
+        /// The script (a .lua file).
+        script: std::path::PathBuf,
+        /// Words for swarm.args.
+        args: Vec<String>,
+        /// Hear only the sessions the script starts, not every session.
+        #[arg(long)]
+        scoped: bool,
+        /// When to start it again: on-failure (the default), always, never.
+        #[arg(long, default_value = "on-failure")]
+        restart: String,
+    },
+    /// Stop a service (it won't start again until you start it).
+    Stop { name: String },
+    /// Stop and start a service.
+    Restart { name: String },
+    /// The services, and whether each runs.
+    #[command(alias = "list")]
+    Ls,
+    /// What a service printed lately.
+    Logs {
+        name: String,
+        /// How many lines.
+        #[arg(short = 'n', long, default_value_t = 40)]
+        lines: usize,
+    },
+    /// Runs a service, starting it again as its policy says (what its session runs).
+    #[command(hide = true)]
+    Run { name: String },
+}
+
+#[derive(Subcommand)]
+enum ProjectCmd {
+    /// Which .swarm.lua applies here, and whether it's trusted.
+    Status { dir: Option<std::path::PathBuf> },
+    /// Trust the .swarm.lua that applies here, as it is now (read it first).
+    Trust { dir: Option<std::path::PathBuf> },
+    /// Stop trusting it.
+    Untrust { dir: Option<std::path::PathBuf> },
+    /// Every trusted project file.
+    #[command(alias = "ls")]
+    List,
 }
 
 #[derive(Subcommand, Clone, Copy)]
@@ -485,6 +556,12 @@ async fn run(cli: Cli) -> Result<i32> {
     }
     if let Cmd::Actions = &cmd {
         return actions_cmd(cli.json).await;
+    }
+    if let Cmd::Service { cmd } = cmd {
+        return services::service_cmd(&cli.host, cmd, cli.json).await;
+    }
+    if let Cmd::Project { cmd } = &cmd {
+        return services::project_cmd(cmd, cli.json).await;
     }
     if let Cmd::Do { script, args, eval, json_args, origin, keybinding, target, all, run_for, fail_fast } = cmd {
         let req = DoRequest { script, args, eval, json_args, origin, keybinding, session: target.session, all, run_for, fail_fast, json: cli.json };
@@ -864,7 +941,7 @@ async fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         // Handled before connecting.
-        Cmd::Agents { .. } | Cmd::AgentHook { .. } | Cmd::Up { .. } | Cmd::Do { .. } | Cmd::Config { .. } | Cmd::Actions => Ok(0),
+        Cmd::Agents { .. } | Cmd::AgentHook { .. } | Cmd::Up { .. } | Cmd::Do { .. } | Cmd::Config { .. } | Cmd::Actions | Cmd::Service { .. } | Cmd::Project { .. } => Ok(0),
         Cmd::Daemon { cmd } => match cmd {
             DaemonCmd::Status | DaemonCmd::Start => {
                 client.ping().await?;
@@ -2018,7 +2095,8 @@ async fn config_cmd(cmd: &ConfigCmd, json: bool) -> Result<i32> {
 #[cfg(feature = "lua")]
 async fn actions_cmd(json: bool) -> Result<i32> {
     let rt = lua::Runtime::new(None, None, None)?;
-    let cfg = rt.load_config(&lua::config_path()).await;
+    rt.load_config(&lua::config_path()).await;
+    let cfg = rt.load_project(&std::env::current_dir().unwrap_or_default()).await;
     report_config_errors(&cfg);
     let actions: Vec<_> = cfg.actions.values().filter(|a| !a.hidden).collect();
     if json {
@@ -2088,12 +2166,21 @@ async fn do_cmd(host: &Option<String>, req: DoRequest) -> Result<i32> {
         None if host.is_none() => std::env::var("SWARM_SESSION_ID").ok().filter(|s| !s.is_empty()),
         None => None,
     };
+    // The project whose .swarm.lua applies: the session's folder, else this one (on this Mac).
+    let project_dir = match (host, &session) {
+        (Some(_), _) => None,
+        (None, Some(id)) => client.list().await.ok().and_then(|l| l.into_iter().find(|s| s.id == *id)).and_then(|s| s.cwd).map(std::path::PathBuf::from),
+        (None, None) => std::env::current_dir().ok(),
+    };
     let rt = lua::Runtime::new(Some(client), host.clone(), session.clone())?;
     if req.all || session.is_none() {
         rt.hear_all();
     }
     rt.set_keybinding(req.keybinding.clone());
-    let cfg = rt.load_config(&lua::config_path()).await;
+    let mut cfg = rt.load_config(&lua::config_path()).await;
+    if let Some(dir) = &project_dir {
+        cfg = rt.load_project(dir).await;
+    }
     let extra = json_args(req.json_args.as_deref())?;
     let source = match (&req.eval, &req.script) {
         (Some(code), _) => Some(lua::Source::Text { name: "-e".into(), code: code.clone() }),

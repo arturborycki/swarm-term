@@ -98,8 +98,49 @@ pub struct Config {
     pub modes: BTreeMap<String, Mode>,
     pub actions: BTreeMap<String, Action>,
     pub settings: BTreeMap<String, serde_json::Value>,
+    /// Scripts the daemon keeps running (`swarm.service`, `swarmctl service up`).
+    pub services: BTreeMap<String, Service>,
+    /// The project file loaded after init.lua, if any (`.swarm.lua`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     pub diagnostics: Vec<Diagnostic>,
 }
+
+/// `swarm.service{ name, script, args, all, restart }`.
+#[derive(Clone, Debug, Serialize, serde::Deserialize, PartialEq)]
+pub struct Service {
+    pub name: String,
+    /// The script's full path.
+    pub script: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Hears every session (`swarmctl do --all`); the default.
+    #[serde(default = "yes")]
+    pub all: bool,
+    /// `on-failure` (the default), `always` or `never`.
+    #[serde(default = "on_failure")]
+    pub restart: String,
+    #[serde(default)]
+    pub source: String,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn on_failure() -> String {
+    "on-failure".into()
+}
+
+pub const RESTART_POLICIES: &[&str] = &["on-failure", "always", "never"];
+
+/// Valid service names: like action names, with `-` too.
+pub fn valid_service_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 64 && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// Where notifications can go.
+pub const NOTIFY_VIA: &[&str] = &["desktop", "ntfy", "webhook"];
 
 /// The app's actions under their short names: what `swarm.bind` and
 /// `swarm.app.perform` can name besides custom actions. The app also takes any
@@ -256,6 +297,26 @@ impl Config {
     }
 
     pub fn set(&mut self, key: &str, value: serde_json::Value, source: &str) {
+        if let Some(rest) = key.strip_prefix("notify.") {
+            let ok = match rest {
+                "via" => {
+                    let one = |v: &serde_json::Value| v.as_str().is_some_and(|s| NOTIFY_VIA.contains(&s));
+                    one(&value) || value.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(one))
+                }
+                "ntfy.topic" | "ntfy.server" | "ntfy.token" | "webhook.url" => value.as_str().is_some_and(|s| !s.is_empty()),
+                _ => {
+                    self.warn(source, format!("swarm.set: this version doesn't know the setting {key:?}"));
+                    return;
+                }
+            };
+            if !ok {
+                let want = if rest == "via" { format!("{} (or a list of them)", NOTIFY_VIA.join(", ")) } else { "text".into() };
+                self.error(source, format!("swarm.set: {key} takes {want}, not {value}"));
+                return;
+            }
+            self.settings.insert(key.to_string(), value);
+            return;
+        }
         if let Some(rest) = key.strip_prefix("resume.trust.") {
             let ok = match rest.split_once('.') {
                 None => value.is_boolean(),
@@ -329,6 +390,10 @@ impl Config {
         s.push_str(&format!("modes: {}\n", self.modes.len()));
         s.push_str(&format!("actions: {}\n", self.actions.values().filter(|a| !a.hidden).count()));
         s.push_str(&format!("settings: {}\n", self.settings.len()));
+        s.push_str(&format!("services: {}\n", self.services.len()));
+        if let Some(p) = &self.project {
+            s.push_str(&format!("project: {p}\n"));
+        }
         s
     }
 }

@@ -135,7 +135,7 @@ fn stream<'a>(spec: &'a mut Spec, k: &str) -> &'a mut Stream {
     }
 }
 
-fn expand_home(p: &str) -> String {
+pub(crate) fn expand_home(p: &str) -> String {
     match p.strip_prefix("~/") {
         Some(rest) => super::home().join(rest).display().to_string(),
         None if p == "~" => super::home().display().to_string(),

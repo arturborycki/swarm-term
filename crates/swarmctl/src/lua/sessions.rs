@@ -352,6 +352,15 @@ pub async fn create_session(lua: &Lua, st: &Shared, conn: &Rc<Conn>, opts: &Tabl
     if let Some(r) = &run {
         swarm_proto::check_restart_command(r).map_err(|why| rt_err(format!("{what}: run {r:?}: {why}")))?;
     }
+    // Typed once like `run`, but not run again after a reboot (a coding agent's first
+    // prompt, say: after a reboot the agent resumes its conversation instead).
+    let input: Option<String> = opts.get("input")?;
+    if run.is_some() && input.is_some() {
+        return Err(rt_err(format!("{what}: give run or input, not both")));
+    }
+    if input.as_deref().is_some_and(|i| i.contains(['\r', '\n'])) {
+        return Err(rt_err(format!("{what}: input is one line")));
+    }
     let mut env = Vec::new();
     if let Some(t) = opts.get::<Option<Table>>("env")? {
         for pair in t.pairs::<String, String>() {
@@ -385,7 +394,7 @@ pub async fn create_session(lua: &Lua, st: &Shared, conn: &Rc<Conn>, opts: &Tabl
     if conn.primary {
         st.borrow_mut().hear(&info.id);
     }
-    if let Some(cmd) = run {
+    if let Some(cmd) = run.or(input) {
         // Typed once the shell has drawn its prompt, as `swarmctl up` does.
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {

@@ -7,8 +7,11 @@
 pub mod config;
 mod events;
 mod exec;
+mod extras;
 pub mod keyspec;
+pub mod project;
 mod sessions;
+pub mod triggers;
 pub mod ui;
 
 use std::cell::RefCell;
@@ -115,6 +118,8 @@ pub(crate) struct State {
     tx: events::Tx,
     rx: Rc<tokio::sync::Mutex<events::Rx>>,
     following: bool,
+    /// Resolve once following has subscribed; `listen` waits on them.
+    follow_ready: Vec<tokio::sync::oneshot::Receiver<()>>,
     ports: Arc<AtomicBool>,
     lost: Option<String>,
     /// The app instance that started this action (`$SWARM_APP_ID`).
@@ -125,6 +130,15 @@ pub(crate) struct State {
     queued: Option<Vec<Queued>>,
     execs: HashMap<u64, Rc<exec::Exec>>,
     next_exec: u64,
+    /// Output triggers (`swarm.on_output`, `swarm.wait_for`), shared with the watcher.
+    triggers: triggers::Set,
+    /// The functions of the triggers that have one, and whether they run once.
+    trigger_fns: HashMap<u64, (Function, bool)>,
+    next_trigger: u64,
+    /// While a project's `.swarm.lua` loads: its path. It adds actions, not keys or settings.
+    project: Option<String>,
+    /// Once output is watched: sessions to start watching (the script's new ones).
+    watch_add: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 }
 
 impl State {
@@ -132,6 +146,9 @@ impl State {
     fn hear(&mut self, id: &str) {
         if let Some(s) = &mut self.scope {
             s.insert(id.to_string());
+            if let Some(add) = &self.watch_add {
+                let _ = add.send(id.to_string());
+            }
         }
     }
 
@@ -350,6 +367,7 @@ impl Runtime {
             tx,
             rx: Rc::new(tokio::sync::Mutex::new(rx)),
             following: false,
+            follow_ready: Vec::new(),
             ports: Arc::new(AtomicBool::new(false)),
             lost: None,
             app_id: std::env::var("SWARM_APP_ID").ok().filter(|s| !s.is_empty()),
@@ -357,6 +375,11 @@ impl Runtime {
             queued: None,
             execs: HashMap::new(),
             next_exec: 1,
+            triggers: Arc::new(std::sync::Mutex::new(Vec::new())),
+            trigger_fns: HashMap::new(),
+            next_trigger: 1,
+            watch_add: None,
+            project: None,
         }));
         let rt = Runtime { lua, state };
         rt.install().map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -399,6 +422,46 @@ impl Runtime {
         }
         let mut st = self.state.borrow_mut();
         st.config.finish();
+        st.phase = Phase::Run;
+        st.config.clone()
+    }
+
+    /// Loads the project file for `dir` (`.swarm.lua` there or above) after init.lua, if
+    /// the user trusted it: its actions join init.lua's. Returns the configuration.
+    pub async fn load_project(&self, dir: &Path) -> Config {
+        let Some(file) = project::find(dir) else { return self.state.borrow().config.clone() };
+        let shown = file.display().to_string();
+        let text = match std::fs::read(&file) {
+            Ok(t) => t,
+            Err(e) => {
+                self.state.borrow_mut().config.warn("", format!("{shown}: {e}"));
+                return self.state.borrow().config.clone();
+            }
+        };
+        match project::trust_of(&file, &text) {
+            project::Trust::Trusted => {}
+            t => {
+                let why = if t == project::Trust::Changed { "changed since you trusted it" } else { "not trusted" };
+                self.state.borrow_mut().config.warn("", format!("{shown} is {why}; read it, then run swarmctl project trust"));
+                return self.state.borrow().config.clone();
+            }
+        }
+        {
+            let mut st = self.state.borrow_mut();
+            st.phase = Phase::Config;
+            st.project = Some(shown.clone());
+            st.config.project = Some(shown.clone());
+        }
+        if let Some(d) = file.parent() {
+            let _ = self.set_require_dir(d);
+        }
+        if let Err(e) = self.lua.load(text).set_name(format!("@{shown}")).exec_async().await {
+            let msg = short_error(&e);
+            let (src, msg) = split_source(&msg);
+            self.state.borrow_mut().config.error(&src, msg);
+        }
+        let mut st = self.state.borrow_mut();
+        st.project = None;
         st.phase = Phase::Run;
         st.config.clone()
     }
@@ -499,7 +562,7 @@ impl Runtime {
     /// Whether the script asked to hear events or set timers, so it keeps running.
     pub fn has_work(&self) -> bool {
         let st = self.state.borrow();
-        st.stop.is_none() && (!st.handlers.is_empty() || !st.timers.is_empty())
+        st.stop.is_none() && (!st.handlers.is_empty() || !st.timers.is_empty() || !st.trigger_fns.is_empty())
     }
 
     pub fn stopped(&self) -> Option<i32> {
@@ -517,11 +580,17 @@ impl Runtime {
     pub async fn listen(&self, opts: &DoOpts) -> Result<i32> {
         let client = self.state.borrow().client().context("not connected")?;
         self.follow();
+        // Say "listening" only once the subscriptions are in place, so an
+        // event sent right after it is heard.
+        let ready = std::mem::take(&mut self.state.borrow_mut().follow_ready);
+        for r in ready {
+            let _ = tokio::time::timeout(Duration::from_secs(5), r).await;
+        }
         let primary = self.state.borrow().session.clone().filter(|_| !opts.all);
         {
             let (n, timers) = {
                 let st = self.state.borrow();
-                (st.handlers.len(), st.timers.len())
+                (st.handlers.len() + st.trigger_fns.len(), st.timers.len())
             };
             let what = match &primary {
                 Some(id) => {
@@ -643,7 +712,7 @@ impl Runtime {
     }
 
     async fn dispatch(&self, ev: &watch::Event, opts: &DoOpts) -> Result<()> {
-        let handlers: Vec<Function> = self
+        let mut handlers: Vec<Function> = self
             .state
             .borrow()
             .handlers
@@ -651,6 +720,19 @@ impl Runtime {
             .filter(|(k, _)| *k == "*" || *k == ev.kind)
             .map(|(_, f)| f.clone())
             .collect();
+        // An output match also goes to its trigger's own function.
+        if ev.kind == "output" {
+            if let Some(id) = ev.fields.get("trigger").and_then(|t| t.as_u64()) {
+                let mut s = self.state.borrow_mut();
+                if let Some((f, once)) = s.trigger_fns.get(&id).cloned() {
+                    if once {
+                        s.trigger_fns.remove(&id);
+                        s.triggers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|t| t.id != id);
+                    }
+                    handlers.insert(0, f);
+                }
+            }
+        }
         if handlers.is_empty() {
             return Ok(());
         }
@@ -698,6 +780,9 @@ impl Runtime {
                 let at = here(lua);
                 if st.borrow().phase != Phase::Config {
                     return Ok(Value::Nil); // A script's bindings reach no keymap.
+                }
+                if project_refuses(&st, &at, "swarm.bind") {
+                    return Ok(Value::Nil);
                 }
                 let mut args = args.into_iter();
                 let key = args.next().unwrap_or(Value::Nil);
@@ -767,7 +852,7 @@ impl Runtime {
             "unbind",
             lua.create_function(move |lua, (key, action): (Value, Value)| {
                 let at = here(lua);
-                if st.borrow().phase != Phase::Config {
+                if st.borrow().phase != Phase::Config || project_refuses(&st, &at, "swarm.unbind") {
                     return Ok(0);
                 }
                 // Everything is read before borrowing the state: a table's metamethods could
@@ -826,7 +911,7 @@ impl Runtime {
             "mode",
             lua.create_function(move |lua, (name, opts): (Value, Value)| {
                 let at = here(lua);
-                if st.borrow().phase != Phase::Config {
+                if st.borrow().phase != Phase::Config || project_refuses(&st, &at, "swarm.mode") {
                     return Ok(());
                 }
                 let Value::String(name) = name else {
@@ -966,6 +1051,9 @@ impl Runtime {
                 let at = here(lua);
                 if st.borrow().phase != Phase::Config {
                     return Err(rt_err("swarm.set: settings are only set while init.lua loads"));
+                }
+                if project_refuses(&st, &at, "swarm.set") {
+                    return Ok(());
                 }
                 let Value::String(key) = key else {
                     st.borrow_mut().config.error(&at, format!("swarm.set: expected a setting name, got {}", key.type_name()));
@@ -1385,8 +1473,11 @@ impl Runtime {
         raw.set("stop_marker", STOP)?;
         raw.set("app_actions", config::APP_ACTIONS.to_vec())?;
 
+        extras::install(lua, &raw, &self.state)?;
+
         lua.globals().set("swarm", swarm)?;
-        lua.load(PRELUDE).set_name("=swarm").call::<()>(raw)?;
+        lua.load(PRELUDE).set_name("=swarm").call::<()>(raw.clone())?;
+        lua.load(extras::PRELUDE).set_name("=swarm").call::<()>(raw)?;
         Ok(())
     }
 }
@@ -1493,6 +1584,16 @@ fn event_kind(name: &str) -> Option<&'static str> {
     watch::canonical(name)
 }
 
+/// While a project file loads, calls that change keys or settings are skipped with a
+/// warning: a repository shouldn't rebind your keys.
+fn project_refuses(st: &Shared, at: &str, what: &str) -> bool {
+    if st.borrow().project.is_none() {
+        return false;
+    }
+    st.borrow_mut().config.warn(at, format!("{what}: a project's .swarm.lua defines actions; keys and settings belong in init.lua"));
+    true
+}
+
 /// Starts following the daemon's events for `st`, once, if connected.
 fn follow(st: &Shared) {
     let mut s = st.borrow_mut();
@@ -1501,7 +1602,8 @@ fn follow(st: &Shared) {
     }
     let Some(client) = s.client() else { return };
     s.following = true;
-    events::start(client, s.conn.host.clone(), s.tx.clone(), s.ports.clone());
+    let ready = events::start(client, s.conn.host.clone(), s.tx.clone(), s.ports.clone());
+    s.follow_ready.extend(ready);
 }
 
 /// `ctx`: where a handler, action or timer runs.

@@ -149,6 +149,9 @@ warnings, so one file works with older and newer versions.
 | `resume.defaults` | `false` turns off the built-in resume rules |
 | `resume.trust.<agent>` | `false` never resumes that agent; `true` turns its rule back on |
 | `resume.trust.<agent>.dir` | a folder (or list): resume only there and below |
+| `notify.via` | `"desktop"`, `"ntfy"`, `"webhook"`, or a list: where `swarm.notify` goes by default |
+| `notify.ntfy.topic`, `notify.ntfy.server`, `notify.ntfy.token` | the ntfy topic, server (`https://ntfy.sh` by default) and access token |
+| `notify.webhook.url` | where `swarm.notify` posts its JSON |
 
 ## Resume rules
 
@@ -235,6 +238,8 @@ handler act on the event's session by default. `ev` has `type`, `session_id`,
 | `focus` | `focus_changed` | `title`, `app`: a pane of the session got the focus in the app |
 | `keymap` | `config_reloaded` | `bindings`, `problems`: the app loaded init.lua |
 | `app` | | `name`, and what the app sent: other app events |
+| `agent` | `agent_status` | `agent` (`claude`, `codex`), `state` (`working`, `waiting`, `done`, `error`, `idle`), `kind`, `msg`: a coding agent's state changed |
+| `output` | `output_matched` | `line`, `match`, `groups`, `named`, `trigger`: an output trigger matched (below) |
 | `*` | | every event |
 
 `attached` is also called `pane_opened` and `block_created`, and `detached`
@@ -252,6 +257,36 @@ if not ev then print(why) end                              -- "timeout"
 The filter is a table (`session` names a session; the other fields must equal
 the event's) or a function. Handlers and timers keep running while a script
 waits.
+
+### Watching output
+
+```lua
+swarm.on_output([=[error\[(E\d+)\]]=], function(ctx, ev)
+  print(ctx.session_name, ev.groups[1], ev.line)
+end)
+swarm.on_output([[Listening on (?P<url>http\S+)]], function(ctx, ev)
+  swarm.notify{ title = ctx.session_name, body = ev.named.url }
+end, { session = "web", once = true })
+
+local m = swarm.wait_for{ session = "web", text = "compiled successfully", timeout = 120 }
+local m = swarm.wait_for("ready")          -- the current session, no time limit
+```
+
+`swarm.on_output(pattern, fn[, opts])` calls `fn(ctx, ev)` for each line of
+output that matches: a regular expression (Rust syntax, `(?P<name>…)` for
+named groups), or plain text with `plain = true`. `opts`: `session` (only
+there; every session the script hears otherwise), `once`, `ignore_case`,
+`plain`. It returns an id for `swarm.off(id)`. Output is read as text: colours
+and other escape sequences are dropped, a carriage return starts the line
+again. A line that hasn't ended yet (a prompt such as `Password:`) is matched
+too, once, with `ev.partial = true`. Watching output doesn't count as someone
+attaching to the session: `attached` events and the app's "attached
+elsewhere" ignore it.
+
+`swarm.wait_for{ pattern | text, session, timeout, screen, ignore_case }`
+waits for a match and returns the `output` event, or nil and `"timeout"`. It
+looks at the screen first, so something already shown counts, unless
+`screen = false`.
 
 ### Timers
 
@@ -378,3 +413,142 @@ a plain string where noted) and otherwise acts on the current one.
 
 `swarm.version`, `swarm.host` (the `--host`, or nil) and `swarm.config_path`
 are there too.
+
+## Badges
+
+```lua
+swarm.badge("deploying")                        -- the current session
+swarm.badge{ session = "api", text = "3 failing", color = "red" }
+swarm.badge(false)                              -- clear it
+```
+
+A badge is a short label (24 characters at most) shown after the session's
+name on its tab and pane title in the app. It is session metadata (`badge`,
+`badge.color`), so it stays until cleared and other scripts can read it.
+`swarm.server(host).badge{…}` sets one on another host.
+
+## Many sessions at once
+
+```lua
+swarm.broadcast{ text = "git pull", enter = true, group = "services" }
+swarm.broadcast{ keys = { "ctrl+c" }, filter = function(s) return s.name:match("^test") end }
+for _, hit in ipairs(swarm.find{ pattern = "FAIL%s" }) do print(hit.name, hit.line) end
+for _, f in ipairs(swarm.search("connection refused")) do print(f.name, #f.hits) end
+```
+
+`swarm.broadcast{ text | keys, enter, group, sessions, filter, hosts, running }`
+types into (or presses keys in) every session that fits and returns the list
+(`host`, `id`, `name`). `group` matches the `group` metadata, `sessions` is a
+list of names or ids, `filter` a function given each session, `hosts` a list
+of hosts (`"local"` for this machine; this machine alone by default).
+`running = false` includes sessions whose program has exited.
+
+`swarm.find{ text | pattern, group, sessions, filter, hosts }` looks through
+what is on each session's screen (`pattern` is a Lua pattern) and returns the
+lines found (`host`, `session_id`, `name`, `line`). `swarm.search(text[, {
+case_sensitive, max }])` asks the daemon to search everything it keeps of
+every session's output, scrollback included, and returns `session_id`, `name`
+and `hits` (`line`, `offset`) per session.
+
+## Coding agents
+
+```lua
+local s = swarm.agent.start{ agent = "claude", cwd = "~/src/app", worktree = "fix-tests",
+                             prompt = "make the failing tests pass" }
+local ev = swarm.agent.wait{ session = s.id, state = { "waiting", "done" }, timeout = 1800 }
+if ev and ev.state == "waiting" then
+  swarm.notify{ title = s.name .. " needs you", body = ev.msg or "" }
+end
+print(swarm.agent.last_reply(s.id))
+```
+
+These rely on the hooks `swarmctl agents install` sets up for Claude Code and
+Codex.
+
+| Call | Does |
+|---|---|
+| `swarm.agent.start{ agent, cwd, prompt, args, name, worktree, branch, base, path, group, meta, env, open }` | start `claude` (default) or `codex` in a new session (group `agents`). With `worktree` (a name, or `true`) it first makes a git worktree beside the repository, `<repo>-<name>` on branch `swarm/<name>` (or `path`, `branch`, from `base`). The command line is typed into the shell once, not run again after a reboot. Returns the session. |
+| `swarm.agent.state([s])` | `agent`, `state`, `kind`, `msg`, or nil when no agent is there |
+| `swarm.agent.list()` | every session with an agent, with `cwd`, `worktree`, `branch` |
+| `swarm.agent.send(s, text)` / `{ session, text }` | type a message to the agent and press enter |
+| `swarm.agent.wait{ session, state, timeout }` | wait until the agent is in `state` (a name or list; any change when nil). Returns at once if it already is. |
+| `swarm.agent.last_reply([s])` | the agent's last answer, and the whole record (`agent`, `conversation`, `cwd`, `reply`, `at_ms`) |
+
+The `agent` event fires on each change, so `swarm.on("agent", …)` follows
+every agent on the machine.
+
+## Notifications and HTTP
+
+```lua
+swarm.notify{ title = "Build done", body = "all green" }               -- notify.via, or the desktop
+swarm.notify{ via = "ntfy", topic = "my-builds", body = "failed", priority = "high" }
+local r, err = swarm.http{ url = "https://api.github.com/repos/o/r/pulls", headers = { Accept = "application/json" } }
+if r and r.ok then print(#r.json) end
+swarm.http{ url = hook, json = { text = "deployed" } }                  -- POST
+```
+
+`swarm.notify{ title, body, via, session }` sends to each of `via` (a name or a
+list; the `notify.via` setting, else `desktop`): `desktop` (Notification
+Center on macOS, `notify-send` on Linux), `ntfy` (`topic`, `server`,
+`priority`, `tags`, `click`), `webhook` (`url`; posts `title`, `body`,
+`session` and `host` as JSON). It returns `true` (and what failed, if some
+did), or nil and why when nothing got through.
+
+`swarm.http{ url, method, headers, body | json, timeout, follow }` makes an
+HTTP(S) request with curl and returns `status`, `ok`, `body`, and `json` when
+the answer is JSON; nil and why when there was no answer. `json` sends a
+table as JSON; the method is POST when there is a body, GET otherwise.
+`timeout` is 30 s by default.
+
+## Services
+
+A service is a script the daemon keeps running: in a session of its own
+(`service:<name>`, group `services`, not opened in the app), started again
+when it fails, and after a reboot.
+
+```lua
+-- init.lua
+swarm.service{ name = "notify-agents", script = "~/.config/swarm/scripts/notify-agents.lua" }
+```
+
+```
+swarmctl service up                          # start what init.lua declares
+swarmctl service start watcher ./watch.lua -- arg1 name=value
+swarmctl service ls
+swarmctl service logs watcher -n 100
+swarmctl service restart watcher
+swarmctl service stop watcher
+```
+
+`swarm.service{ name, script, args, all, restart }` declares one (only in
+init.lua). A service hears every session unless `all = false` (`--scoped`).
+`restart` is `on-failure` (the default: started again, waiting longer each
+time up to a minute, unless it ended with status 0), `always` or `never`.
+`swarm.services()` lists the declared ones.
+
+## Project files
+
+A repository can carry its own `.swarm.lua`. When a script or action runs in a
+directory under it (the session's directory, or the current one), Swarm
+loads it after init.lua, so its actions and services are there while you
+work in that project:
+
+```lua
+-- .swarm.lua at the top of the repository
+swarm.action{ name = "test", title = "Run the tests",
+  run = function(ctx) swarm.new{ name = "tests", run = "cargo test" } end }
+swarm.action{ name = "dev", run = function() swarm.up("app-dev") end }
+```
+
+It only loads once you trust it, since it runs code on your machine:
+
+```
+swarmctl project status            # which file applies here, and whether it's trusted (--json)
+swarmctl project trust             # after reading it
+swarmctl project untrust
+swarmctl project list
+```
+
+Trust is kept per file with a hash of its contents: a changed file is not
+loaded until you trust it again. A project file can't bind keys, define modes
+or change settings; those stay in init.lua.

@@ -993,3 +993,336 @@ box.remove(s.id)
     assert!(out.starts_with("devbox\tremote\tdevbox\n1\nfalse\t"), "{out}");
     assert!(out.contains("name the session (session = …) on devbox"), "{out}");
 }
+
+// ---- Output triggers, agents, notifications, many sessions, services, projects ----
+
+#[test]
+fn output_triggers_fire_on_matching_lines() {
+    let env = Env::new();
+    let script = env.script(
+        "triggers.lua",
+        r#"
+local s = swarm.new{ name = "web", command = { "/bin/sh" }, open = false }
+swarm.on_output([[listening on (?P<host>\w+):(\d+)]], function(ctx, m)
+  print("matched", ctx.session_name, m.groups[2], m.named.host, m.partial)
+  swarm.stop(0)
+end)
+swarm.after(0.3, function()
+  -- The typed line itself doesn't match ($(( isn't a digit); its output does.
+  swarm.send{ session = s.id, text = "echo listening on local:$((3000+1))", enter = true }
+end)
+"#,
+    );
+    let r = env.run(&["do", &script, "--for", "20s"]);
+    assert_eq!(r.ok().out(), "matched\tweb\t3001\tlocal\tfalse\n");
+}
+
+#[test]
+fn wait_for_sees_new_output_the_screen_and_prompts() {
+    let env = Env::new();
+    let script = env.script(
+        "wait_for.lua",
+        r#"
+local s = swarm.new{ name = "w", command = { "/bin/sh" }, open = false }
+swarm.sleep(0.3)
+swarm.send{ session = s.id, text = "sleep 0.5; echo build ok-$((1+1))", enter = true }
+local m = swarm.wait_for{ session = s.id, pattern = [[build ok-(\d)]], timeout = 10 }
+print("new", m and m.groups[1])
+-- Already on the screen: found at once.
+m = swarm.wait_for{ session = s.id, text = "ok-2", timeout = 1 }
+print("screen", m ~= nil)
+-- Not there, and screen = false ignores what's shown: a timeout.
+local none, why = swarm.wait_for{ session = s.id, text = "ok-2", screen = false, timeout = 0.5 }
+print("timeout", none, why)
+-- A prompt without a newline matches as it's written.
+swarm.send{ session = s.id, text = "printf 'Pass''word: '; sleep 2", enter = true }
+m = swarm.wait_for{ session = s.id, text = "Password:", screen = false, timeout = 10 }
+print("prompt", m and m.partial)
+local ok, err = pcall(swarm.wait_for, { session = s.id, pattern = "(" })
+print("bad", ok, tostring(err):match("pattern") ~= nil)
+"#,
+    );
+    let r = env.run(&["do", &script]);
+    assert_eq!(r.ok().out(), "new\t2\nscreen\ttrue\ntimeout\tnil\ttimeout\nprompt\ttrue\nbad\tfalse\ttrue\n");
+}
+
+#[test]
+fn watching_output_is_not_someone_attaching() {
+    let env = Env::new();
+    let script = env.script(
+        "quiet.lua",
+        r#"
+local s = swarm.new{ name = "q", command = { "/bin/sh" }, open = false }
+swarm.on("attached", function(_, ev) print("attached", ev.client) end)
+swarm.on_output("never matches 123", function() end)
+swarm.after(1, function() swarm.stop(0) end)
+"#,
+    );
+    let r = env.run(&["do", &script]);
+    assert_eq!(r.ok().out(), "", "{r:?}");
+}
+
+#[test]
+fn agents_start_in_a_worktree_report_their_state_and_reply() {
+    let env = Env::new();
+    let repo = env.dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let ok = Command::new("git").args(args).current_dir(&repo).env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t").output().unwrap();
+        assert!(ok.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&ok.stderr));
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "first"]);
+    let transcript = env.dir.path().join("t.jsonl");
+    std::fs::write(
+        &transcript,
+        "{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"All tests pass.\"},{\"type\":\"tool_use\"}]}}\n",
+    )
+    .unwrap();
+    let swarmctl = env!("CARGO_BIN_EXE_swarmctl");
+    // A stand-in agent: reports to Swarm as Claude Code's hooks do.
+    let fake = env.dir.path().join("fake-agent");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\necho \"agent got: $1\"\necho '{{\"hook_event_name\":\"Notification\",\"message\":\"Claude needs your permission to use Bash\"}}' | {swarmctl} agent-hook claude\nsleep 0.5\necho '{{\"hook_event_name\":\"Stop\",\"session_id\":\"c1\",\"transcript_path\":\"{}\"}}' | {swarmctl} agent-hook claude\nsleep 30\n",
+            transcript.display()
+        ),
+    )
+    .unwrap();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut std::fs::metadata(&fake).unwrap().permissions(), 0o755);
+    std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let script = env.script(
+        "agent.lua",
+        &format!(
+            r#"
+local s = swarm.agent.start{{ agent = "{fake}", cwd = "{repo}", worktree = "fix-tests", prompt = "fix the tests" }}
+print("name", s.name, s.meta["agent.branch"], s.meta["agent.worktree"] == "{repo}-fix-tests")
+local m = swarm.wait_for{{ session = s.id, text = "agent got: fix the tests", timeout = 15 }}
+print("prompt", m ~= nil)
+local ev = swarm.agent.wait{{ session = s.id, state = "waiting", timeout = 15 }}
+print("waiting", ev and ev.agent, ev and ev.kind)
+ev = swarm.agent.wait{{ session = s.id, state = "done", timeout = 15 }}
+print("done", ev and ev.state)
+print("state", swarm.agent.state(s.id).state)
+print("reply", (swarm.agent.last_reply(s.id)))
+print("listed", #swarm.agent.list())
+"#,
+            fake = fake.display(),
+            repo = repo.display()
+        ),
+    );
+    let r = env.run(&["do", &script]);
+    assert_eq!(
+        r.ok().out(),
+        "name\tfix-tests\tswarm/fix-tests\ttrue\nprompt\ttrue\nwaiting\tclaude\tpermission\ndone\tdone\nstate\tdone\nreply\tAll tests pass.\nlisted\t1\n"
+    );
+    assert!(env.dir.path().join("repo-fix-tests/.git").exists(), "the worktree is there");
+}
+
+/// A one-file HTTP server that records each request (method, path, headers, body) as a JSON line.
+/// A child process killed when dropped, so a failing test doesn't leave it running.
+struct Killed(Child);
+
+impl Drop for Killed {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn http_server(dir: &Path) -> (Killed, u16, PathBuf) {
+    let log = dir.join("requests.jsonl");
+    let port_file = dir.join("port");
+    let code = format!(
+        r#"
+import http.server, json, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def handle_one(self):
+        n = int(self.headers.get('Content-Length') or 0)
+        body = self.rfile.read(n).decode()
+        with open({log:?}, 'a') as f:
+            f.write(json.dumps({{'method': self.command, 'path': self.path, 'headers': dict(self.headers), 'body': body}}) + '\n')
+        out = json.dumps({{'got': self.path}}).encode()
+        self.send_response(404 if self.path == '/missing' else 200)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+    do_GET = do_POST = do_PUT = handle_one
+s = http.server.HTTPServer(('127.0.0.1', 0), H)
+open({port:?}, 'w').write(str(s.server_port))
+s.serve_forever()
+"#,
+        log = log.display().to_string(),
+        port = port_file.display().to_string()
+    );
+    let child = Killed(Command::new("python3").arg("-c").arg(code).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+    let start = Instant::now();
+    loop {
+        if let Ok(p) = std::fs::read_to_string(&port_file) {
+            if let Ok(p) = p.trim().parse() {
+                return (child, p, log);
+            }
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "the test server didn't start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn http_and_notifications() {
+    let env = Env::new();
+    let (server, port, log) = http_server(env.dir.path());
+    env.init_lua(&format!(
+        r#"
+swarm.set("notify.via", {{ "ntfy", "webhook" }})
+swarm.set("notify.ntfy.server", "http://127.0.0.1:{port}")
+swarm.set("notify.ntfy.topic", "builds")
+swarm.set("notify.webhook.url", "http://127.0.0.1:{port}/hook")
+"#
+    ));
+    let script = env.script(
+        "net.lua",
+        &format!(
+            r#"
+local r = swarm.http("http://127.0.0.1:{port}/hello")
+print("get", r.status, r.ok, r.json.got)
+r = swarm.http{{ url = "http://127.0.0.1:{port}/data", json = {{ n = 1 }} }}
+print("post", r.status)
+r = swarm.http{{ url = "http://127.0.0.1:{port}/missing" }}
+print("missing", r.status, r.ok)
+print("bad", swarm.http{{ url = "file:///etc/passwd" }})
+print("notify", swarm.notify{{ title = "Build", body = "tests failed", priority = "high" }})
+print("unknown", swarm.notify{{ body = "x", via = "pigeon" }})
+"#
+        ),
+    );
+    let r = env.run(&["do", &script]);
+    drop(server);
+    let out = r.ok().out();
+    assert!(out.starts_with("get\t200\ttrue\t/hello\npost\t200\nmissing\t404\tfalse\nbad\tnil\tswarm.http: \"file:///etc/passwd\": only http:// and https:// URLs\nnotify\ttrue\n"), "{out}");
+    assert!(out.contains("unknown\tnil\tpigeon: no way to notify called \"pigeon\""), "{out}");
+    let reqs: Vec<Value> = std::fs::read_to_string(log).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let by_path = |p: &str| reqs.iter().find(|r| r["path"] == p).unwrap_or_else(|| panic!("no request to {p}: {reqs:?}")).clone();
+    assert_eq!(by_path("/data")["body"], "{\"n\":1}");
+    assert_eq!(by_path("/data")["headers"]["Content-Type"], "application/json");
+    let ntfy = by_path("/builds");
+    assert_eq!((ntfy["method"].as_str(), ntfy["body"].as_str(), ntfy["headers"]["Title"].as_str(), ntfy["headers"]["Priority"].as_str()), (Some("POST"), Some("tests failed"), Some("Build"), Some("high")));
+    let hook: Value = serde_json::from_str(by_path("/hook")["body"].as_str().unwrap()).unwrap();
+    assert_eq!((hook["title"].as_str(), hook["body"].as_str()), (Some("Build"), Some("tests failed")));
+}
+
+#[test]
+fn broadcast_find_search_and_badges() {
+    let env = Env::new();
+    let script = env.script(
+        "many.lua",
+        r#"
+local a = swarm.new{ name = "a", command = { "/bin/sh" }, group = "web", open = false }
+local b = swarm.new{ name = "b", command = { "/bin/sh" }, group = "web", open = false }
+local c = swarm.new{ name = "c", command = { "/bin/sh" }, open = false }
+swarm.sleep(0.3)
+local sent = swarm.broadcast{ group = "web", text = "echo hi-from-$((2*21))", enter = true }
+print("sent", #sent)
+swarm.wait_for{ session = a.id, text = "hi-from-42", timeout = 10 }
+swarm.wait_for{ session = b.id, text = "hi-from-42", timeout = 10 }
+local found = {}
+for _, f in ipairs(swarm.find{ pattern = "^hi%-from%-42$" }) do found[#found + 1] = f.name end
+table.sort(found)
+print("find", table.concat(found, ","))
+local hits = swarm.search("hi-from-42")
+print("search", #hits)
+print("only", #swarm.broadcast{ sessions = { "c" }, text = "true", enter = true })
+swarm.badge{ session = a.id, text = "tests: 3 failed", color = "red" }
+print("badge", swarm.session(a.id).meta.badge, swarm.session(a.id).meta["badge.color"])
+swarm.badge{ session = a.id }
+print("cleared", swarm.session(a.id).meta.badge)
+"#,
+    );
+    let r = env.run(&["do", &script]);
+    assert_eq!(r.ok().out(), "sent\t2\nfind\ta,b\nsearch\t2\nonly\t1\nbadge\ttests: 3 failed\tred\ncleared\tnil\n");
+}
+
+#[test]
+fn services_keep_scripts_running() {
+    let env = Env::new();
+    let beat = env.dir.path().join("beats");
+    let tries = env.dir.path().join("tries");
+    let script = env.script(
+        "svc.lua",
+        &format!(
+            r#"
+-- Fails the first time it runs, then beats.
+local f = io.open("{tries}", "a"); f:write("x"); f:close()
+local n = #io.open("{tries}"):read("a")
+print("run " .. n)
+if n == 1 then error("first start fails") end
+swarm.every(0.1, function()
+  local f = io.open("{beat}", "a"); f:write("."); f:close()
+end)
+"#,
+            tries = tries.display(),
+            beat = beat.display()
+        ),
+    );
+    env.run(&["service", "start", "beater", &script]).ok();
+    let start = Instant::now();
+    while std::fs::read_to_string(&beat).map(|b| b.len()).unwrap_or(0) < 5 {
+        assert!(start.elapsed() < Duration::from_secs(30), "the service never beat; logs:\n{}", env.run(&["service", "logs", "beater"]).out());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(std::fs::read_to_string(&tries).unwrap(), "xx", "started again after failing");
+    let ls = env.run(&["--json", "service", "ls"]).ok().json();
+    assert_eq!(ls[0]["name"], "beater");
+    assert_eq!(ls[0]["running"], true);
+    let logs = env.run(&["service", "logs", "beater"]).ok().out();
+    assert!(logs.contains("first start fails") && logs.contains("starting again in 1s") && logs.contains("run 2"), "{logs}");
+    let again = env.run(&["service", "start", "beater", &script]);
+    assert_eq!(again.code(), 1, "{again:?}");
+    env.run(&["service", "stop", "beater"]).ok();
+    let ls = env.run(&["--json", "service", "ls"]).ok().json();
+    assert_eq!(ls[0]["running"], false);
+
+    // Declared in init.lua: `service up` starts it once.
+    env.init_lua(&format!("swarm.service{{ name = \"decl\", script = \"{}\", restart = \"never\" }}\n", env.dir.path().join("scripts/svc.lua").display()));
+    assert!(env.run(&["service", "up"]).ok().out().contains("starting decl"));
+    assert!(env.run(&["service", "up"]).ok().out().contains("every service is running"));
+    let check = env.run(&["--json", "config", "check"]).ok().json();
+    assert_eq!(check["services"]["decl"]["restart"], "never");
+}
+
+#[test]
+fn project_files_load_only_when_trusted() {
+    let env = Env::new();
+    env.init_lua("swarm.action{ name = \"mine\", title = \"Mine\", run = function() return \"init\" end }\n");
+    let proj = r#"
+swarm.action{ name = "deploy", title = "Deploy", run = function() return "deployed" end }
+swarm.bind("cmd+d", "pane.split")
+swarm.set("keys.prefix", "ctrl-a")
+"#;
+    env.script(".swarm.lua", proj);
+    let r = env.run(&["do", "deploy"]);
+    assert_eq!(r.code(), 2, "{r:?}");
+    let st = env.run(&["--json", "project", "status"]).ok().json();
+    assert_eq!(st["trust"], "not trusted");
+
+    env.run(&["project", "trust"]).ok();
+    assert_eq!(env.run(&["do", "deploy"]).ok().out(), "\"deployed\"\n");
+    assert_eq!(env.run(&["do", "mine"]).ok().out(), "\"init\"\n");
+    let st = env.run(&["--json", "project", "status"]).ok().json();
+    assert_eq!((st["trust"].as_str(), st["actions"].clone()), (Some("trusted"), serde_json::json!(["deploy"])));
+    let st = env.run(&["project", "status"]).ok().out();
+    assert!(st.contains("swarm.bind: a project's .swarm.lua defines actions"), "{st}");
+    // init.lua's own check doesn't take the project's keys or settings.
+    let check = env.run(&["--json", "config", "check"]).ok().json();
+    assert_eq!(check["bindings"], serde_json::json!([]));
+
+    // Changed (a pull, say): untrusted until looked at again.
+    env.script(".swarm.lua", &format!("{proj}\nos.exit(1)\n"));
+    assert_eq!(env.run(&["do", "deploy"]).code(), 2);
+    assert_eq!(env.run(&["--json", "project", "status"]).ok().json()["trust"], "changed since you trusted it");
+    env.run(&["project", "untrust"]).ok();
+    assert_eq!(env.run(&["--json", "project", "list"]).ok().json(), serde_json::json!([]));
+}

@@ -113,6 +113,74 @@ pub fn run_hook(agent: &str, arg: Option<&str>) {
         }
     }
     remember_resume(agent, &event);
+    remember_reply(agent, &event);
+}
+
+/// The agent's last reply, from its turn-ended event: Codex sends it along; Claude
+/// Code's is the last assistant text in its transcript.
+pub fn last_reply(agent: &str, event: &Value) -> Option<String> {
+    match agent {
+        "codex" => event.get("last-assistant-message").and_then(Value::as_str).map(str::to_string),
+        "claude" => {
+            if let Some(m) = event.get("last_assistant_message").and_then(Value::as_str) {
+                return Some(m.to_string());
+            }
+            let path = event.get("transcript_path").and_then(Value::as_str)?;
+            last_text_in_transcript(Path::new(path))
+        }
+        _ => None,
+    }
+}
+
+/// The last assistant text in a Claude Code transcript (JSON lines), reading its end only.
+pub fn last_text_in_transcript(path: &Path) -> Option<String> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let from = len.saturating_sub(1 << 20);
+    f.seek(SeekFrom::Start(from)).ok()?;
+    let mut buf = Vec::new();
+    f.take(1 << 20).read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    for line in text.lines().rev() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        if v.get("type").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let content = v.pointer("/message/content")?;
+        let parts: Vec<&str> = match content {
+            Value::String(s) => vec![s.as_str()],
+            Value::Array(items) => items.iter().filter(|i| i.get("type").and_then(Value::as_str) == Some("text")).filter_map(|i| i.get("text").and_then(Value::as_str)).collect(),
+            _ => vec![],
+        };
+        if !parts.is_empty() {
+            return Some(parts.join("\n"));
+        }
+    }
+    None
+}
+
+/// Saves what scripts read with `swarm.agent.last_reply`: `<runtime dir>/agent-<session>.json`.
+fn remember_reply(agent: &str, event: &Value) {
+    let ended_turn = match agent {
+        "claude" => event.get("hook_event_name").and_then(Value::as_str) == Some("Stop"),
+        "codex" => event.get("type").and_then(Value::as_str) == Some("agent-turn-complete"),
+        _ => false,
+    };
+    if !ended_turn {
+        return;
+    }
+    let Ok(session) = std::env::var("SWARM_SESSION_ID") else { return };
+    let Some(reply) = last_reply(agent, event) else { return };
+    let (conversation, cwd) = resume_info(agent, event).map(|(id, cwd, _)| (Some(id), cwd)).unwrap_or((None, None));
+    let at_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    let info = serde_json::json!({ "agent": agent, "conversation": conversation, "cwd": cwd, "reply": reply, "at_ms": at_ms });
+    let dir = swarm_proto::paths::runtime_dir();
+    let path = dir.join(format!("agent-{session}.json"));
+    let tmp = dir.join(format!(".agent-{session}.json.tmp"));
+    if std::fs::write(&tmp, info.to_string()).is_ok() {
+        let _ = std::fs::rename(tmp, path);
+    }
 }
 
 /// What resuming the agent's conversation after a reboot takes, from its event: the

@@ -26,6 +26,8 @@ pub const KINDS: &[&str] = &[
     "bell",
     "notification",
     "command",
+    "agent",
+    "output",
     "resized",
     "ports",
     "focus",
@@ -134,10 +136,11 @@ pub fn session_changes(old: &SessionInfo, new: &SessionInfo, out: &mut Vec<Event
         let (cols, rows) = (new.size.cols, new.size.rows);
         out.push(event("resized", new, format!("{cols}x{rows}"), serde_json::json!({ "cols": cols, "rows": rows })));
     }
-    for c in new.clients.iter().filter(|c| !old.clients.iter().any(|o| o.client_id == c.client_id)) {
+    // Output triggers watch sessions through their own client: that's not someone attaching.
+    for c in new.clients.iter().filter(|c| c.name != WATCH_CLIENT && !old.clients.iter().any(|o| o.client_id == c.client_id)) {
         out.push(event("attached", new, c.name.clone(), serde_json::json!({ "client": c.name, "readonly": c.readonly })));
     }
-    for c in old.clients.iter().filter(|c| !new.clients.iter().any(|n| n.client_id == c.client_id)) {
+    for c in old.clients.iter().filter(|c| c.name != WATCH_CLIENT && !new.clients.iter().any(|n| n.client_id == c.client_id)) {
         out.push(event("detached", new, c.name.clone(), serde_json::json!({ "client": c.name })));
     }
 }
@@ -155,6 +158,24 @@ pub fn status_changes(id: &str, name: &str, old: &ProgramStatus, new: &ProgramSt
             None => push("status", "-".into(), serde_json::json!({ "state": null })),
         }
     }
+    // A coding agent's state, from the status it reports.
+    let agent = |st: &ProgramStatus| {
+        let r = st.headline()?;
+        let name = agent_name(st.app_of(r)?)?;
+        Some((name, agent_state(r.state), r.kind.map(|k| k.as_str()), r.msg.clone()))
+    };
+    let (was, now) = (agent(old), agent(new));
+    if was != now {
+        match (&now, &was) {
+            (Some((name, state, kind, msg)), _) => push(
+                "agent",
+                format!("{name} {state}"),
+                serde_json::json!({ "agent": name, "state": state, "kind": kind, "msg": msg }),
+            ),
+            (None, Some((name, ..))) => push("agent", format!("{name} idle"), serde_json::json!({ "agent": name, "state": "idle" })),
+            (None, None) => {}
+        }
+    }
     if new.bells > old.bells {
         push("bell", String::new(), serde_json::json!({ "bells": new.bells }));
     }
@@ -165,6 +186,31 @@ pub fn status_changes(id: &str, name: &str, old: &ProgramStatus, new: &ProgramSt
     if new.last_exit.is_some() && new.last_exit != old.last_exit {
         let code = new.last_exit.map(|(c, _)| c);
         push("command", format!("exit {}", code.unwrap_or_default()), serde_json::json!({ "code": code }));
+    }
+}
+
+/// The name of the client that output triggers attach with (see `lua/triggers.rs`); apps
+/// and `attached` events leave it out.
+pub const WATCH_CLIENT: &str = "swarm-watch";
+
+/// `claude` and `codex`, from the app names their hooks report.
+pub fn agent_name(app: &str) -> Option<&'static str> {
+    match app {
+        "claude-code" | "claude" => Some("claude"),
+        "codex" => Some("codex"),
+        _ => None,
+    }
+}
+
+/// A coding agent's state in words scripts match on.
+pub fn agent_state(s: swarm_proto::StatusState) -> &'static str {
+    use swarm_proto::StatusState::*;
+    match s {
+        Idle => "idle",
+        Working => "working",
+        Done => "done",
+        Error => "error",
+        Blocked => "waiting",
     }
 }
 
@@ -190,6 +236,8 @@ pub fn canonical(name: &str) -> Option<&'static str> {
         "block_created" | "pane_created" | "pane_opened" => "attached",
         "block_closed" | "pane_closed" => "detached",
         "keymap_changed" | "config_reloaded" => "keymap",
+        "agent_status" | "agent.status" | "agent_changed" => "agent",
+        "terminal.output" | "output_matched" => "output",
         _ => return None,
     })
 }

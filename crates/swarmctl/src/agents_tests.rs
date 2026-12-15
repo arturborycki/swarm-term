@@ -69,7 +69,7 @@ fn claude_install_keeps_settings_and_order_and_is_idempotent() {
     assert_eq!(stop[0]["hooks"][0]["command"], "say done");
     assert_eq!(stop[1]["hooks"][0]["command"], format!("{EXE} agent-hook claude"));
     assert_eq!(settings["hooks"]["PostToolUse"][0]["matcher"], "*");
-    assert_eq!(std::fs::read_to_string(home.join(".claude/settings.json.swarm-backup")).unwrap().contains("swarmctl"), true);
+    assert!(std::fs::read_to_string(home.join(".claude/settings.json.swarm-backup")).unwrap().contains("swarmctl"));
     assert_eq!(status(&p).unwrap()[0].1, "reports to Swarm");
 
     uninstall(&p).unwrap();

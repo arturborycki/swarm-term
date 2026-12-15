@@ -30,12 +30,18 @@ pub type Tx = mpsc::UnboundedSender<Item>;
 pub type Rx = mpsc::UnboundedReceiver<Item>;
 
 /// Starts following `client`'s daemon: its session events, what apps report,
-/// and (once `ports` is set) its sessions' listening ports.
-pub fn start(client: Client, host: Option<String>, tx: Tx, ports: Arc<AtomicBool>) {
+/// and (once `ports` is set) its sessions' listening ports. The receivers it
+/// returns resolve (or close) once the session and app subscriptions are in
+/// place, so a caller can wait before saying it is listening.
+pub fn start(client: Client, host: Option<String>, tx: Tx, ports: Arc<AtomicBool>) -> Vec<tokio::sync::oneshot::Receiver<()>> {
+    let (sessions_ready, sessions_rx) = tokio::sync::oneshot::channel();
+    let (app_ready, app_rx) = tokio::sync::oneshot::channel::<()>();
     let c = client.clone();
     let t = tx.clone();
     tokio::spawn(async move {
-        let mut watcher = match Watcher::start(&c).await {
+        let watcher = Watcher::start(&c).await;
+        let _ = sessions_ready.send(());
+        let mut watcher = match watcher {
             Ok(w) => w,
             Err(e) => {
                 let _ = t.send(Item::Lost(format!("{e:#}")));
@@ -62,7 +68,9 @@ pub fn start(client: Client, host: Option<String>, tx: Tx, ports: Arc<AtomicBool
     let c = client.clone();
     let t = tx.clone();
     tokio::spawn(async move {
-        let Ok(mut rx) = c.subscribe_app(false, true).await else { return };
+        let rx = c.subscribe_app(false, true).await;
+        let _ = app_ready.send(());
+        let Ok(mut rx) = rx else { return };
         loop {
             match rx.recv().await {
                 Ok(msg) if msg.kind == AppMsgKind::Event => {
@@ -112,6 +120,7 @@ pub fn start(client: Client, host: Option<String>, tx: Tx, ports: Arc<AtomicBool
             tokio::time::sleep(Duration::from_secs(3)).await;
         }
     });
+    vec![sessions_rx, app_rx]
 }
 
 /// An event an app reported, as a script hears it.
