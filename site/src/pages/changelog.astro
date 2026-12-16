@@ -4,6 +4,16 @@ import { REPO, REPO_PUBLIC } from '../site';
 
 const releases = [
   {
+    version: '0.1.19',
+    date: '2026-12-16',
+    href: `${REPO}/releases/tag/v0.1.19`,
+    items: [
+      'Layouts and workspaces: a pane that starts a program shows it, instead of staying on "Starting zsh…".',
+      'A session that was already running a program when Swarm opened it shows its output, and has its name, status bar and place in swarmctl workspace save like any other.',
+      'Opening a session that runs top, sudo or another program running as root no longer types Swarm\'s shell setup into it.',
+    ],
+  },
+  {
     version: '0.1.18',
     date: '2026-12-16',
     href: `${REPO}/releases/tag/v0.1.18`,
