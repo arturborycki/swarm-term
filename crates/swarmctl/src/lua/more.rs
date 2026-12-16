@@ -813,7 +813,14 @@ swarm.agent.board = wrap("swarm.agent.board", function(o)
       items[#items + 1] = { id = a.session_id, text = a.name, detail = detail, color = colors[a.state], session = a.session_id, buttons = buttons }
     end
     for _, g in ipairs(gone) do items[#items + 1] = { id = g.id, text = g.name, detail = g.what, color = "green" } end
-    if #items == 0 then items = { { text = "No agents running" } } end
+    if #items == 0 then
+      if o.hide_empty then
+        if last then swarm.panel(name, false) end
+        last = nil
+        return
+      end
+      items = { { text = "No agents running" } }
+    end
     local now = swarm.json.encode(items)
     if now == last then return end
     last = now

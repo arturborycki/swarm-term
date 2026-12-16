@@ -661,7 +661,7 @@ function swarm.agent.pipeline(steps, options) end
 ---@return swarm.AgentResult[]
 function swarm.agent.drive(sessions, options) end
 
----@param options { name: string?, title: string? }?
+---@param options { name: string?, title: string?, hide_empty: boolean? }?
 function swarm.agent.board(options) end
 
 ---@param question string|{ prompt: string, session: swarm.SessionRef?, lines: integer?, text: string?, model: string?, timeout: number? }

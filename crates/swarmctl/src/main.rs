@@ -410,6 +410,9 @@ enum Cmd {
         /// End when the program that started it does (the app's View → Agent Board).
         #[arg(long, hide = true)]
         with_parent: bool,
+        /// No panel while there are no agents.
+        #[arg(long)]
+        hide_empty: bool,
     },
     /// A Lua prompt connected to your sessions, for trying things out.
     #[cfg(feature = "lua")]
@@ -770,14 +773,14 @@ async fn run(cli: Cli) -> Result<i32> {
             };
             return do_cmd(&cli.host, req).await;
         }
-        Cmd::Board { with_parent } => {
+        Cmd::Board { with_parent, hide_empty } => {
             if *with_parent {
                 tools::end_with_parent();
             }
             let req = DoRequest {
                 script: None,
                 args: Vec::new(),
-                eval: Some("swarm.agent.board()".into()),
+                eval: Some(format!("swarm.agent.board{{ hide_empty = {hide_empty} }}")),
                 json_args: None,
                 origin: "api".into(),
                 keybinding: None,

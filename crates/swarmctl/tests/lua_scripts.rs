@@ -2433,3 +2433,27 @@ fn an_agent_starts_from_the_command_line() {
     let r = run(&["agent", "-a", &done, "--cwd", "/usr", "x"]);
     assert!(r.err().contains("/usr isn't in a git repository"), "{r:?}");
 }
+
+#[test]
+fn a_board_can_stay_out_of_sight_until_there_is_an_agent() {
+    let env = Env::new();
+    let done = finished_agent(&env, "done");
+    let rt = runtime();
+    let app = env.client(&rt);
+    let mut msgs = rt.block_on(app.subscribe_app(true, false)).unwrap();
+    let mut board = env.spawn(&["board", "--hide-empty"], &[]);
+    let mut next = |secs: f32| rt.block_on(async { tokio::time::timeout(Duration::from_secs_f32(secs), msgs.recv()).await.ok().map(|m| serde_json::from_str::<Value>(&m.unwrap().args).unwrap()) });
+    assert_eq!(next(2.0), None, "nothing to show");
+    env.run(&["do", "-e", &format!("swarm.agent.start{{ agent = '{done}', cwd = '/usr', name = 'a', open = false }}")]).ok();
+    assert_eq!(next(10.0).unwrap()["items"][0]["text"], "a");
+    env.run(&["do", "-e", "swarm.remove('a')"]).ok();
+    let gone = loop {
+        let a = next(10.0).unwrap();
+        if a.get("title").is_none_or(Value::is_null) {
+            break a;
+        }
+    };
+    assert_eq!(gone["name"], "agents");
+    let _ = board.kill();
+    let _ = board.wait();
+}
