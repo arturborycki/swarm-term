@@ -8,7 +8,7 @@
 ---@alias swarm.Direction "left"|"right"|"up"|"down"
 ---@alias swarm.AgentState "working"|"waiting"|"done"|"error"|"idle"
 ---@alias swarm.EventName "created"|"removed"|"exited"|"renamed"|"title"|"cwd"|"foreground"|"attached"|"detached"|"status"|"bell"|"notification"|"command"|"resized"|"ports"|"focus"|"keymap"|"panel"|"app"|"agent"|"output"|"*"
----@alias swarm.AppAction "tab.new"|"tab.close"|"tab.rename"|"tab.next"|"tab.previous"|"tab.goto"|"pane.split"|"pane.focus"|"pane.next"|"pane.previous"|"pane.resize"|"pane.zoom"|"pane.close"|"pane.rename"|"pane.find"|"pane.clear"|"pane.send_key"|"session.new"|"session.switch"|"host.connect"|"window.new"|"window.close"|"panel.toggle"|"review.open"|"font.bigger"|"font.smaller"|"font.reset"|"settings.open"|"config.reload"|"client.mode.enter"|"client.mode.exit"|"client.mode.exit_all"
+---@alias swarm.AppAction "tab.new"|"tab.close"|"tab.rename"|"tab.next"|"tab.previous"|"tab.goto"|"pane.split"|"pane.focus"|"pane.next"|"pane.previous"|"pane.resize"|"pane.zoom"|"pane.close"|"pane.rename"|"pane.find"|"pane.hints"|"pane.clear"|"pane.send_key"|"session.new"|"session.switch"|"host.connect"|"window.new"|"window.close"|"panel.toggle"|"review.open"|"font.bigger"|"font.smaller"|"font.reset"|"settings.open"|"config.reload"|"client.mode.enter"|"client.mode.exit"|"client.mode.exit_all"
 ---@alias swarm.Setting "keys.prefix"|"keys.defaults"|"resume.defaults"|"notify.via"|"notify.ntfy.topic"|"notify.ntfy.server"|"notify.ntfy.token"|"notify.webhook.url"|"notify.quiet"|"notify.unfocused"|"notify.digest"|"notify.long_command"|"ask.model"|"ask.command"
 
 ---@class swarm.Session

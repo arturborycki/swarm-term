@@ -216,6 +216,7 @@ pub const APP_ACTIONS: &[&str] = &[
     "pane.close",
     "pane.find",
     "pane.focus",
+    "pane.hints",
     "pane.navigate",
     "pane.next",
     "pane.open",
