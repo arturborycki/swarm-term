@@ -915,6 +915,11 @@ function agent.start(o)
     meta["agent.worktree"] = path
     meta["agent.branch"] = branch
     meta["agent.repo"] = root
+    -- Where its work goes back to: the branch it starts from, or the one that's checked out.
+    local from = opt("base")
+    if from and not swarm.exec({ "git", "show-ref", "--verify", "--quiet", "refs/heads/" .. from }, { cwd = root }).ok then from = nil end
+    from = from or trim(swarm.exec({ "git", "branch", "--show-current" }, { cwd = root }).stdout)
+    if from ~= "" then meta["agent.base"] = from end
     if opt("copy") then copy_files(opt("copy"), root, path) end
     if opt("teardown") then meta["agent.teardown"] = opt("teardown") end
     setup = opt("setup")
@@ -972,24 +977,104 @@ function agent.last_reply(session)
   return info.reply, info
 end
 
--- Ends an agent's session and takes its worktree away, unless that would lose work.
-function agent.finish(session, o)
+-- The session, worktree, branch, repository and base of an agent given as a session, a name
+-- or id, or a result; the options may come in the result's table.
+local function work_of(session, o)
   if type(session) == "table" and session.session then
     o = o or session
     session = session.session
   end
-  o = o or {}
   local s = swarm.session(type(session) == "table" and session.id or session)
   if not s then return nil, "no such session" end
-  local path, branch, root = s.meta and s.meta["agent.worktree"], s.meta and s.meta["agent.branch"], s.meta and s.meta["agent.repo"]
+  local m = s.meta or {}
+  local w = { session = s, path = m["agent.worktree"], branch = m["agent.branch"], root = m["agent.repo"], base = m["agent.base"], options = o or {} }
+  if w.path and not w.root then
+    local r = swarm.exec({ "git", "rev-parse", "--path-format=absolute", "--git-common-dir" }, { cwd = w.path })
+    w.root = r and r.ok and trim(r.stdout):match("^(.*)/%.git$")
+    if not w.root then return nil, "can't find the repository of " .. w.path end
+  end
+  if w.path and not w.base then
+    local on = trim(swarm.exec({ "git", "branch", "--show-current" }, { cwd = w.root }).stdout)
+    w.base = on ~= "" and on or nil
+  end
+  return w
+end
+
+local function count(n, what) return n .. " " .. what .. (n == 1 and "" or "s") end
+
+-- What an agent did in its worktree, against the branch it started from.
+function agent.changes(session)
+  local w, why = work_of(session)
+  if not w then return nil, why end
+  if not w.path then return nil, (w.session.name or "the session") .. " has no worktree" end
+  if not w.base then return nil, w.root .. " has no branch checked out" end
+  local left = swarm.exec({ "git", "status", "--porcelain" }, { cwd = w.path })
+  if not (left and left.ok) then return nil, "git status in " .. w.path .. ": " .. git_error(left) end
+  local c = { worktree = w.path, branch = w.branch, base = w.base, repo = w.root, commits = 0, files = 0, added = 0, removed = 0, uncommitted = {} }
+  for line in left.stdout:gmatch("[^\n]+") do table.insert(c.uncommitted, line:sub(4)) end
+  local ahead = swarm.exec({ "git", "rev-list", "--count", w.base .. "..HEAD" }, { cwd = w.path })
+  if not ahead.ok then return nil, "git rev-list: " .. git_error(ahead) end
+  c.commits = math.tointeger(tonumber(trim(ahead.stdout))) or 0
+  for added, removed in swarm.exec({ "git", "diff", "--numstat", w.base .. "...HEAD" }, { cwd = w.path }).stdout:gmatch("([%d-]+)\t([%d-]+)\t[^\n]+") do
+    c.files = c.files + 1
+    c.added = c.added + (math.tointeger(tonumber(added)) or 0)
+    c.removed = c.removed + (math.tointeger(tonumber(removed)) or 0)
+  end
+  local parts = {}
+  if c.commits > 0 then parts[1] = count(c.commits, "commit") .. ", " .. count(c.files, "file") .. " +" .. c.added .. " −" .. c.removed end
+  if #c.uncommitted > 0 then parts[#parts + 1] = count(#c.uncommitted, "file") .. " not committed" end
+  c.summary = #parts > 0 and table.concat(parts, ", ") or "no changes"
+  return c
+end
+
+-- Merges an agent's branch into the one it started from, in the repository on this machine,
+-- then finishes the agent. Nothing is pushed, and a conflict leaves everything as it was.
+function agent.merge(session, o)
+  local w, why = work_of(session, o)
+  if not w then return nil, why end
+  local c
+  c, why = agent.changes(w.session.id)
+  if not c then return nil, why end
+  local now = agent.state(w.session.id)
+  if now and (now.state == "working" or now.state == "waiting") then return nil, (w.session.name or "the agent") .. " is still " .. now.state end
+  if #c.uncommitted > 0 then return nil, count(#c.uncommitted, "file") .. " not committed in " .. w.path end
+  if c.commits == 0 then return nil, "nothing to merge" end
+  local on = trim(swarm.exec({ "git", "branch", "--show-current" }, { cwd = w.root }).stdout)
+  if on ~= w.base then return nil, w.root .. " is on " .. (on ~= "" and on or "no branch") .. ", not " .. w.base end
+  local quiet = { GIT_TERMINAL_PROMPT = "0", GIT_EDITOR = "true" }
+  local r = swarm.exec({ "git", "merge", "--no-edit", w.branch }, { cwd = w.root, env = quiet })
+  if not r.ok then
+    local files = trim(swarm.exec({ "git", "diff", "--name-only", "--diff-filter=U" }, { cwd = w.root }).stdout)
+    if swarm.exec({ "git", "rev-parse", "--verify", "--quiet", "MERGE_HEAD" }, { cwd = w.root }).ok then
+      swarm.exec({ "git", "merge", "--abort" }, { cwd = w.root })
+    end
+    if files ~= "" then return nil, "conflicts in " .. files:gsub("\n", ", ") .. "; nothing was merged" end
+    return nil, "git merge: " .. git_error(r)
+  end
+  local done
+  done, why = agent.finish(w.session.id, w.options)
+  done = done or { session = w.session.name, worktree = w.path, branch = w.branch, left = why }
+  done.merged, done.into = c.commits, w.base
+  return done
+end
+
+-- Ends an agent and throws its work away: the worktree, what isn't committed, and the branch.
+function agent.discard(session, o)
+  local w, why = work_of(session, o)
+  if not w then return nil, why end
+  local opts = { force = true, delete_branch = true, teardown = w.options.teardown }
+  return agent.finish(w.session.id, opts)
+end
+
+-- Ends an agent's session and takes its worktree away, unless that would lose work.
+function agent.finish(session, o)
+  local w, why = work_of(session, o)
+  if not w then return nil, why end
+  o = w.options
+  local s, path, branch, root = w.session, w.path, w.branch, w.root
   if not path then
     swarm.remove(s.id)
     return { session = s.name }
-  end
-  if not root then
-    local r = swarm.exec({ "git", "rev-parse", "--path-format=absolute", "--git-common-dir" }, { cwd = path })
-    root = r and r.ok and trim(r.stdout):match("^(.*)/%.git$")
-    if not root then return nil, "can't find the repository of " .. path end
   end
   local left = swarm.exec({ "git", "status", "--porcelain" }, { cwd = path })
   if not (left and left.ok) then return nil, "git status in " .. path .. ": " .. git_error(left) end
@@ -1009,11 +1094,11 @@ function agent.finish(session, o)
   local r = swarm.exec(cmd, { cwd = root })
   if not r.ok then return nil, "git worktree remove: " .. git_error(r) end
   -- -d keeps a branch whose commits aren't merged anywhere.
-  local gone = branch and swarm.exec({ "git", "branch", "-d", branch }, { cwd = root }).ok or false
+  local gone = branch and swarm.exec({ "git", "branch", o.delete_branch and "-D" or "-d", branch }, { cwd = root }).ok or false
   return { session = s.name, worktree = path, branch = branch, branch_deleted = gone }
 end
 
-for _, k in ipairs({ "state", "list", "start", "send", "wait", "last_reply", "finish" }) do
+for _, k in ipairs({ "state", "list", "start", "send", "wait", "last_reply", "changes", "merge", "discard", "finish" }) do
   agent[k] = wrap("swarm.agent." .. k, agent[k])
 end
 for _, k in ipairs({ "badge", "broadcast", "find" }) do

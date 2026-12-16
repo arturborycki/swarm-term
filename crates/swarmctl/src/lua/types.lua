@@ -8,7 +8,7 @@
 ---@alias swarm.Direction "left"|"right"|"up"|"down"
 ---@alias swarm.AgentState "working"|"waiting"|"done"|"error"|"idle"
 ---@alias swarm.EventName "created"|"removed"|"exited"|"renamed"|"title"|"cwd"|"foreground"|"attached"|"detached"|"status"|"bell"|"notification"|"command"|"resized"|"ports"|"focus"|"keymap"|"panel"|"app"|"agent"|"output"|"*"
----@alias swarm.AppAction "tab.new"|"tab.close"|"tab.rename"|"tab.next"|"tab.previous"|"tab.goto"|"pane.split"|"pane.focus"|"pane.next"|"pane.previous"|"pane.resize"|"pane.zoom"|"pane.close"|"pane.rename"|"pane.find"|"pane.clear"|"pane.send_key"|"session.new"|"session.switch"|"host.connect"|"window.new"|"window.close"|"panel.toggle"|"font.bigger"|"font.smaller"|"font.reset"|"settings.open"|"config.reload"|"client.mode.enter"|"client.mode.exit"|"client.mode.exit_all"
+---@alias swarm.AppAction "tab.new"|"tab.close"|"tab.rename"|"tab.next"|"tab.previous"|"tab.goto"|"pane.split"|"pane.focus"|"pane.next"|"pane.previous"|"pane.resize"|"pane.zoom"|"pane.close"|"pane.rename"|"pane.find"|"pane.clear"|"pane.send_key"|"session.new"|"session.switch"|"host.connect"|"window.new"|"window.close"|"panel.toggle"|"review.open"|"font.bigger"|"font.smaller"|"font.reset"|"settings.open"|"config.reload"|"client.mode.enter"|"client.mode.exit"|"client.mode.exit_all"
 ---@alias swarm.Setting "keys.prefix"|"keys.defaults"|"resume.defaults"|"notify.via"|"notify.ntfy.topic"|"notify.ntfy.server"|"notify.ntfy.token"|"notify.webhook.url"|"notify.quiet"|"notify.unfocused"|"notify.digest"|"notify.long_command"|"ask.model"|"ask.command"
 
 ---@class swarm.Session
@@ -574,6 +574,38 @@ function swarm.agent.worktrees(options) end
 ---@param options swarm.AgentOptions?
 ---@return swarm.Session
 function swarm.agent.start(options) end
+
+---@class swarm.AgentChanges
+---@field summary string "1 commit, 2 files +39 −2", say.
+---@field commits integer
+---@field files integer
+---@field added integer
+---@field removed integer
+---@field uncommitted string[] Files with changes that aren't committed.
+---@field worktree string
+---@field branch string
+---@field base string The branch it started from.
+---@field repo string
+
+---What an agent did in its worktree.
+---@param session swarm.SessionRef|swarm.Session|swarm.AgentResult
+---@return swarm.AgentChanges? changes
+---@return string? why
+function swarm.agent.changes(session) end
+
+---Merges an agent's branch into the one it started from, on this machine, and finishes the agent.
+---@param session swarm.SessionRef|swarm.Session|swarm.AgentResult
+---@param options { teardown: string|false? }?
+---@return { session: string?, merged: integer, into: string, worktree: string, branch: string, branch_deleted: boolean?, left: string? }? result
+---@return string? why
+function swarm.agent.merge(session, options) end
+
+---Ends an agent and deletes its worktree and branch, whatever is in them.
+---@param session swarm.SessionRef|swarm.Session|swarm.AgentResult
+---@param options { teardown: string|false? }?
+---@return { session: string?, worktree: string?, branch: string?, branch_deleted: boolean? }? result
+---@return string? why
+function swarm.agent.discard(session, options) end
 
 ---Ends an agent's session and removes its worktree, unless work would be lost.
 ---@param session swarm.SessionRef|swarm.Session|swarm.AgentResult

@@ -2276,3 +2276,135 @@ fn the_board_command_shows_the_panel_until_its_parent_ends() {
     let gone: Value = serde_json::from_str(&next().args).unwrap();
     assert_eq!((&gone["name"], gone.get("title").is_none_or(Value::is_null)), (&Value::from("agents"), true), "{gone}");
 }
+
+/// Reports `state` as Codex would, then waits.
+fn finished_agent(env: &Env, state: &str) -> String {
+    let path = env.dir.path().join(format!("agent-{state}"));
+    std::fs::write(&path, format!("#!/bin/sh\nprintf '\\033]7501;state={state}:app=codex\\033\\\\' > /dev/tty\nsleep 60\n")).unwrap();
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    path.display().to_string()
+}
+
+#[test]
+fn an_agents_work_is_merged_or_discarded() {
+    let env = Env::new();
+    let repo = git_repo(&env, "repo");
+    let (done, busy) = (finished_agent(&env, "done"), finished_agent(&env, "working"));
+    let script = env.script(
+        "merge.lua",
+        &format!(
+            r#"
+local repo = "{repo}"
+local function start(name, agent)
+  local s = swarm.agent.start{{ agent = agent or "{done}", cwd = repo, worktree = name }}
+  assert(swarm.agent.wait{{ session = s.id, state = {{ "done", "working" }}, timeout = 15 }})
+  return s, s.meta["agent.worktree"]
+end
+local function commit(dir, file, text)
+  local r = swarm.exec(string.format("printf '%s\n' > %s && git add . && git -c user.name=t -c user.email=t@t commit -qm %s", text, file, file), {{ cwd = dir }})
+  assert(r.ok, r.stderr)
+end
+local function main() return swarm.exec({{ "git", "log", "--format=%s" }}, {{ cwd = repo }}).stdout:gsub("\n", " ") end
+
+local s, wt = start("one")
+print("none", swarm.agent.changes(s).summary, select(2, swarm.agent.merge(s)))
+swarm.exec("echo x > loose", {{ cwd = wt }})
+print("loose", swarm.agent.changes(s).summary, (select(2, swarm.agent.merge(s)):gsub(" in .*", "")))
+commit(wt, "a.txt", "one")
+local c = swarm.agent.changes(s)
+print("changes", c.commits, c.files, c.added, c.removed, #c.uncommitted, c.base)
+
+-- Not into a branch that isn't the one it came from.
+swarm.exec("git switch -qc other", {{ cwd = repo }})
+print("other", select(2, swarm.agent.merge(s)):find("is on other, not main", 1, true) ~= nil)
+swarm.exec("git switch -q main", {{ cwd = repo }})
+local r = assert(swarm.agent.merge(s))
+print("merged", r.merged, r.into, r.branch_deleted, r.left, swarm.session(s.id), swarm.exec({{ "test", "-e", wt }}).ok, main())
+
+-- A conflict leaves the repository and the agent as they were.
+local two, wt2 = start("two")
+commit(wt2, "a.txt", "theirs")
+commit(repo, "a.txt", "ours")
+print("conflict", select(2, swarm.agent.merge(two)), swarm.session(two.id) ~= nil)
+print("clean", swarm.exec({{ "git", "status", "--porcelain" }}, {{ cwd = repo }}).stdout == "", swarm.exec({{ "cat", "a.txt" }}, {{ cwd = repo }}).stdout)
+swarm.exec("echo loose > b.txt", {{ cwd = wt2 }})
+r = assert(swarm.agent.discard(two))
+print("discarded", r.branch_deleted, swarm.exec({{ "test", "-e", wt2 }}).ok, swarm.session(two.id))
+
+local three, wt3 = start("three", "{busy}")
+commit(wt3, "c.txt", "c")
+print("busy", (select(2, swarm.agent.merge(three))))
+"#,
+            repo = repo.display()
+        ),
+    );
+    assert_eq!(
+        env.run(&["do", &script]).ok().out(),
+        "none\tno changes\tnothing to merge\nloose\t1 file not committed\t1 file not committed\nchanges\t1\t2\t2\t0\t0\tmain\nother\ttrue\n\
+         merged\t1\tmain\ttrue\tnil\tnil\tfalse\ta.txt first \t2\nconflict\tconflicts in a.txt; nothing was merged\ttrue\nclean\ttrue\tours\n\n\
+         discarded\ttrue\tfalse\tnil\nbusy\tthree is still working\n"
+    );
+}
+
+#[test]
+fn the_board_reviews_merges_and_asks_first() {
+    let env = Env::new();
+    let repo = git_repo(&env, "repo");
+    let done = finished_agent(&env, "done");
+    let start = env.script(
+        "start.lua",
+        &format!(
+            r#"
+local s = swarm.agent.start{{ agent = "{done}", cwd = "{}", worktree = "fix" }}
+swarm.exec("echo hi > new.txt && git add . && git -c user.name=t -c user.email=t@t commit -qm new", {{ cwd = s.meta["agent.worktree"] }})
+assert(swarm.agent.wait{{ session = s.id, state = "done", timeout = 15 }})
+"#,
+            repo.display()
+        ),
+    );
+    env.run(&["do", &start]).ok();
+    let rt = runtime();
+    let app = env.client(&rt);
+    let mut msgs = rt.block_on(app.subscribe_app(true, false)).unwrap();
+    let mut board = env.spawn(&["board"], &[]);
+    // The next thing the board asks of the app that `fits`.
+    let mut next = |fits: &dyn Fn(&str, &Value) -> bool| {
+        rt.block_on(async {
+            loop {
+                let m = tokio::time::timeout(Duration::from_secs(15), msgs.recv()).await.unwrap().unwrap();
+                let args: Value = serde_json::from_str(&m.args).unwrap();
+                if fits(&m.name, &args) {
+                    return args;
+                }
+            }
+        })
+    };
+    let buttons = |a: &Value| a["items"][0]["buttons"].as_array().map(|b| b.iter().map(|b| b["id"].as_str().unwrap().to_string()).collect::<Vec<_>>().join(" ")).unwrap_or_default();
+    let shown = next(&|name, a| name == "panel.set" && buttons(a) == "review merge discard");
+    assert_eq!(shown["items"][0]["detail"], "done · 1 commit, 1 file +1 −0");
+    let item = shown["items"][0]["id"].clone();
+    let click = |button: &str| {
+        let args = serde_json::json!({ "panel": "agents", "item": item, "button": button }).to_string();
+        let msg = swarm_proto::AppMsg { kind: swarm_proto::AppMsgKind::Event, name: "panel".into(), session: None, app: None, args };
+        rt.block_on(app.send_app(msg)).unwrap();
+    };
+    click("review");
+    let review = next(&|name, _| name == "review.open");
+    assert_eq!((&review["base"], review["path"].as_str().unwrap().ends_with("repo-fix")), (&Value::from("main"), true));
+
+    // Both ask first, and can be called off.
+    click("discard");
+    let asked = next(&|name, a| name == "panel.set" && buttons(a) == "discard! cancel");
+    assert!(asked["items"][0]["detail"].as_str().unwrap().contains("for good"), "{asked}");
+    click("cancel");
+    next(&|name, a| name == "panel.set" && buttons(a) == "review merge discard");
+    assert!(!repo.join("new.txt").exists());
+    click("merge");
+    let asked = next(&|name, a| name == "panel.set" && buttons(a) == "merge! cancel");
+    assert!(asked["items"][0]["detail"].as_str().unwrap().starts_with("Merge 1 commit into main"), "{asked}");
+    click("merge!");
+    next(&|name, a| name == "panel.set" && a["items"][0]["detail"] == "merged into main");
+    assert!(repo.join("new.txt").exists());
+    let _ = board.kill();
+    let _ = board.wait();
+}

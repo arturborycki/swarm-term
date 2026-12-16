@@ -227,6 +227,7 @@ pub const APP_ACTIONS: &[&str] = &[
     "pane.split",
     "pane.zoom",
     "panel.set",
+    "review.open",
     "session.new",
     "session.open",
     "session.switch",
