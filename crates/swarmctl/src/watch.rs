@@ -94,9 +94,11 @@ impl Watcher {
             },
             change = self.changes.recv() => match change {
                 Ok((id, st)) => {
-                    let name = self.infos.get(&id).map(|s| s.display_name().to_string()).unwrap_or_default();
+                    let info = self.infos.get(&id);
+                    let name = info.map(|s| s.display_name().to_string()).unwrap_or_default();
+                    let started_as = info.and_then(|s| s.ui.get(META_AGENT).cloned());
                     let old = self.statuses.insert(id.clone(), st.clone()).unwrap_or_default();
-                    status_changes(&id, &name, &old, &st, &mut out);
+                    status_changes(&id, &name, started_as.as_deref(), &old, &st, &mut out);
                 }
                 Err(RecvError::Lagged(_)) => {
                     self.statuses = client.status().await?.into_iter().collect();
@@ -147,7 +149,8 @@ pub fn session_changes(old: &SessionInfo, new: &SessionInfo, out: &mut Vec<Event
     }
 }
 
-pub fn status_changes(id: &str, name: &str, old: &ProgramStatus, new: &ProgramStatus, out: &mut Vec<Event>) {
+/// `started_as`: the agent `swarm.agent.start` started in the session, if it did.
+pub fn status_changes(id: &str, name: &str, started_as: Option<&str>, old: &ProgramStatus, new: &ProgramStatus, out: &mut Vec<Event>) {
     let mut push = |kind, text, fields| out.push(Event { kind, id: id.to_string(), name: name.to_string(), text, fields });
     let key = |st: &ProgramStatus| st.headline().map(|r| (r.id.clone(), r.state, r.kind, r.progress, r.msg.clone()));
     if key(old) != key(new) {
@@ -163,7 +166,7 @@ pub fn status_changes(id: &str, name: &str, old: &ProgramStatus, new: &ProgramSt
     // A coding agent's state, from the status it reports.
     let agent = |st: &ProgramStatus| {
         let r = st.headline()?;
-        let name = agent_name(st.app_of(r)?)?;
+        let name = agent_in(st.app_of(r), started_as)?;
         Some((name, agent_state(r.state), r.kind.map(|k| k.as_str()), r.msg.clone()))
     };
     let (was, now) = (agent(old), agent(new));
@@ -195,13 +198,44 @@ pub fn status_changes(id: &str, name: &str, old: &ProgramStatus, new: &ProgramSt
 /// and `attached` events leave it out.
 pub const WATCH_CLIENT: &str = "swarm-watch";
 
-/// `claude` and `codex`, from the app names their hooks report.
-pub fn agent_name(app: &str) -> Option<&'static str> {
-    match app {
-        "claude-code" | "claude" => Some("claude"),
-        "codex" => Some("codex"),
-        _ => None,
-    }
+/// Session metadata: the agent `swarm.agent.start` started there.
+pub const META_AGENT: &str = "agent";
+
+/// Coding agents by the app name they report with OSC 7501. Others are added with
+/// `swarm.agent.define`, or by starting them with `swarm.agent.start`.
+const AGENTS: &[(&str, &str)] = &[
+    ("claude-code", "claude"),
+    ("claude", "claude"),
+    ("codex", "codex"),
+    ("opencode", "opencode"),
+    ("gemini-cli", "gemini"),
+    ("gemini", "gemini"),
+    ("cursor-agent", "cursor-agent"),
+    ("copilot", "copilot"),
+    ("amp", "amp"),
+    ("aider", "aider"),
+    ("goose", "goose"),
+];
+
+/// App names declared with `swarm.agent.define`, and the agents' names.
+static DEFINED: std::sync::Mutex<std::collections::BTreeMap<String, String>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg_attr(not(feature = "lua"), allow(dead_code))]
+pub fn define_agent(app: &str, name: &str) {
+    DEFINED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(app.into(), name.into());
+}
+
+/// The agent that reports as `app`, if it is one.
+pub fn agent_name(app: &str) -> Option<String> {
+    let defined = DEFINED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(app).cloned();
+    defined.or_else(|| AGENTS.iter().find(|(a, _)| *a == app).map(|(_, name)| name.to_string()))
+}
+
+/// The agent behind a report from `app` in a session where `swarm.agent.start` started
+/// `started_as`. An agent Swarm doesn't know by its app name is taken at that word; a known
+/// one reports under its own, so anything else there is another program.
+pub fn agent_in(app: Option<&str>, started_as: Option<&str>) -> Option<String> {
+    app.and_then(agent_name).or_else(|| started_as.filter(|s| agent_name(s).is_none()).map(str::to_string))
 }
 
 /// A coding agent's state in words scripts match on.

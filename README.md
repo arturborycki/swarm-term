@@ -54,7 +54,12 @@ brew install --cask arturborycki/swarm/swarm
   port over ssh first.
 - **Splits and groups:** sessions sit in sidebar groups (This Mac, one per
   host, your own); drag any session onto a pane to show local and remote
-  sessions side by side.
+  sessions side by side. Edit → Synchronize Inputs types into several at once.
+- **Screenshots to remote agents:** ⌘V sends an image on the clipboard to the
+  host and pastes its path, so Claude Code on a server can see it; dropped
+  files work the same way.
+- **Code review:** ⇧⌘+ shows the changes in a local repository beside your
+  sessions.
 - **A modern terminal on top:** the app is built on Warp's open-source engine
   (blocks, the input editor, completions), with its own design and no Warp
   account.
@@ -65,15 +70,16 @@ brew install --cask arturborycki/swarm/swarm
 - **Lua configuration and automation:** `~/.config/swarm/init.lua` defines
   key bindings, sequences, modes and your own actions; `swarmctl do script.lua`
   drives sessions and reacts to their events (`swarm.on("exited", …)`) and
-  their output (`swarm.on_output`), starts coding agents in git worktrees and
-  waits on them, sends notifications, and runs as a service the daemon keeps
+  their output (`swarm.on_output`), starts coding agents in git worktrees that
+  it sets up and cleans away, waits on them, sends notifications, and runs as a service the daemon keeps
   alive. A repository's trusted `.swarm.lua` adds its own actions. Scripts
   also watch files, run on cron schedules, chain agents into pipelines, guard
   risky command lines, put links and status segments in the app, and come as
   packages (`swarmctl pkg`); `swarmctl mcp` gives coding agents the same
   tools. They can take webhooks from CI, read test results, load a project's
   secrets from the Keychain or 1Password, ask Claude about what's on screen and
-  draw panels with buttons; `swarmctl repl` is a live prompt. See
+  draw panels with buttons; `swarmctl repl` is a live prompt and `swarmctl
+  config types` gives your editor completion. See
   [docs/LUA.md](docs/LUA.md).
 - **Workspaces and tests:** `swarmctl workspace save api` keeps your open tabs,
   folders and running commands to start again later; `swarmctl test` shows the

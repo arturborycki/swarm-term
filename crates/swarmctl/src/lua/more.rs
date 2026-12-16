@@ -755,7 +755,6 @@ swarm.agent.board = wrap("swarm.agent.board", function(o)
   local name = o.name or "agents"
   local colors = { waiting = "yellow", working = "blue", done = "green", error = "red" }
   local words = { waiting = "needs you", working = "working", done = "done", error = "failed", idle = "idle" }
-  local yes = { claude = { "enter" }, codex = { "y" } }
   local by_id, last = {}, nil
   local function show()
     local items = {}
@@ -763,7 +762,8 @@ swarm.agent.board = wrap("swarm.agent.board", function(o)
     for _, a in ipairs(swarm.agent.list()) do
       by_id[a.session_id] = a
       local buttons = {}
-      if a.state == "waiting" and a.kind == "permission" then buttons = { { id = "approve", label = "Approve" }, { id = "stop", label = "Stop" } }
+      -- Approve only where it's known which keys approve.
+      if a.state == "waiting" and a.kind == "permission" and raw.agent_keys(a.agent) then buttons = { { id = "approve", label = "Approve" }, { id = "stop", label = "Stop" } }
       elseif a.state == "working" or a.state == "waiting" then buttons = { { id = "stop", label = "Stop" } } end
       items[#items + 1] = { id = a.session_id, text = a.name, detail = (words[a.state] or a.state) .. (a.msg and (": " .. a.msg) or ""),
                             color = colors[a.state], session = a.session_id, buttons = buttons }
@@ -779,10 +779,11 @@ swarm.agent.board = wrap("swarm.agent.board", function(o)
         -- It may have moved on since the panel was drawn.
         local s = swarm.agent.state(a.session_id)
         if s and s.state == "waiting" and s.kind == "permission" and s.msg == a.msg then
-          swarm.send_key{ session = a.session_id, keys = yes[a.agent] or { "enter" } }
+          swarm.send_key{ session = a.session_id, keys = (raw.agent_keys(a.agent)) }
         end
       elseif ev.button == "stop" then
-        swarm.send_key{ session = a.session_id, keys = { "escape" } }
+        local _, stop = raw.agent_keys(a.agent)
+        swarm.send_key{ session = a.session_id, keys = stop }
       end
     end }
   end

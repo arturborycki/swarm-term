@@ -42,6 +42,37 @@ pub use exec::shell_quote;
 pub(crate) use sched::idle_until;
 use sched::{Next, Sched};
 
+/// The `swarm` table's types, for editors.
+pub const TYPES: &str = include_str!("types.lua");
+
+/// What became of `.luarc.json`, which tells the Lua language server where the types are.
+pub enum EditorSettings {
+    Written(PathBuf),
+    /// It lists the types already.
+    Ready,
+    /// It's the user's own and doesn't list them.
+    Yours(PathBuf),
+}
+
+/// Writes the types to `dir`/types/swarm.lua, and a `.luarc.json` if there is none.
+pub fn write_types(dir: &Path) -> std::io::Result<(PathBuf, EditorSettings)> {
+    let types = dir.join("types/swarm.lua");
+    std::fs::create_dir_all(dir.join("types"))?;
+    std::fs::write(&types, TYPES)?;
+    let luarc = dir.join(".luarc.json");
+    let settings = match std::fs::read_to_string(&luarc) {
+        Ok(text) if text.contains("\"types\"") => EditorSettings::Ready,
+        Ok(_) => EditorSettings::Yours(luarc),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let text = "{\n  \"runtime.version\": \"Lua 5.4\",\n  \"workspace.library\": [\"types\"]\n}\n";
+            std::fs::write(&luarc, text)?;
+            EditorSettings::Written(luarc)
+        }
+        Err(e) => return Err(e),
+    };
+    Ok((types, settings))
+}
+
 /// `$SWARM_CONFIG`, else `$XDG_CONFIG_HOME/swarm/init.lua`, else `~/.config/swarm/init.lua`.
 pub fn config_path() -> PathBuf {
     if let Some(p) = std::env::var_os("SWARM_CONFIG").filter(|p| !p.is_empty()) {

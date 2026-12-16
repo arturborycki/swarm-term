@@ -396,6 +396,10 @@ enum Cmd {
         /// The event as JSON (Codex passes it here; Claude Code on standard input).
         event: Option<String>,
     },
+    /// Run by `swarm.agent.start`: prepares a worktree in the agent's session, shown as the
+    /// agent's state.
+    #[command(hide = true)]
+    AgentSetup { agent: String, command: String },
 }
 
 #[derive(Subcommand)]
@@ -408,6 +412,13 @@ enum ConfigCmd {
     },
     /// Print where the file is.
     Path,
+    /// Give your editor completion and checks for the `swarm` table: writes types for the Lua
+    /// language server beside init.lua.
+    Types {
+        /// Print them instead.
+        #[arg(long)]
+        print: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -576,6 +587,9 @@ fn main() {
     if let Some(Cmd::AgentHook { agent, event }) = &cli.cmd {
         agents::run_hook(agent, event.as_deref());
         return;
+    }
+    if let Some(Cmd::AgentSetup { agent, command }) = &cli.cmd {
+        std::process::exit(agents::run_setup(agent, command));
     }
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     let code = match rt.block_on(run(cli)) {
@@ -1136,7 +1150,7 @@ async fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         // Handled before connecting.
-        Cmd::Agents { .. } | Cmd::AgentHook { .. } | Cmd::Up { .. } | Cmd::Do { .. } | Cmd::Config { .. } | Cmd::Actions | Cmd::Service { .. } | Cmd::Project { .. } | Cmd::Guard { .. } | Cmd::Pkg { .. } | Cmd::Mcp => Ok(0),
+        Cmd::Agents { .. } | Cmd::AgentHook { .. } | Cmd::AgentSetup { .. } | Cmd::Up { .. } | Cmd::Do { .. } | Cmd::Config { .. } | Cmd::Actions | Cmd::Service { .. } | Cmd::Project { .. } | Cmd::Guard { .. } | Cmd::Pkg { .. } | Cmd::Mcp => Ok(0),
         #[cfg(feature = "lua")]
         Cmd::Test { .. } | Cmd::Secrets { .. } | Cmd::Ask { .. } | Cmd::Workspace { .. } | Cmd::Repl { .. } => Ok(0),
         Cmd::Daemon { cmd } => match cmd {
@@ -2326,6 +2340,24 @@ async fn config_cmd(cmd: &ConfigCmd, json: bool) -> Result<i32> {
     match cmd {
         ConfigCmd::Path => {
             println!("{}", lua::config_path().display());
+            Ok(0)
+        }
+        ConfigCmd::Types { print } => {
+            if *print {
+                print!("{}", lua::TYPES);
+                return Ok(0);
+            }
+            let config = lua::config_path();
+            let dir = config.parent().context("no configuration folder")?;
+            let (types, settings) = lua::write_types(dir)?;
+            println!("wrote {}", types.display());
+            match settings {
+                lua::EditorSettings::Written(p) => println!("wrote {}", p.display()),
+                lua::EditorSettings::Ready => {}
+                lua::EditorSettings::Yours(p) => {
+                    println!("{} is yours: add \"types\" to its workspace.library", p.display())
+                }
+            }
             Ok(0)
         }
         ConfigCmd::Check { path } => {
