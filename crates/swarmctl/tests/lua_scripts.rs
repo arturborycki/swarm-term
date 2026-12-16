@@ -586,11 +586,15 @@ impl Env {
 
     /// A client of the test's daemon, as the app would be.
     fn client(&self, rt: &tokio::runtime::Runtime) -> swarm_client::Client {
+        self.client_named(rt, "test-app")
+    }
+
+    fn client_named(&self, rt: &tokio::runtime::Runtime, name: &str) -> swarm_client::Client {
         let sock = self.dir.path().join("run/swarmd.sock");
         rt.block_on(async {
             let s = tokio::net::UnixStream::connect(&sock).await.unwrap();
             let (rd, wr) = s.into_split();
-            swarm_client::Client::handshake(rd, wr, "test-app").await.unwrap()
+            swarm_client::Client::handshake(rd, wr, name).await.unwrap()
         })
     }
 }
@@ -1046,6 +1050,43 @@ print(table.concat(out, " "))
 "#,
     );
     assert_eq!(env.run(&["do", &script]).ok().out(), "server:0.0:right tests:0.1:down logs:1.0:right\n");
+}
+
+/// A layout's command is typed once the app shows its pane: typed before, the
+/// app would find a program running and couldn't set the shell up.
+#[test]
+fn layout_commands_wait_for_the_app() {
+    let env = Env::new();
+    let layout = env.script("web.toml", "[[tab]]\nname = \"server\"\nrun = \"echo started-$((40+2))\"\n");
+    let layout = format!("./{layout}");
+    let has_run = |name: &str| env.run(&["dump", name]).ok().out().contains("started-42");
+
+    // No app: nothing to wait for.
+    let began = std::time::Instant::now();
+    env.run(&["up", &layout]).ok();
+    assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(has_run("server"));
+    env.run(&["do", "-e", "for _, s in ipairs(swarm.sessions()) do swarm.remove(s.id) end"]).ok();
+
+    let rt = runtime();
+    let app = env.client_named(&rt, "Swarm on test");
+    let _msgs = rt.block_on(app.subscribe_app(true, false)).unwrap();
+    let child = env.spawn(&["up", &layout], &[]);
+    let id = loop {
+        if let Some(s) = rt.block_on(app.list()).unwrap().first() {
+            break s.id.clone();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    // The app opens a layout's panes a moment after its sessions appear.
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!has_run("server"), "typed before the app showed the pane");
+    let attached = rt.block_on(app.attach(&id, swarm_proto::AttachMode::Full, None, false)).unwrap();
+    assert_eq!(finish(child).code(), 0);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(has_run("server"));
+    drop(attached);
 }
 
 #[test]

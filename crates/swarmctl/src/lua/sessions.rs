@@ -9,7 +9,6 @@ use std::time::Duration;
 use mlua::{Lua, Table, Value};
 use swarm_client::Client;
 use swarm_proto::{CreateOpts, MetaUpdate, SessionInfo, Size};
-use tokio::time::Instant;
 
 use super::{ext, home, rt_err, session_json, to_lua, Conn, Phase, Shared};
 
@@ -83,7 +82,7 @@ pub fn install(lua: &Lua, tbl: &Table, st0: &Shared, conn0: &Rc<Conn>) -> mlua::
                     };
                     if let Some((client, cmd)) = pending {
                         let app_wait = if apps > 0 { Duration::from_secs(10) } else { Duration::ZERO };
-                        super::idle_until(&st, type_when_ready(&client, &info.id, &cmd, app_wait), None).await.expect("no deadline")?;
+                        super::idle_until(&st, crate::type_when_ready(&client, &info.id, &cmd, app_wait), None).await.expect("no deadline").map_err(ext)?;
                     }
                     to_lua(&lua, &session_json(&info, host.as_deref()))
                 }
@@ -356,65 +355,11 @@ pub fn session_and_flag(v: &Value, flag: &str) -> mlua::Result<(Option<String>, 
     })
 }
 
-/// How the app names itself in a session's client list ("Swarm on <host>").
-const APP_CLIENT_PREFIX: &str = "Swarm on ";
-
-/// Types `cmd` (and Enter) into session `id` once it is ready for it: its shell
-/// has drawn a prompt and, if the app attaches within `app_wait`, the app has
-/// set that shell up. The app types its own setup when it attaches, and output
-/// from before that doesn't show in its pane, so a command typed earlier would
-/// run unseen.
-pub async fn type_when_ready(client: &Client, id: &str, cmd: &str, app_wait: Duration) -> mlua::Result<()> {
-    let info = |list: Vec<SessionInfo>| list.into_iter().find(|s| s.id == id);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if client.list().await.ok().and_then(info).is_some_and(|s| s.last_output_ms > 0) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    if !app_wait.is_zero() {
-        let mut attached_at = None;
-        let deadline = Instant::now() + app_wait;
-        while Instant::now() < deadline {
-            let s = client.list().await.ok().and_then(info);
-            if let Some(s) = s.filter(|s| s.clients.iter().any(|c| c.name.starts_with(APP_CLIENT_PREFIX))) {
-                attached_at = Some(s.last_output_ms);
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        if let Some(mut last) = attached_at {
-            // The app's setup echoes in the session: wait for it to start (briefly),
-            // then for the session to go quiet.
-            let started = Instant::now();
-            let mut quiet_since = Instant::now();
-            let mut moved = false;
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                let Some(s) = client.list().await.ok().and_then(info) else { break };
-                if s.last_output_ms != last {
-                    last = s.last_output_ms;
-                    moved = true;
-                    quiet_since = Instant::now();
-                } else if (moved || started.elapsed() >= Duration::from_secs(3))
-                    && quiet_since.elapsed() >= Duration::from_millis(700)
-                {
-                    break;
-                }
-            }
-        }
-    }
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    client.write(id, format!("{cmd}\r").into_bytes()).await.map_err(ext)
-}
-
 /// Starts a session from `swarm.new`'s options. The script hears its events
 /// from then on (it joins the script's scope). `open`: whether the app may
 /// open it as a tab by itself (`swarm.split` places it instead). Returns the
 /// command still to type (`run` or `input`), which the caller types with
-/// [`type_when_ready`] once the app has been asked to show the session.
+/// [`crate::type_when_ready`] once the app has been asked to show the session.
 pub async fn create_session(
     lua: &Lua,
     st: &Shared,

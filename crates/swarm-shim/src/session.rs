@@ -1006,13 +1006,44 @@ fn process_name(pid: libc::pid_t) -> Option<String> {
     let mut buf = [0u8; 256];
     let n = unsafe { libc::proc_name(pid, buf.as_mut_ptr() as *mut libc::c_void, buf.len() as u32) };
     if n <= 0 {
-        return None;
+        return short_process_name(pid);
     }
     Some(String::from_utf8_lossy(&buf[..n as usize]).into_owned())
+}
+
+/// The first 15 bytes of a process's name. Unlike `proc_name`, this answers for
+/// another user's process too (`top` and `sudo` run as root): without a name, a
+/// session running one would look like an idle shell.
+#[cfg(target_os = "macos")]
+fn short_process_name(pid: libc::pid_t) -> Option<String> {
+    /// `struct proc_bsdshortinfo` in <sys/proc_info.h>.
+    #[repr(C)]
+    struct ShortInfo {
+        pid_ppid_pgid_status: [u32; 4],
+        comm: [u8; 16],
+        flags_ids_reserved: [u32; 8],
+    }
+    const PROC_PIDT_SHORTBSDINFO: libc::c_int = 13;
+    let mut info: ShortInfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<ShortInfo>() as libc::c_int;
+    let n = unsafe { libc::proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &mut info as *mut ShortInfo as *mut libc::c_void, size) };
+    let len = info.comm.iter().position(|&b| b == 0).unwrap_or(info.comm.len());
+    (n == size && len > 0).then(|| String::from_utf8_lossy(&info.comm[..len]).into_owned())
 }
 
 #[cfg(not(target_os = "macos"))]
 fn process_name(pid: libc::pid_t) -> Option<String> {
     let s = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
     Some(s.trim_end().to_string())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    /// `proc_name` says nothing about a process of another user.
+    #[test]
+    fn names_a_process_of_another_user() {
+        assert_eq!(super::process_name(1).as_deref(), Some("launchd"));
+        assert_eq!(super::short_process_name(1).as_deref(), Some("launchd"));
+        assert_eq!(super::process_name(i32::MAX), None);
+    }
 }

@@ -1823,7 +1823,7 @@ async fn split(lua: &Lua, st: &Shared, opts: Option<Table>) -> mlua::Result<Mult
     if let Some((client, cmd)) = pending {
         // Typed once the app shows the pane, so the command's output shows in it.
         let app_wait = if n > 0 { std::time::Duration::from_secs(10) } else { std::time::Duration::ZERO };
-        idle_until(st, sessions::type_when_ready(&client, &info.id, &cmd, app_wait), None).await.expect("no deadline")?;
+        idle_until(st, crate::type_when_ready(&client, &info.id, &cmd, app_wait), None).await.expect("no deadline").map_err(ext)?;
     }
     let mut out = vec![to_lua(lua, &session_json(&info, host.as_deref()))?];
     if n == 0 {
