@@ -3,15 +3,36 @@
 Swarm has one Lua file for configuration, `init.lua`, and runs Lua scripts
 against your sessions with `swarmctl do`. Both use the `swarm` table.
 
-Status: `swarmctl` loads and checks `init.lua`, runs custom actions and runs
-scripts with event handlers, timers, commands and waits; scripts can drive the
-app (splits, tabs, focus, any of its actions) and hear what happens in it. The app loads `init.lua` when it
-starts and whenever the file (or a Lua file beside it) changes: its key
-bindings, sequences, modes and settings apply in every window, and custom
-actions are in the command palette. "Reload configuration (init.lua)" in the
-palette loads it on demand and reports the result. Linux builds of `swarmctl`
-are made are made without Lua (its C source can't be cross-built with `rust-lld`
-alone); run scripts on the Mac with `--host` to reach a Linux host.
+```lua
+-- ~/.config/swarm/init.lua
+swarm.bind("ctrl+g>n", "tab.new")                       -- a key sequence
+swarm.action{ name = "dev", title = "Start Dev Server", -- in the command palette
+  run = function() swarm.new{ name = "dev", cwd = "~/src/web", run = "npm run dev" } end }
+```
+
+```
+$ swarmctl config check                                  # what it sets up, and any mistakes
+$ swarmctl do dev                                        # run an action
+$ swarmctl do -e 'return #swarm.sessions()'              # or any Lua
+$ swarmctl repl                                          # or try things out live
+```
+
+| To… | See |
+|---|---|
+| bind keys, make modes and your own actions | [Key bindings](#key-bindings), [Custom actions](#custom-actions) |
+| react to what happens in sessions | [Events](#events), [Watching output](#watching-output), [Watching files](#watching-files), [Timers](#timers) |
+| open, split, focus and type into sessions | [Sessions](#sessions), [The app](#the-app), [Layouts](#layouts), [Workspaces](#workspaces) |
+| run commands and tests | [Running commands](#running-commands), [Test results](#test-results), [Development servers](#development-servers) |
+| start coding agents and wait on them | [Coding agents](#coding-agents), [Pipelines](#pipelines), [Coding agents through MCP](#coding-agents-through-mcp) |
+| be told, or tell others | [Notifications and HTTP](#notifications-and-http), [Webhooks](#webhooks), [Asking Claude](#asking-claude) |
+| show things in the app | [Badges](#badges), [Status segments](#status-segments), [Links in output](#links-in-output), [Panels](#panels) |
+| keep a script running | [Services](#services) |
+| stay safe | [Secrets](#secrets), [Command guards](#command-guards), [Project files](#project-files) |
+
+The app loads `init.lua` when it starts and whenever it, or a Lua file beside
+it, changes; "Reload configuration (init.lua)" in the palette does it on
+demand and reports the result. `swarmctl` on Linux hosts is built without Lua:
+run scripts on the Mac, with `--host` to reach a host.
 
 ## The file
 
@@ -83,6 +104,32 @@ binds Esc. `exclusive = true` makes keys it doesn't bind do nothing while it's
 active. `swarm.unbind("resize/left")` blocks the key in the mode, and
 `swarm.unbind{ mode = "resize" }` removes the whole mode.
 
+### The app's actions
+
+| Name | Does |
+|---|---|
+| `tab.new`, `tab.close`, `tab.rename` | a new tab; close or rename this one |
+| `tab.next`, `tab.previous` (`tab.prev`) | the tab beside this one |
+| `tab.goto` | tab number `index`: 1 to 8, or -1 for the last |
+| `pane.split` | split, towards `direction`: `left`, `right`, `up` or `down` |
+| `pane.focus` (`pane.navigate`) | the pane in that `direction` |
+| `pane.next`, `pane.previous` (`pane.prev`) | the next or previous pane |
+| `pane.resize` | move this pane's divider in a `direction` |
+| `pane.zoom` | fill the tab with this pane, and back |
+| `pane.close`, `pane.rename`, `pane.find`, `pane.clear` | close, rename, search or clear this pane |
+| `pane.send_key` | press `key` (`ctrl+c`, `enter`, `alt+b`…) in this pane |
+| `session.new`, `session.switch` (`session.open`) | a new session; the session picker |
+| `host.connect` | Connect to Host |
+| `window.new`, `window.close` | a new window; close this one |
+| `panel.toggle` | show or hide script panels |
+| `font.bigger`, `font.smaller`, `font.reset` | the text size |
+| `settings.open`, `config.reload` | Settings; load `init.lua` again |
+| `client.mode.enter`, `client.mode.exit`, `client.mode.exit_all` | a key mode: `name`, and `once = true` to leave after one key |
+
+`client.tab.…` and `client.window.new` work too. Any other action of the app
+goes by its name in the keyboard shortcuts file, which has a `:`
+(`workspace:toggle_command_palette`).
+
 ## Custom actions
 
 ```lua
@@ -115,7 +162,7 @@ swarmctl: no argument named "bogus"; the action takes file, ratio?
 `args`: a binding's arguments, `name=value` words, or `--args '{"file": "x"}'`
 (`--args @file.json` reads them from a file). From the app, an action acts on
 the focused session. What it returns is printed as JSON (`--json` pretty-prints
-it). `swarm.run(name, args)` runs one action from another or from a
+it). `swarm.run(name, args)` (or `swarm.invoke`) runs one action from another or from a
 script. An action that calls `swarm.on` or sets a timer keeps running like a
 script (see Scripts). `swarmctl do name` runs the action even when a file
 called `name` is in the current folder; write `./name` for the file.
@@ -399,8 +446,8 @@ as `npm run dev` or an agent, never gets the app's setup text).
 
 `swarm.app.perform(name, args)` returns true, or nil and why (no app is
 connected). `args.session` picks the pane (the current session by default).
-`swarm.app.queue` waits until the action that queued it has returned. `swarm.app.actions()` lists the names: every short name
-under Key bindings, `pane.open` (show `session` in a pane: `direction`,
+`swarm.app.queue` waits until the action that queued it has returned. `swarm.app.actions()` lists the names: those under
+[The app's actions](#the-apps-actions), `pane.open` (show `session` in a pane: `direction`,
 `focus`, `beside`), `tab.open`, `pane.zoom`, `config.reload`, and any
 editable binding name with a `:` (`workspace:toggle_command_palette`).
 
@@ -469,8 +516,9 @@ a plain string where noted) and otherwise acts on the current one.
 | `swarm.kill([s])` / `{ signal = "TERM", session }` | signal the session's process (HUP by default) |
 | `swarm.remove([s])` | end and drop the session |
 
-`swarm.version`, `swarm.host` (the `--host`, or nil) and `swarm.config_path`
-are there too.
+`swarm.version`, `swarm.host` (the `--host`, or nil), `swarm.platform` (`macos`
+or `linux`) and `swarm.config_path` are there too. `swarm.quote(text)` quotes
+text for a shell: `swarm.send{ text = "cd " .. swarm.quote(dir), enter = true }`.
 
 ## Badges
 

@@ -24,6 +24,8 @@ export const GET: APIRoute = () =>
 - Remote hosts: uses your ssh config and keys, installs swarmd on the host, reconnects after sleep or network drops.
 - Linux servers can also be set up by hand: static builds of swarmd for x86_64 and aarch64 are at https://swarm-term.com/docs/#server-install; unpack into ~/.local/share/swarm/bin.
 - Command line: swarmctl ls, new, attach, rename, info, dump, kill and rm, locally or with --host <ssh host>. For scripts and agents: swarmctl send, send-key, capture (the screen as text) and wait (exit status), with --json. swarmctl status shows what programs report through the Program Status Protocol (OSC 7501: working, blocked, done, error), bells and notifications; wait --until blocked,done waits for one; swarmctl events streams changes. swarmctl agents install adds hooks so Claude Code and Codex report working, waiting for permission and done. swarmctl ports lists the TCP ports programs in sessions listen on (a dev server), and the app's Go to Anything (⌘P) opens them, forwarding from remote hosts.
+- Lua: ~/.config/swarm/init.lua sets key bindings, key sequences, modes, custom actions, links, status segments, command guards and services; swarmctl do runs scripts that drive sessions and the app, react to events, output, file changes, cron schedules and webhooks, start coding agents in git worktrees and chain them into pipelines, read test results, load secrets from the Keychain or 1Password and draw panels with buttons. swarmctl repl is a live prompt; swarmctl mcp offers the same to coding agents over MCP.
+- Workspaces and tests: swarmctl workspace save and restore keep the open tabs with their folders and running commands; swarmctl test shows the number of failed tests on the tab and --failed runs only those (cargo, pytest, jest, vitest, go).
 - Scrollback: 16 MB per session in memory, optionally more on disk, encrypted.
 - License: the app (a Warp fork) is AGPL-3.0; the daemon crates are MIT or Apache-2.0.
 - Source: ${REPO} (daemon, swarmctl, site) and ${APP_REPO} (the app).
@@ -31,6 +33,7 @@ export const GET: APIRoute = () =>
 ## Docs
 
 - [Install and use Swarm](https://swarm-term.com/docs/): install, sessions and tabs, remote hosts, scrollback, swarmctl, the daemon, troubleshooting.
+- [Lua reference](https://swarm-term.com/docs/lua/): configuration and automation, every function, event and setting.
 - [Changelog](https://swarm-term.com/changelog/): what changed in each version.
 ${GUIDES.map((guide) => `- [${guide.title}](https://swarm-term.com${guide.href}): ${guide.summary}`).join('\n')}
 

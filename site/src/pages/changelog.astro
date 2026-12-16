@@ -4,6 +4,19 @@ import { REPO, REPO_PUBLIC } from '../site';
 
 const releases = [
   {
+    version: '0.1.18',
+    date: '2026-12-16',
+    href: `${REPO}/releases/tag/v0.1.18`,
+    items: [
+      'Lua: ~/.config/swarm/init.lua sets key bindings, key sequences, modes and your own actions, and swarmctl do runs scripts that drive sessions and the app and react to events, output, changed files, schedules and webhooks. swarmctl repl is a live prompt. The whole API is in the new Lua reference in the docs.',
+      'Panels: scripts draw lists with buttons beside your sessions. swarm.agent.board() shows your running coding agents, with Approve and Stop.',
+      'Coding agents: start them in git worktrees, chain them into pipelines, ask Claude about what a session shows (swarmctl ask), and give agents Swarm\'s tools over MCP (swarmctl mcp).',
+      'swarmctl test shows the number of failed tests on the tab and --failed runs only those again (cargo, pytest, jest, vitest, go). swarmctl workspace saves your open tabs with their folders and running commands, and starts them again.',
+      'Secrets from the Keychain or 1Password load when you enter a project\'s folder, command guards ask before a risky command, and notifications can keep quiet hours and sum up what you missed.',
+      'Fixes: a shell you exit leaves the session list right away, and Save Tab as Layout keeps panes that were split downwards.',
+    ],
+  },
+  {
     version: '0.1.17',
     date: '2026-12-07',
     href: `${REPO}/releases/tag/v0.1.17`,
