@@ -59,6 +59,17 @@ brew install --cask arturborycki/swarm/swarm
   in place.
 - **Scrollback:** 16 MB per session in memory, optionally more on disk,
   encrypted with a key only that session holds.
+- **Lua configuration and automation:** `~/.config/swarm/init.lua` defines
+  key bindings, sequences, modes and your own actions; `swarmctl do script.lua`
+  drives sessions and reacts to their events (`swarm.on("exited", …)`) and
+  their output (`swarm.on_output`), starts coding agents in git worktrees and
+  waits on them, sends notifications, and runs as a service the daemon keeps
+  alive. A repository's trusted `.swarm.lua` adds its own actions. Scripts
+  also watch files, run on cron schedules, chain agents into pipelines, guard
+  risky command lines, put links and status segments in the app, and come as
+  packages (`swarmctl pkg`); `swarmctl mcp` gives coding agents the same
+  tools. See
+  [docs/LUA.md](docs/LUA.md).
 - **`swarmctl`:** list, start, attach to, rename, dump and end sessions, on
   this Mac or with `--host`; send keys, capture the screen and wait for
   programs from scripts and agents.

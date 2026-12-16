@@ -335,6 +335,7 @@ tar -xzf swarmd-{VERSION}-linux-x86_64.tar.gz && rm swarmd-{VERSION}-linux-x86_6
           <tr><td><code>swarmctl ports</code></td><td>TCP ports that programs in sessions listen on, such as a development server, with the program and whether it listens on localhost only. <code>-s</code> for one session. In the app, Go to Anything (⌘P) offers to open them, forwarding the port first when the session is on another host.</td></tr>
           <tr><td><code>swarmctl grep 'disk full'</code></td><td>Find text in every session's output, output kept on disk included: the matching lines, newest first, under their session. Ignores case unless the text has a capital letter (<code>-i</code> and <code>-S</code> choose). <code>-s</code> for one session, <code>--max</code> for how many lines per session (up to 1,000). Exits 1 when nothing matches, and 2 when nothing matches and some sessions couldn't be searched (they're named).</td></tr>
           <tr><td><code>swarmctl events</code></td><td>Print changes as they happen: sessions created, exited or renamed, status, bells and notifications. One JSON object per line with <code>--json</code>.</td></tr>
+          <tr><td><code>swarmctl do watch.lua</code></td><td>Run a Lua script that drives sessions and reacts to their events, or a custom action from <code>init.lua</code> (see <a href="#lua">Lua</a>).</td></tr>
         </tbody>
       </table>
       <p>
@@ -345,6 +346,53 @@ tar -xzf swarmd-{VERSION}-linux-x86_64.tar.gz && rm swarmd-{VERSION}-linux-x86_6
       </p>
       <pre class="term"><span class="p">$</span> swarmctl new -d -n tests -- sh -c 'make test'
 <span class="p">$</span> swarmctl wait -s tests || swarmctl capture -s tests</pre>
+
+      <h3 id="lua">Lua: configuration and automation</h3>
+      <p>
+        Swarm reads <code>~/.config/swarm/init.lua</code> (or <code>$XDG_CONFIG_HOME/swarm/init.lua</code>, or the file
+        <code>$SWARM_CONFIG</code> names). It binds keys, groups them into sequences and modes, and defines your own
+        actions. Nothing needs to be in it: start the file when there's something to change.
+      </p>
+      <pre class="term"><span class="d">-- ~/.config/swarm/init.lua</span>
+swarm.action{
+  name  = "dev",
+  title = "Start Dev Server",
+  args  = { dir = "string?" },
+  run   = function(ctx, args)
+    swarm.new{ name = "dev", cwd = args.dir or "~/src/web", run = "npm run dev" }
+  end,
+}
+swarm.bind("shift+cmd+e", "dev")
+swarm.bind("ctrl+x>d", "dev", { dir = "~/src/api" })  <span class="d">-- a sequence</span></pre>
+      <p>
+        The app loads the file when it starts and again whenever it changes: bindings, sequences, modes and settings
+        apply at once, and your actions appear in the command palette. An action can ask a question with{' '}
+        <code>swarm.ui.input</code> or <code>swarm.ui.pick</code>. With <code>swarm.set("resume.trust.claude.dir",
+        "~/code")</code> and friends you decide which coding agents come back in their conversation after a reboot.
+      </p>
+      <p>
+        <code>swarmctl config check</code> loads the file without changing anything, reports what it sets up and every
+        mistake with its file and line, and exits 1 on an error. A bad call is skipped and the rest of the file still
+        loads; <code>require("keys")</code> loads <code>keys.lua</code> from beside it. <code>swarmctl actions</code>
+        lists your actions and <code>swarmctl do dev dir=~/src/api</code> runs one.
+      </p>
+      <p>
+        <code>swarmctl do script.lua</code> runs a script against your sessions. A script that calls{' '}
+        <code>swarm.on</code> keeps running and reacts to what happens:
+      </p>
+      <pre class="term"><span class="d">-- label.lua: name each session after the folder it's in</span>
+swarm.on("cwd", function(ctx, ev)
+  swarm.rename(ev.cwd:match("([^/]+)/?$"))
+end)</pre>
+      <pre class="term"><span class="p">$</span> swarmctl do label.lua --all
+listening: 1 handler, every session; Ctrl-C to stop</pre>
+      <p>
+        By default a script hears only its own session (the one it runs in, or <code>-s</code>'s); <code>--all</code>{' '}
+        hears every session. It stops when a handler calls <code>swarm.stop(code)</code>, when <code>--for 10m</code>{' '}
+        runs out, when its session is removed, or on Ctrl-C. An error in a handler is printed and the script keeps
+        going, unless <code>--fail-fast</code>. The full API is in{' '}
+        <a href="https://github.com/arturborycki/swarm-term/blob/main/docs/LUA.md">docs/LUA.md</a>.
+      </p>
 
       <h3 id="program-status">Program status</h3>
       <p>

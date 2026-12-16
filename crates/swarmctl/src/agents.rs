@@ -91,21 +91,273 @@ pub fn run_hook(agent: &str, arg: Option<&str>) {
     if std::env::var_os("SWARM_SESSION_ID").is_none() {
         return;
     }
-    let report = match agent {
+    let event: Option<Value> = match agent {
         "claude" => {
             let mut input = String::new();
             if std::io::stdin().take(1 << 20).read_to_string(&mut input).is_err() {
                 return;
             }
-            serde_json::from_str(&input).ok().as_ref().and_then(claude_report)
+            serde_json::from_str(&input).ok()
         }
-        "codex" => arg.and_then(|a| serde_json::from_str(a).ok()).as_ref().and_then(codex_report),
+        "codex" => arg.and_then(|a| serde_json::from_str(a).ok()),
         _ => None,
     };
-    let Some(report) = report else { return };
-    if let Ok(mut tty) = std::fs::OpenOptions::new().write(true).open("/dev/tty") {
-        let _ = tty.write_all(report.sequence().as_bytes());
+    let Some(event) = event else { return };
+    // Before the report: whoever waits for "done" reads the reply next.
+    remember_reply(agent, &event);
+    let report = match agent {
+        "claude" => claude_report(&event),
+        _ => codex_report(&event),
+    };
+    if let Some(report) = report {
+        if let Ok(mut tty) = std::fs::OpenOptions::new().write(true).open("/dev/tty") {
+            let _ = tty.write_all(report.sequence().as_bytes());
+        }
     }
+    remember_resume(agent, &event);
+}
+
+/// The agent's last reply, from its turn-ended event: Codex sends it along; Claude
+/// Code's is the last assistant text in its transcript.
+pub fn last_reply(agent: &str, event: &Value) -> Option<String> {
+    match agent {
+        "codex" => event.get("last-assistant-message").and_then(Value::as_str).map(str::to_string),
+        "claude" => {
+            if let Some(m) = event.get("last_assistant_message").and_then(Value::as_str) {
+                return Some(m.to_string());
+            }
+            let path = event.get("transcript_path").and_then(Value::as_str)?;
+            last_text_in_transcript(Path::new(path))
+        }
+        _ => None,
+    }
+}
+
+/// The last assistant text in a Claude Code transcript (JSON lines), reading its end only.
+pub fn last_text_in_transcript(path: &Path) -> Option<String> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let from = len.saturating_sub(1 << 20);
+    f.seek(SeekFrom::Start(from)).ok()?;
+    let mut buf = Vec::new();
+    f.take(1 << 20).read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    for line in text.lines().rev() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        if v.get("type").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let content = v.pointer("/message/content")?;
+        let parts: Vec<&str> = match content {
+            Value::String(s) => vec![s.as_str()],
+            Value::Array(items) => items.iter().filter(|i| i.get("type").and_then(Value::as_str) == Some("text")).filter_map(|i| i.get("text").and_then(Value::as_str)).collect(),
+            _ => vec![],
+        };
+        if !parts.is_empty() {
+            return Some(parts.join("\n"));
+        }
+    }
+    None
+}
+
+/// Saves what scripts read with `swarm.agent.last_reply`: `<runtime dir>/agent-<session>.json`.
+fn remember_reply(agent: &str, event: &Value) {
+    let ended_turn = match agent {
+        "claude" => event.get("hook_event_name").and_then(Value::as_str) == Some("Stop"),
+        "codex" => event.get("type").and_then(Value::as_str) == Some("agent-turn-complete"),
+        _ => false,
+    };
+    if !ended_turn {
+        return;
+    }
+    let Ok(session) = std::env::var("SWARM_SESSION_ID") else { return };
+    let Some(reply) = last_reply(agent, event) else { return };
+    let (conversation, cwd) = resume_info(agent, event).map(|(id, cwd, _)| (Some(id), cwd)).unwrap_or((None, None));
+    let at_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    let info = serde_json::json!({ "agent": agent, "conversation": conversation, "cwd": cwd, "reply": reply, "at_ms": at_ms });
+    let dir = swarm_proto::paths::runtime_dir();
+    let path = dir.join(format!("agent-{session}.json"));
+    let tmp = dir.join(format!(".agent-{session}.json.tmp"));
+    if std::fs::write(&tmp, info.to_string()).is_ok() {
+        let _ = std::fs::rename(tmp, path);
+    }
+}
+
+/// What resuming the agent's conversation after a reboot takes, from its event: the
+/// conversation's id, its folder, and whether the conversation has ended.
+pub fn resume_info(agent: &str, event: &Value) -> Option<(String, Option<String>, bool)> {
+    let s = |k: &str| event.get(k).and_then(Value::as_str).map(str::to_string);
+    match agent {
+        "claude" => {
+            let ended = s("hook_event_name").as_deref() == Some("SessionEnd");
+            Some((s("session_id")?, s("cwd"), ended))
+        }
+        "codex" => Some((s("thread-id").or_else(|| s("thread_id"))?, s("cwd"), false)),
+        _ => None,
+    }
+}
+
+/// Keeps the session's "run again after a reboot" command pointing at the agent's
+/// conversation (see `resume.rs`), and clears it when the conversation ends. A command the
+/// user set is left alone.
+fn remember_resume(agent: &str, event: &Value) {
+    let Some((id, cwd, ended)) = resume_info(agent, event) else { return };
+    let Ok(session) = std::env::var("SWARM_SESSION_ID") else { return };
+    let marker = swarm_proto::paths::runtime_dir().join(format!("resume-{session}"));
+    // `<conversation id>\n<command>` as last stored. Hooks run on every prompt and tool call:
+    // once this conversation's command is stored, nothing more is looked up until it changes.
+    let last = std::fs::read_to_string(&marker).unwrap_or_default();
+    let (last_id, last_wanted) = last.split_once('\n').unwrap_or(("", ""));
+    if !ended && last_id == id {
+        return;
+    }
+    if ended && last_wanted.is_empty() {
+        return;
+    }
+    let wanted = if ended {
+        String::new()
+    } else {
+        let Some(argv) = agent_argv(agent) else { return };
+        let home = std::env::var("HOME").unwrap_or_default();
+        let trust = crate::resume::Trust::from_settings(&resume_settings());
+        crate::resume::command(agent, &argv, &id, cwd.as_deref(), &trust, &home).unwrap_or_default()
+    };
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+    let done = rt.block_on(async {
+        let fut = async {
+            let client = swarm_client::Client::connect_local("swarmctl agent-hook").await?;
+            let list = client.list().await?;
+            let Some(s) = list.iter().find(|s| s.id == session) else { return anyhow::Ok(false) };
+            let by = s.ui.get(META_RESTART_BY).map(String::as_str);
+            let current = s.ui.get(swarm_proto::META_RESTART).map(String::as_str).unwrap_or("");
+            if !current.is_empty() && by != Some(agent) {
+                return Ok(true); // The user's own command.
+            }
+            let mut ui = std::collections::BTreeMap::new();
+            ui.insert(swarm_proto::META_RESTART.to_string(), wanted.clone());
+            ui.insert(META_RESTART_BY.to_string(), if wanted.is_empty() { String::new() } else { agent.to_string() });
+            client.set_meta(&session, swarm_proto::MetaUpdate { name: None, ui }).await?;
+            Ok(true)
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(3), fut).await
+    });
+    if matches!(done, Ok(Ok(true))) {
+        let _ = std::fs::write(&marker, format!("{id}\n{wanted}"));
+    }
+}
+
+/// Session metadata: which agent set the session's restart command.
+pub const META_RESTART_BY: &str = "restart.by";
+
+/// The user's resume settings from init.lua (none without Lua).
+fn resume_settings() -> std::collections::BTreeMap<String, Value> {
+    #[cfg(feature = "lua")]
+    {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return Default::default() };
+        let Ok(lua) = crate::lua::Runtime::new(None, None, None) else { return Default::default() };
+        let cfg = rt.block_on(lua.load_config(&crate::lua::config_path()));
+        return cfg.settings.into_iter().filter(|(k, _)| k.starts_with("resume.")).collect();
+    }
+    #[allow(unreachable_code)]
+    Default::default()
+}
+
+/// The agent's command line: the nearest ancestor of this hook that is the agent, if it runs
+/// straight under a shell.
+fn agent_argv(agent: &str) -> Option<Vec<String>> {
+    let mut pid = std::process::id();
+    for _ in 0..6 {
+        let (ppid, _) = process_info(pid)?;
+        let (grand, argv) = process_info(ppid)?;
+        if crate::resume::program_args(agent, &argv).is_some() {
+            let (_, parent_argv) = process_info(grand)?;
+            let parent = parent_argv.first()?;
+            return crate::resume::is_shell(parent).then_some(argv);
+        }
+        pid = ppid;
+    }
+    None
+}
+
+/// A process's parent and command line.
+fn process_info(pid: u32) -> Option<(u32, Vec<String>)> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let after = stat.rsplit_once(')')?.1;
+        let ppid = after.split_whitespace().nth(1)?.parse().ok()?;
+        let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        // NUL after each argument; an empty argument (`--append-system-prompt ""`) stays.
+        let raw = raw.strip_suffix(&[0]).unwrap_or(&raw);
+        if raw.is_empty() {
+            return None; // A kernel thread, or a process that has exited.
+        }
+        let argv = raw.split(|b| *b == 0).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+        Some((ppid, argv))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Some((macos::parent(pid)?, macos::argv(pid)?))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        // `ps` splits arguments on spaces: good enough for flags and their usual values.
+        let out = std::process::Command::new("ps").args(["-o", "ppid=", "-o", "args=", "-p", &pid.to_string()]).output().ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let line = text.trim();
+        let (ppid, args) = line.split_once(char::is_whitespace)?;
+        Some((ppid.trim().parse().ok()?, args.split_whitespace().map(str::to_string).collect()))
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    /// The parent of `pid`, from the kernel's BSD info.
+    pub fn parent(pid: u32) -> Option<u32> {
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        let n = unsafe {
+            libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDTBSDINFO, 0, &mut info as *mut _ as *mut libc::c_void, size)
+        };
+        (n == size).then_some(info.pbi_ppid)
+    }
+
+    /// `pid`'s arguments as the kernel holds them (`KERN_PROCARGS2`), each one whole: unlike
+    /// `ps`, a value with spaces stays one argument.
+    pub fn argv(pid: u32) -> Option<Vec<String>> {
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
+        let mut size: libc::size_t = 0;
+        let r = unsafe { libc::sysctl(mib.as_mut_ptr(), 3, std::ptr::null_mut(), &mut size, std::ptr::null_mut(), 0) };
+        if r != 0 || size < 4 {
+            return None;
+        }
+        let mut buf = vec![0u8; size];
+        let r = unsafe {
+            libc::sysctl(mib.as_mut_ptr(), 3, buf.as_mut_ptr() as *mut libc::c_void, &mut size, std::ptr::null_mut(), 0)
+        };
+        if r != 0 {
+            return None;
+        }
+        buf.truncate(size);
+        super::parse_procargs2(&buf)
+    }
+}
+
+/// The arguments in a `KERN_PROCARGS2` buffer: `argc`, the executable's path, padding, then
+/// `argc` NUL-terminated arguments.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn parse_procargs2(buf: &[u8]) -> Option<Vec<String>> {
+    let argc = i32::from_ne_bytes(buf.get(..4)?.try_into().ok()?);
+    if argc <= 0 {
+        return None;
+    }
+    let rest = &buf[4..];
+    let path_end = rest.iter().position(|b| *b == 0)?;
+    let args_start = path_end + rest[path_end..].iter().position(|b| *b != 0)?;
+    let argv: Vec<String> =
+        rest[args_start..].split(|b| *b == 0).take(argc as usize).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+    (argv.len() == argc as usize).then_some(argv)
 }
 
 /// Where each agent keeps its configuration.

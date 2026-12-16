@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use swarm_proto::{
-    paths, read_frame, write_frame, AttachMode, ClientMsg, CreateOpts, MetaUpdate, Request, Response, ServerMsg,
+    paths, read_frame, AppMsg, write_frame, AttachMode, ClientMsg, CreateOpts, MetaUpdate, Request, Response, ServerMsg,
     ListeningPort, ProgramStatus, SessionEvent, SessionId, SessionInfo, Size, StreamId, PROTOCOL_VERSION,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -78,9 +78,11 @@ struct Shared {
     streams: Mutex<HashMap<StreamId, StreamTx>>,
     events: broadcast::Sender<SessionEvent>,
     status_events: broadcast::Sender<(SessionId, ProgramStatus)>,
+    app_msgs: broadcast::Sender<AppMsg>,
     next_id: AtomicU64,
     subscribed: tokio::sync::Mutex<bool>,
     status_subscribed: tokio::sync::Mutex<bool>,
+    app_subscribed: tokio::sync::Mutex<(bool, bool)>,
     /// Set by [`Client::close`]: the connection is being dropped.
     closed: watch::Sender<bool>,
 }
@@ -196,9 +198,11 @@ impl Client {
             streams: Mutex::new(HashMap::new()),
             events,
             status_events: broadcast::channel(1024).0,
+            app_msgs: broadcast::channel(1024).0,
             next_id: AtomicU64::new(1),
             subscribed: tokio::sync::Mutex::new(false),
             status_subscribed: tokio::sync::Mutex::new(false),
+            app_subscribed: tokio::sync::Mutex::new((false, false)),
             closed: watch::channel(false).0,
         });
 
@@ -260,6 +264,9 @@ impl Client {
                     }
                     ServerMsg::Status { id, status } => {
                         let _ = s.status_events.send((id, status.cleaned()));
+                    }
+                    ServerMsg::App(msg) => {
+                        let _ = s.app_msgs.send(msg);
                     }
                     ServerMsg::Welcome { .. } => {}
                 }
@@ -454,6 +461,30 @@ impl Client {
             *subscribed = true;
         }
         Ok(rx)
+    }
+
+    /// Messages between scripts and apps from now on: actions for an app to
+    /// perform (`actions`) and what apps report happened (`events`). A daemon
+    /// from before these messages refuses the request.
+    pub async fn subscribe_app(&self, actions: bool, events: bool) -> Result<broadcast::Receiver<AppMsg>> {
+        let rx = self.shared.app_msgs.subscribe();
+        let mut have = self.shared.app_subscribed.lock().await;
+        let want = (actions && !have.0, events && !have.1);
+        if want.0 || want.1 {
+            self.request(Request::SubscribeApp { actions: want.0, events: want.1 }).await?;
+            have.0 |= actions;
+            have.1 |= events;
+        }
+        Ok(rx)
+    }
+
+    /// Passes `msg` to the apps (an action) or the scripts (an event) that
+    /// listen. Returns how many connections it reached.
+    pub async fn send_app(&self, msg: AppMsg) -> Result<u32> {
+        match self.request(Request::App(msg)).await? {
+            Response::Delivered(n) => Ok(n),
+            other => bail!("unexpected {other:?}"),
+        }
     }
 
     pub async fn attach(&self, id: &str, mode: AttachMode, size: Option<Size>, readonly: bool) -> Result<Attachment> {

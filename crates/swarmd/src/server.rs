@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use swarm_proto::{
-    read_frame, write_frame, ClientDesc, ClientMsg, Request, Response, ServerMsg, SessionEvent, ShimInput, ShimMsg, StreamId,
+    read_frame, write_frame, AppMsg, AppMsgKind, ClientDesc, ClientMsg, Request, Response, ServerMsg, SessionEvent, ShimInput, ShimMsg, StreamId,
     PROTOCOL_VERSION,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -23,6 +23,37 @@ pub struct Server {
     pub registry: Arc<Registry>,
     pub shutdown: Arc<Notify>,
     pub shares: Arc<crate::share::Shares>,
+    pub app: AppBus,
+}
+
+/// Messages between scripts and apps ([`swarm_proto::AppMsg`]): actions go to
+/// the apps, events to the scripts that listen.
+pub struct AppBus {
+    actions: broadcast::Sender<AppMsg>,
+    events: broadcast::Sender<AppMsg>,
+}
+
+impl AppBus {
+    pub fn new() -> AppBus {
+        AppBus { actions: broadcast::channel(256).0, events: broadcast::channel(1024).0 }
+    }
+
+    fn send(&self, msg: AppMsg) -> anyhow::Result<u32> {
+        if msg.args.len() > swarm_proto::MAX_APP_ARGS {
+            anyhow::bail!("the arguments are too long ({} bytes; at most {})", msg.args.len(), swarm_proto::MAX_APP_ARGS);
+        }
+        let bus = match msg.kind {
+            AppMsgKind::Action => &self.actions,
+            AppMsgKind::Event => &self.events,
+        };
+        Ok(bus.send(msg).map(|n| n as u32).unwrap_or(0))
+    }
+}
+
+impl Default for AppBus {
+    fn default() -> Self {
+        AppBus::new()
+    }
 }
 
 impl Server {
@@ -106,6 +137,7 @@ impl Server {
         let in_flight = Arc::new(tokio::sync::Semaphore::new(MAX_REQUESTS_IN_FLIGHT));
         let mut subscribed = false;
         let mut status_subscribed = false;
+        let mut app_subscribed = (false, false);
 
         while let Ok(Some(body)) = swarm_proto::read_frame_body(&mut rd).await {
             let msg = match swarm_proto::frame::decode::<ClientMsg>(&body) {
@@ -185,6 +217,35 @@ impl Server {
                             }
                         }
                     }));
+                }
+                ClientMsg::Request { id, req: Request::SubscribeApp { actions, events } } => {
+                    let _ = out_tx.send(ServerMsg::Response { id, result: Ok(Response::Ok) }).await;
+                    for (want, have, bus) in [
+                        (actions, &mut app_subscribed.0, &self.app.actions),
+                        (events, &mut app_subscribed.1, &self.app.events),
+                    ] {
+                        if !want || *have {
+                            continue;
+                        }
+                        *have = true;
+                        let mut rx = bus.subscribe();
+                        let out = out_tx.clone();
+                        tasks.push(tokio::spawn(async move {
+                            loop {
+                                match rx.recv().await {
+                                    Ok(msg) => {
+                                        if out.send(ServerMsg::App(msg)).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                                        tracing::warn!("app subscriber lagged by {n}");
+                                    }
+                                    Err(broadcast::error::RecvError::Closed) => break,
+                                }
+                            }
+                        }));
+                    }
                 }
                 ClientMsg::Request { id, req: Request::Subscribe } if subscribed => {
                     // One subscription per connection is enough.
@@ -294,7 +355,8 @@ impl Server {
                 Response::Ok
             }
             Request::Shares => Response::Shares(self.shares.list()),
-            Request::Attach { .. } | Request::Subscribe | Request::SubscribeStatus => {
+            Request::App(msg) => Response::Delivered(self.app.send(msg)?),
+            Request::Attach { .. } | Request::Subscribe | Request::SubscribeStatus | Request::SubscribeApp { .. } => {
                 unreachable!("handled by the connection loop")
             }
         })

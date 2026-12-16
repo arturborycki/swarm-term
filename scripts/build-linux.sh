@@ -21,7 +21,12 @@ build() {
     export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
     for arch in aarch64 x86_64; do
         CARGO_TARGET_DIR="$HOME/swarm-target-linux" \
-            cargo build -q --release --target "$arch-unknown-linux-musl" -p swarmd -p swarm-shim -p swarmctl
+            cargo build -q --release --target "$arch-unknown-linux-musl" -p swarmd -p swarm-shim
+        # swarmctl's Lua (`swarmctl do`, `swarmctl config`) is C, which rust-lld alone
+        # can't build for both CPUs: Linux swarmctl goes without it. Lua scripts run on
+        # the Mac and reach hosts with --host.
+        CARGO_TARGET_DIR="$HOME/swarm-target-linux" \
+            cargo build -q --release --target "$arch-unknown-linux-musl" -p swarmctl --no-default-features
         out="$1/target/linux/linux-$arch"
         mkdir -p "$out"
         for bin in swarmd swarm-shim swarmctl; do

@@ -69,7 +69,7 @@ fn claude_install_keeps_settings_and_order_and_is_idempotent() {
     assert_eq!(stop[0]["hooks"][0]["command"], "say done");
     assert_eq!(stop[1]["hooks"][0]["command"], format!("{EXE} agent-hook claude"));
     assert_eq!(settings["hooks"]["PostToolUse"][0]["matcher"], "*");
-    assert_eq!(std::fs::read_to_string(home.join(".claude/settings.json.swarm-backup")).unwrap().contains("swarmctl"), true);
+    assert!(std::fs::read_to_string(home.join(".claude/settings.json.swarm-backup")).unwrap().contains("swarmctl"));
     assert_eq!(status(&p).unwrap()[0].1, "reports to Swarm");
 
     uninstall(&p).unwrap();
@@ -146,4 +146,29 @@ fn install_keeps_the_mode_and_the_symlink() {
     assert!(std::fs::read_to_string(&real).unwrap().contains("agent-hook"), "the file it points to is updated");
     assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o600);
     let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn events_say_which_conversation_to_resume() {
+    let e = serde_json::json!({"hook_event_name": "UserPromptSubmit", "session_id": "abc", "cwd": "/w"});
+    assert_eq!(resume_info("claude", &e), Some(("abc".into(), Some("/w".into()), false)));
+    let e = serde_json::json!({"hook_event_name": "SessionEnd", "session_id": "abc"});
+    assert_eq!(resume_info("claude", &e).map(|r| r.2), Some(true));
+    let e = serde_json::json!({"type": "agent-turn-complete", "thread-id": "t1"});
+    assert_eq!(resume_info("codex", &e).map(|r| r.0), Some("t1".into()));
+    assert_eq!(resume_info("codex", &serde_json::json!({"type": "agent-turn-complete"})), None);
+}
+
+#[test]
+fn kernel_argument_lists_keep_each_argument_whole() {
+    // argc, the executable's path, padding, then the arguments, then the environment.
+    let mut buf = 3i32.to_ne_bytes().to_vec();
+    buf.extend_from_slice(b"/usr/local/bin/claude\0\0\0\0");
+    buf.extend_from_slice(b"claude\0--append-system-prompt\0be brief\0HOME=/h\0");
+    assert_eq!(parse_procargs2(&buf).unwrap(), ["claude", "--append-system-prompt", "be brief"]);
+    let mut empty = 2i32.to_ne_bytes().to_vec();
+    empty.extend_from_slice(b"/bin/x\0x\0\0");
+    assert_eq!(parse_procargs2(&empty).unwrap(), ["x", ""], "an empty argument stays");
+    assert_eq!(parse_procargs2(&[1, 0]), None);
+    assert_eq!(parse_procargs2(&0i32.to_ne_bytes()), None);
 }
