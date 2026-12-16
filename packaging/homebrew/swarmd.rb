@@ -5,8 +5,8 @@
 class Swarmd < Formula
   desc "Daemon and CLI for persistent terminal sessions, locally and over SSH"
   homepage "https://swarm-term.com/"
-  url "https://github.com/arturborycki/swarm-term/archive/refs/tags/v0.1.17.tar.gz"
-  sha256 "06527a1e620daf3adc9a58d5669b405d021703e2ce7dd54c59295777b459d941"
+  url "https://github.com/arturborycki/swarm-term/archive/refs/tags/v0.1.18.tar.gz"
+  sha256 "0d66bc26b4120ae286c41686612954427219682ee404d81a8e0af37e613b7e28"
   license any_of: ["MIT", "Apache-2.0"]
   head "https://github.com/arturborycki/swarm-term.git", branch: "main"
 
