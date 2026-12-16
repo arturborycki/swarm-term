@@ -33,6 +33,7 @@ pub const KINDS: &[&str] = &[
     "ports",
     "focus",
     "keymap",
+    "panel",
     "app",
 ];
 

@@ -335,6 +335,10 @@ tar -xzf swarmd-{VERSION}-linux-x86_64.tar.gz && rm swarmd-{VERSION}-linux-x86_6
           <tr><td><code>swarmctl ports</code></td><td>TCP ports that programs in sessions listen on, such as a development server, with the program and whether it listens on localhost only. <code>-s</code> for one session. In the app, Go to Anything (⌘P) offers to open them, forwarding the port first when the session is on another host.</td></tr>
           <tr><td><code>swarmctl grep 'disk full'</code></td><td>Find text in every session's output, output kept on disk included: the matching lines, newest first, under their session. Ignores case unless the text has a capital letter (<code>-i</code> and <code>-S</code> choose). <code>-s</code> for one session, <code>--max</code> for how many lines per session (up to 1,000). Exits 1 when nothing matches, and 2 when nothing matches and some sessions couldn't be searched (they're named).</td></tr>
           <tr><td><code>swarmctl events</code></td><td>Print changes as they happen: sessions created, exited or renamed, status, bells and notifications. One JSON object per line with <code>--json</code>.</td></tr>
+          <tr><td><code>swarmctl test cargo test</code></td><td>Run tests (cargo, pytest, jest, vitest, go), show the number of failures on the tab and list them; <code>swarmctl test --failed</code> runs only those again.</td></tr>
+          <tr><td><code>swarmctl workspace save api</code></td><td>Keep the app's open tabs with their panes, folders and running commands; <code>workspace restore api</code> starts them again.</td></tr>
+          <tr><td><code>swarmctl ports --free 3000</code></td><td>Stop the program of yours that holds a port.</td></tr>
+          <tr><td><code>swarmctl ask why did this fail</code></td><td>Ask Claude about this session's output. Uses Claude Code, and sends it that text.</td></tr>
           <tr><td><code>swarmctl do watch.lua</code></td><td>Run a Lua script that drives sessions and reacts to their events, or a custom action from <code>init.lua</code> (see <a href="#lua">Lua</a>).</td></tr>
         </tbody>
       </table>
@@ -354,16 +358,16 @@ tar -xzf swarmd-{VERSION}-linux-x86_64.tar.gz && rm swarmd-{VERSION}-linux-x86_6
         actions. Nothing needs to be in it: start the file when there's something to change.
       </p>
       <pre class="term"><span class="d">-- ~/.config/swarm/init.lua</span>
-swarm.action{
+swarm.action{'{'}
   name  = "dev",
   title = "Start Dev Server",
-  args  = { dir = "string?" },
+  args  = {'{'} dir = "string?" {'}'},
   run   = function(ctx, args)
-    swarm.new{ name = "dev", cwd = args.dir or "~/src/web", run = "npm run dev" }
+    swarm.new{'{'} name = "dev", cwd = args.dir or "~/src/web", run = "npm run dev" {'}'}
   end,
-}
+{'}'}
 swarm.bind("shift+cmd+e", "dev")
-swarm.bind("ctrl+x>d", "dev", { dir = "~/src/api" })  <span class="d">-- a sequence</span></pre>
+swarm.bind("ctrl+x>d", "dev", {'{'} dir = "~/src/api" {'}'})  <span class="d">-- a sequence</span></pre>
       <p>
         The app loads the file when it starts and again whenever it changes: bindings, sequences, modes and settings
         apply at once, and your actions appear in the command palette. An action can ask a question with{' '}
@@ -390,7 +394,21 @@ listening: 1 handler, every session; Ctrl-C to stop</pre>
         By default a script hears only its own session (the one it runs in, or <code>-s</code>'s); <code>--all</code>{' '}
         hears every session. It stops when a handler calls <code>swarm.stop(code)</code>, when <code>--for 10m</code>{' '}
         runs out, when its session is removed, or on Ctrl-C. An error in a handler is printed and the script keeps
-        going, unless <code>--fail-fast</code>. The full API is in{' '}
+        going, unless <code>--fail-fast</code>.
+      </p>
+      <p>
+        Scripts can also take webhooks from GitHub or CI (<code>swarm.serve</code>), read test results
+        (<code>swarm.tests</code>), ask Claude about what a session shows (<code>swarm.ask</code>) and draw panels with
+        buttons beside your sessions (<code>swarm.panel</code>). <code>swarm.agent.board()</code> is one such panel:
+        your running coding agents, with Approve and Stop. <code>swarmctl repl</code> is a live prompt for trying
+        things out.
+      </p>
+      <p>
+        <code>swarm.secrets</code> names environment variables for a project's folder that come from the Keychain or
+        1Password; with <code>eval "$(swarmctl secrets init zsh)"</code> in your shell's setup they're there when you
+        enter the folder and gone when you leave, without showing up in scrollback or history.
+        <code>swarm.set("notify.quiet", "22:00-08:00")</code> sets quiet hours, and <code>notify.digest</code> sums up
+        what finished while you were away. The full API is in{' '}
         <a href="https://github.com/arturborycki/swarm-term/blob/main/docs/LUA.md">docs/LUA.md</a>.
       </p>
 

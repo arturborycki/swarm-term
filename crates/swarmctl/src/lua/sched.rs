@@ -22,7 +22,7 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use super::events::{Item, MAX_PENDING};
-use super::{ctx_table, event_table, exec, report, until_next, Queued, Runtime, Shared, State};
+use super::{ctx_table, event_table, exec, more, report, serve, until_next, Queued, Runtime, Shared, State};
 use crate::watch::Event;
 
 /// Events kept once the script itself has returned, for handlers that wait.
@@ -74,6 +74,7 @@ enum Call {
     Event { seq: u64, ev: Rc<Event>, trigger: Option<u64> },
     Timer { id: u64, repeats: bool },
     Output { data: Vec<u8>, exec: Rc<exec::Exec> },
+    Request { req: serve::Request, reply: tokio::sync::oneshot::Sender<serve::Reply> },
 }
 
 /// A function to call once it, and the baton, are free.
@@ -452,6 +453,12 @@ impl Runtime {
                     None => e.delivered(),
                 }
             }
+            Item::Request { server, req, reply } => {
+                if let Some((f, _)) = s.listeners.get(&server) {
+                    let f = f.clone();
+                    s.sched.push(f, Call::Request { req, reply });
+                }
+            }
             Item::Lost(why) => {
                 s.lost = Some(why);
                 for t in &s.sched.live {
@@ -567,7 +574,7 @@ impl Runtime {
         let (timer, output) = match &call {
             Call::Timer { id, .. } => (Some(*id), None),
             Call::Output { exec, .. } => (None, Some(exec.clone())),
-            Call::Event { .. } => (None, None),
+            Call::Event { .. } | Call::Request { .. } => (None, None),
         };
         let (lua, st) = (self.lua.clone(), self.state.clone());
         let fut: Running = Box::pin(async move {
@@ -579,6 +586,20 @@ impl Runtime {
                 }
                 Call::Timer { .. } => f.call_async::<()>(ctx_table(&lua, &st, "timer", None)?).await,
                 Call::Output { data, .. } => f.call_async::<()>(lua.create_string(&data)?).await,
+                Call::Request { req, reply } => {
+                    let table = more::request_table(&lua, &req)?;
+                    let out = match f.call_async::<mlua::Value>(table).await {
+                        Ok(v) => more::reply_of(&lua, v),
+                        Err(e) => Err(e),
+                    };
+                    let (answer, out) = match out {
+                        Ok(r) => (r, Ok(())),
+                        // The caller learns that it failed, not how.
+                        Err(e) => (serve::Reply::text(500, "the script failed"), Err(e)),
+                    };
+                    let _ = reply.send(answer);
+                    out
+                }
             }
         });
         self.started.borrow_mut().push(Started { task, job, timer, output, fut });

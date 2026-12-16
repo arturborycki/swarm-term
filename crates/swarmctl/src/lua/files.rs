@@ -110,14 +110,20 @@ pub fn start(mut spec: Spec, tx: Tx) -> Result<notify::RecommendedWatcher, Strin
                 }
             };
             take(first);
-            let until = std::time::Instant::now() + debounce;
+            // Until it's been quiet for `debounce`: a burst can be reported in parts.
+            // Changes that never pause still get a call now and then.
+            let latest = std::time::Instant::now() + debounce * 10;
+            let mut until = std::time::Instant::now() + debounce;
             loop {
-                let left = until.saturating_duration_since(std::time::Instant::now());
+                let left = until.min(latest).saturating_duration_since(std::time::Instant::now());
                 if left.is_zero() {
                     break;
                 }
                 match raw_rx.recv_timeout(left) {
-                    Ok(p) => take(p),
+                    Ok(p) => {
+                        take(p);
+                        until = std::time::Instant::now() + debounce;
+                    }
                     Err(mpsc::RecvTimeoutError::Timeout) => break,
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 }

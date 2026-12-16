@@ -12,8 +12,12 @@ mod files;
 pub mod guards;
 pub mod packages;
 pub mod keyspec;
+pub mod more;
 pub mod project;
+pub mod repl;
 mod sched;
+pub mod secrets;
+mod serve;
 mod sessions;
 pub mod triggers;
 pub mod ui;
@@ -34,6 +38,7 @@ use tokio::time::Instant;
 
 use crate::watch;
 use config::{Action, Config};
+pub use exec::shell_quote;
 pub(crate) use sched::idle_until;
 use sched::{Next, Sched};
 
@@ -146,6 +151,8 @@ pub(crate) struct State {
     trigger_fns: HashMap<u64, (Function, bool)>,
     /// `swarm.watch_files` watchers, by the id their events carry.
     file_watches: HashMap<u64, notify::RecommendedWatcher>,
+    /// `swarm.serve` servers: who answers, and the task that listens.
+    listeners: HashMap<u64, (Function, tokio::task::AbortHandle)>,
     /// `swarm.guard` rules, for `swarmctl guard check`.
     guards: Vec<guards::Guard>,
     next_trigger: u64,
@@ -338,6 +345,7 @@ impl Runtime {
             triggers: Arc::new(std::sync::Mutex::new(Vec::new())),
             trigger_fns: HashMap::new(),
             file_watches: HashMap::new(),
+            listeners: HashMap::new(),
             guards: Vec::new(),
             next_trigger: 1,
             watch_add: None,
@@ -542,7 +550,7 @@ impl Runtime {
     /// Whether the script asked to hear events or set timers, so it keeps running.
     pub fn has_work(&self) -> bool {
         let st = self.state.borrow();
-        st.stop.is_none() && (self.busy() || !st.handlers.is_empty() || !st.timers.is_empty() || !st.trigger_fns.is_empty())
+        st.stop.is_none() && (self.busy() || !st.handlers.is_empty() || !st.timers.is_empty() || !st.trigger_fns.is_empty() || !st.listeners.is_empty())
     }
 
     pub fn stopped(&self) -> Option<i32> {
@@ -570,7 +578,7 @@ impl Runtime {
         {
             let (n, timers) = {
                 let st = self.state.borrow();
-                (st.handlers.len() + st.trigger_fns.len(), st.timers.len())
+                (st.handlers.len() + st.trigger_fns.len() + st.listeners.len(), st.timers.len())
             };
             let what = match &primary {
                 Some(id) => {
@@ -599,6 +607,7 @@ impl Runtime {
         swarm.set("config_path", config_path().display().to_string())?;
         swarm.set("host", self.state.borrow().conn.host.clone())?;
         swarm.set("args", lua.create_table()?)?;
+        swarm.set("platform", std::env::consts::OS)?;
         swarm.set("app_id", self.state.borrow().app_id.clone())?;
 
         // ---- Configuration (init.lua only) ----
@@ -1349,7 +1358,9 @@ impl Runtime {
 
         lua.globals().set("swarm", swarm)?;
         lua.load(PRELUDE).set_name("=swarm").call::<()>(raw.clone())?;
-        lua.load(extras::PRELUDE).set_name("=swarm").call::<()>(raw)?;
+        lua.load(extras::PRELUDE).set_name("=swarm").call::<()>(raw.clone())?;
+        more::install(lua, &raw, &self.state)?;
+        lua.load(more::PRELUDE).set_name("=swarm").call::<()>(raw)?;
         Ok(())
     }
 }
@@ -1760,6 +1771,7 @@ async fn app_call(lua: &Lua, st: &Shared, name: String, args: Value, queue: bool
             Some(swarm_client::resolve(&list, &q).map_err(|e| rt_err(format!("swarm.app {name}: {e}")))?.id.clone())
         }
         Some(serde_json::Value::Object(o)) => o.get("id").and_then(|v| v.as_str()).map(str::to_string),
+        Some(serde_json::Value::Bool(false)) => None,
         Some(_) => return Err(rt_err(format!("swarm.app {name}: session must be a session id or name"))),
         None => st.borrow().here(),
     };

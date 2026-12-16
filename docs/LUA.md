@@ -10,7 +10,7 @@ starts and whenever the file (or a Lua file beside it) changes: its key
 bindings, sequences, modes and settings apply in every window, and custom
 actions are in the command palette. "Reload configuration (init.lua)" in the
 palette loads it on demand and reports the result. Linux builds of `swarmctl`
-are made without Lua (its C source can't be cross-built with `rust-lld`
+are made are made without Lua (its C source can't be cross-built with `rust-lld`
 alone); run scripts on the Mac with `--host` to reach a Linux host.
 
 ## The file
@@ -161,6 +161,12 @@ warnings, so one file works with older and newer versions.
 | `notify.via` | `"desktop"`, `"ntfy"`, `"webhook"`, or a list: where `swarm.notify` goes by default |
 | `notify.ntfy.topic`, `notify.ntfy.server`, `notify.ntfy.token` | the ntfy topic, server (`https://ntfy.sh` by default) and access token |
 | `notify.webhook.url` | where `swarm.notify` posts its JSON |
+| `notify.quiet` | quiet hours, such as `"22:00-08:00"`: desktop and ntfy notifications wait |
+| `notify.unfocused` | `true`: none about a session that is on screen in front of you |
+| `notify.digest` | `true`: while you're in another app, only what needs you; one summary of the rest when you're back |
+| `notify.long_command` | seconds: the app notifies you when a command that took longer ends out of sight (`false`: never) |
+| `ask.model` | the model `swarm.ask` uses |
+| `ask.command` | a command (a list of words) that answers `swarm.ask` instead of Claude Code |
 
 ## Resume rules
 
@@ -246,7 +252,8 @@ handler act on the event's session by default. `ev` has `type`, `session_id`,
 | `ports` | `terminal.ports_changed` | `ports`: what the session's programs listen on (checked every 3 s while a script listens) |
 | `focus` | `focus_changed` | `title`, `app`: a pane of the session got the focus in the app |
 | `keymap` | `config_reloaded` | `bindings`, `problems`: the app loaded init.lua |
-| `app` | | `name`, and what the app sent: other app events |
+| `panel` | | `panel`, `item`, `button`: a click in a script's panel (below) |
+| `app` | | `name`, and what the app sent: other app events (`started`: an app connected) |
 | `agent` | `agent_status` | `agent` (`claude`, `codex`), `state` (`working`, `waiting`, `done`, `error`, `idle`), `kind`, `msg`: a coding agent's state changed |
 | `output` | `output_matched` | `line`, `match`, `groups`, `named`, `trigger`: an output trigger matched (below) |
 | `*` | | every event |
@@ -315,7 +322,7 @@ end)
 match change: once per batch, so saving ten files is one call. `ev.files`
 lists them relative to the folder, `ev.paths` in full. Globs are relative to
 `opts.cwd`, else the session's folder, else the current one. `opts`:
-`debounce` (seconds to gather a batch, 0.2 by default), `ignore` (globs;
+`debounce` (seconds without a change that end a batch, 0.2 by default), `ignore` (globs;
 `.git`, `target`, `node_modules` and `*.swp` by default, `false` for none),
 `once`. It returns an id for `swarm.off(id)`.
 
@@ -577,11 +584,215 @@ Center on macOS, `notify-send` on Linux), `ntfy` (`topic`, `server`,
 `session` and `host` as JSON). It returns `true` (and what failed, if some
 did), or nil and why when nothing got through.
 
+When the app runs it shows the desktop ones itself, so a click opens the
+session. `notify.quiet`, `notify.unfocused` and `notify.digest` (see Settings)
+hold some back; the app's own notifications follow them too. What was held is
+summed up in one notification when you're back or quiet hours end.
+`urgent = true` gets through whatever the settings say. Quiet hours don't
+apply to webhooks.
+
 `swarm.http{ url, method, headers, body | json, timeout, follow }` makes an
 HTTP(S) request with curl and returns `status`, `ok`, `body`, and `json` when
 the answer is JSON; nil and why when there was no answer. `json` sends a
 table as JSON; the method is POST when there is a body, GET otherwise.
 `timeout` is 30 s by default.
+
+## Webhooks
+
+`swarm.serve` listens for HTTP requests and gives each to a function, so CI,
+GitHub or a script on another machine can call in:
+
+```lua
+-- ~/.config/swarm/scripts/ci.lua, run with swarmctl service start ci …
+swarm.serve({ port = 8787, path = "/github", github_secret = assert(swarm.secret("keychain:swarm-github")) }, function(req)
+  local run = req.json and req.json.workflow_run
+  if req.event ~= "workflow_run" or run.status ~= "completed" then return end
+  local ok = run.conclusion == "success"
+  swarm.badge{ session = "api", text = ok and "CI passed" or "CI failed", color = ok and "green" or "red" }
+  if not ok then
+    swarm.new{ name = "CI log", cwd = "~/src/api", run = "gh run view " .. math.tointeger(run.id) .. " --log-failed" }
+    swarm.notify{ title = "CI failed", body = run.head_commit.message, session = "api" }
+  end
+end)
+```
+
+`swarm.serve(opts, fn)`: `port` (0 picks a free one), `host` (`127.0.0.1` by
+default), `path` (only that one), `max_body` (1 MB), and what a request must
+prove itself with: `token` (sent as `Authorization: Bearer …`,
+`X-Swarm-Token` or `X-Gitlab-Token`) or `github_secret` (GitHub's signature is
+checked). One of the two is required, on this machine too: any web page you
+open can send requests to `127.0.0.1`. A request without it gets 401 and never
+reaches the function.
+
+`req` has `method`, `path`, `query`, `headers` (names in lowercase), `body`,
+`json` when the body is JSON, and `event` (GitHub's or GitLab's). What the
+function returns is the answer: nothing (204), text, or `{ status, body | json,
+headers }`. It returns `{ id, port, url, stop() }`.
+
+GitHub has to reach your Mac: `gh webhook forward --repo me/api
+--events workflow_run --url http://127.0.0.1:8787/github --secret …` does that
+without opening a port (so does a tunnel). Listening on another `host` sends
+requests, tokens included, unencrypted.
+
+## Test results
+
+```
+$ swarmctl test cargo test          # runs it, counts, shows "2 failed" on the tab
+2 failed, 40 passed
+  src/parser.rs:88: parser::nested — assertion `left == right` failed
+  src/lexer.rs:12: lexer::utf8 — called `Option::unwrap()` on a `None` value
+$ swarmctl test --failed            # only those two
+```
+
+It understands cargo (nextest too), pytest, jest, vitest and go test, ends with
+the command's own status, and remembers the last run per folder: without a
+command it runs that one again. Each failure starts with `file:line`, which
+the app turns into a link.
+
+| Call | Does |
+|---|---|
+| `swarm.tests.run(cmd, { cwd, session, env, timeout, format, badge })` | run a command in the session's folder and read its results; the count goes on the session's tab unless `badge = false`. nil and why when there are none in the output. |
+| `swarm.tests.parse(text[, format])` | results from text you have |
+| `swarm.tests.rerun(results[, cmd])` | the command that runs only the failed ones again, or nil |
+
+Results have `ok`, `passed`, `failed`, `skipped`, `summary`, `format`, `list`
+(a line per failure) and `failures` (`name`, `file`, `line`, `message`; a build
+that failed is one called `build`); from `run` also `cmd`, `code` and `output`.
+
+```lua
+swarm.watch_files({ "src/**/*.rs" }, function()
+  local r = swarm.tests.run("cargo test")
+  if r and not r.ok then swarm.notify{ title = r.summary, body = r.list[1] } end
+end)
+```
+
+## Workspaces
+
+A workspace is a snapshot of the tabs open in the app: their panes, folders
+and the commands running in them.
+
+```
+$ swarmctl workspace save api
+saved api: 5 sessions in 3 tabs
+$ swarmctl workspace restore api        # new sessions, the same commands (--no-run leaves them out)
+$ swarmctl workspace ls
+```
+
+In Lua: `swarm.workspace.save(name)`, `.restore(name[, { run = false }])` (the
+sessions), `.list()`, `.get(name)` and `.remove(name)`. A coding agent that
+Swarm can resume comes back in its conversation. On another host only commands
+set to run again after a reboot are known. Panes come back each split off the
+one before, so a complicated arrangement may look different. Saved command
+lines can have tokens in them: the files (in Swarm's state folder) are readable
+by you only.
+
+`swarm.app.tabs()` is what `save` uses: the app's windows, front one first,
+each with `tabs`, each with `panes` (`session`, `host`, `name`, `split`).
+
+## Secrets
+
+Environment variables for a project, read from the Keychain or 1Password when
+a shell enters its folder and dropped when it leaves:
+
+```lua
+-- init.lua
+swarm.secrets{ dir = "~/src/api", env = {
+  DATABASE_URL = "keychain:api-db",                -- or keychain:NAME/ACCOUNT
+  STRIPE_KEY   = "op://Development/Stripe/key",    -- 1Password, through its op command
+} }
+```
+
+```
+# ~/.zshrc (or ~/.bashrc; or config.fish with `| source`)
+eval "$(swarmctl secrets init zsh)"
+```
+
+The values are never typed, printed or written to a file, so they're in neither
+scrollback nor history; programs you start there can read them, as with any
+environment variable. A trusted `.swarm.lua` can declare them for its own
+folder (without `dir`). `swarmctl secrets set NAME` saves one in the Keychain,
+typed at a hidden prompt; `secrets ls` shows what applies here, never the
+values; `secrets run -- cmd` runs one command with them.
+
+In scripts, `swarm.secret("keychain:name")` returns a value (or nil and why),
+and `swarm.secrets_env([dir])` a folder's as a table for `env`:
+`swarm.new{ cwd = dir, env = swarm.secrets_env(dir) }`. Don't print them or
+pass them in a command line.
+
+## Development servers
+
+```lua
+-- init.lua (or a trusted .swarm.lua)
+swarm.port{ port = 3000, name = "web", path = "/login", open = true }
+```
+
+Named ports show by name in Go to Anything and `swarmctl ports`. `open = true`
+opens the page in the browser when the server starts, while a script with
+`swarm.dev_servers()` runs (a service, say); `swarm.dev_servers(fn)` also calls
+`fn(port)` for each one that starts.
+
+`swarm.ports([session])` lists what sessions listen on (`port`, `pid`,
+`program`, `name`, `url`, `session_id`). `swarm.free_port(3000)`, or `swarmctl
+ports --free 3000`, stops whatever of yours holds a port, in a session or not;
+`{ force = true }` (`--force`) kills it if it doesn't end when asked.
+`swarm.open(url)` opens a web address in the browser.
+
+## Asking Claude
+
+```lua
+swarm.action{ name = "explain", title = "Explain This Error", run = function(ctx)
+  local answer, why = swarm.ask{ prompt = "What went wrong, and what fixes it?", session = ctx.session_id, lines = 100 }
+  swarm.notify{ title = "Claude", body = answer or why, session = ctx.session_id, urgent = true }
+end }
+```
+
+`swarm.ask(prompt)` or `swarm.ask{ prompt, session, lines, text, model, timeout
+}` returns the answer, or nil and why. It sends what `session` shows, its last
+`lines`, or `text` along with the question. From a shell: `swarmctl ask why did
+this fail` (the session it runs in), or `make 2>&1 | swarmctl ask`.
+
+It runs Claude Code (`claude -p`) with your login, so there's no API key to set
+up; it needs `claude` on the PATH and counts towards your plan. Claude gets no
+tools, so it can only answer. **The text you include leaves your machine**:
+mind what is on the screen. `swarm.set("ask.command", { "llm" })` sends it to
+another program instead, on standard input.
+
+## Panels
+
+A script can draw a list with buttons beside your sessions:
+
+```lua
+swarm.panel{ name = "deploys", title = "Deploys",
+  items = {
+    { id = "api", text = "api", detail = "waiting for approval", color = "yellow", session = "api", buttons = { "Deploy", "Skip" } },
+    { id = "web", text = "web", detail = "deployed 5 min ago", color = "green" },
+  },
+  on_click = function(ev) print(ev.item, ev.button) end }
+```
+
+Call it again with the same `name` to change it; `swarm.panel(name, false)`
+takes it away, and so does the end of the script. An item has `text`, `detail`,
+`color` (`red`, `green`, `yellow`, `blue`, `magenta`, `cyan`), `session` (a
+click shows it) and up to four `buttons`: labels, or `{ id, label }`.
+`on_click(ev)` gets `ev.item` and `ev.button` (nil for the item itself).
+"Show or hide script panels" is in the palette, and `panel.toggle` is its name
+for a key.
+
+`swarm.agent.board()` is a panel of the coding agents on this machine, with
+Approve and Stop buttons. As a service it's always there:
+
+```lua
+-- ~/.config/swarm/scripts/board.lua; in init.lua:
+-- swarm.service{ name = "board", script = "~/.config/swarm/scripts/board.lua" }
+swarm.agent.board()
+```
+
+## Trying things out
+
+`swarmctl repl` is a Lua prompt connected to your sessions. It shows what each
+line returns (`_` is the last answer), completes `swarm.…` names with Tab and
+keeps its history. Timers and handlers you set run while it waits; they hear
+every session. `local` variables last one line. Ctrl-D leaves.
 
 ## Services
 

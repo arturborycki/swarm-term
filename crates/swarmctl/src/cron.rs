@@ -153,6 +153,12 @@ impl Schedule {
     }
 }
 
+/// Minutes since midnight, local time.
+pub fn minute_of_day() -> u32 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    local(now).map(|t| t.hour * 60 + t.minute).unwrap_or(0)
+}
+
 /// Unix seconds as local time.
 pub fn local(t: i64) -> Option<Tm> {
     let tt = t as libc::time_t;
