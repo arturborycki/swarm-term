@@ -86,6 +86,13 @@ const toc = [
         To type into several panes at once, choose <strong>Edit → Synchronize Inputs</strong>: every pane in this tab
         (⌥⌘I) or in all tabs gets what you type, until you turn it off there. A link icon on the tab shows that it's on.
       </p>
+      <h3 id="agent-board">Agent board</h3>
+      <p>
+        <strong>View → Agent Board</strong> lists the coding agents running on this Mac beside your sessions: who is
+        working, who needs you and who is done. Click one to go to it, or use <strong>Approve</strong> and{' '}
+        <strong>Stop</strong> from where you are. It stays on, the next time you open Swarm too, until you turn it off.
+        Agents appear once they report their state: see <a href="#program-status">Program status</a>.
+      </p>
       <h3 id="code-review">Code review</h3>
       <p>
         <strong>Toggle Code Review</strong> (⇧⌘+, or in the command palette) opens the changes in the git repository of
@@ -357,6 +364,7 @@ tar -xzf swarmd-{VERSION}-linux-x86_64.tar.gz && rm swarmd-{VERSION}-linux-x86_6
           <tr><td><code>swarmctl test cargo test</code></td><td>Run tests (cargo, pytest, jest, vitest, go), show the number of failures on the tab and list them; <code>swarmctl test --failed</code> runs only those again.</td></tr>
           <tr><td><code>swarmctl workspace save api</code></td><td>Keep the app's open tabs with their panes, folders and running commands; <code>workspace restore api</code> starts them again.</td></tr>
           <tr><td><code>swarmctl ports --free 3000</code></td><td>Stop the program of yours that holds a port.</td></tr>
+          <tr><td><code>swarmctl board</code></td><td>Show the <a href="#agent-board">agent board</a> in the app until Ctrl-C.</td></tr>
           <tr><td><code>swarmctl ask why did this fail</code></td><td>Ask Claude about this session's output. Uses Claude Code, and sends it that text.</td></tr>
           <tr><td><code>swarmctl do watch.lua</code></td><td>Run a Lua script that drives sessions and reacts to their events, or a custom action from <code>init.lua</code> (see <a href="#lua">Lua</a>).</td></tr>
           <tr><td><code>swarmctl config check</code></td><td>Load <code>init.lua</code> without changing anything and report its mistakes. <code>swarmctl actions</code> lists your actions, and <code>swarmctl repl</code> is a live Lua prompt.</td></tr>
@@ -383,8 +391,9 @@ tar -xzf swarmd-{VERSION}-linux-x86_64.tar.gz && rm swarmd-{VERSION}-linux-x86_6
       <p>
         Swarm reads <code>~/.config/swarm/init.lua</code> (or <code>$XDG_CONFIG_HOME/swarm/init.lua</code>, or the file
         <code>$SWARM_CONFIG</code> names). It binds keys, groups them into sequences and modes, and defines your own
-        actions. Nothing needs to be in it. <strong>Swarm → Open Configuration (init.lua)</strong> opens it in your
-        editor, and starts one with a few examples if you have none.
+        actions. Nothing needs to be in it. <strong>Swarm → Open Configuration (init.lua)</strong> opens it in the
+        editor chosen in Settings → Editor and Code Review (Swarm has one of its own), and starts one with a few
+        examples if you have none.
       </p>
       <pre class="term"><span class="d">-- ~/.config/swarm/init.lua</span>
 swarm.action{'{'}
@@ -429,7 +438,7 @@ listening: 1 handler, every session; Ctrl-C to stop</pre>
       <ul>
         <li><strong>React:</strong> to <a href="/docs/lua/#events">events</a>, lines of <a href="/docs/lua/#watching-output">output</a>, changed <a href="/docs/lua/#watching-files">files</a> and <a href="/docs/lua/#timers">cron schedules</a>, or to <a href="/docs/lua/#webhooks">webhooks</a> from GitHub and CI.</li>
         <li><strong>Drive the app:</strong> <a href="/docs/lua/#the-app">split, focus and zoom</a>, start <a href="/docs/lua/#layouts">layouts</a>, and save and restore <a href="/docs/lua/#workspaces">workspaces</a>, the tabs you have open with their folders and commands.</li>
-        <li><strong>Show things:</strong> <a href="/docs/lua/#badges">badges</a> on tabs, <a href="/docs/lua/#status-segments">segments</a> in pane headers, <a href="/docs/lua/#links-in-output">links</a> in output and <a href="/docs/lua/#panels">panels</a> with buttons. <code>swarm.agent.board()</code> is a panel of your running coding agents, with Approve and Stop.</li>
+        <li><strong>Show things:</strong> <a href="/docs/lua/#badges">badges</a> on tabs, <a href="/docs/lua/#status-segments">segments</a> in pane headers, <a href="/docs/lua/#links-in-output">links</a> in output and <a href="/docs/lua/#panels">panels</a> with buttons. <code>swarm.agent.board()</code> draws the <a href="#agent-board">agent board</a>.</li>
         <li><strong>Coding agents:</strong> start them in <a href="/docs/lua/#worktrees">git worktrees</a> that are set up and cleaned away for you, chain them into <a href="/docs/lua/#pipelines">pipelines</a>, <a href="/docs/lua/#asking-claude">ask Claude</a> about what a session shows, and give agents Swarm's tools through <a href="/docs/lua/#coding-agents-through-mcp">MCP</a>. <a href="/docs/lua/#other-agents">Any agent</a> that reports its state can be followed.</li>
         <li><strong>Commands and tests:</strong> <a href="/docs/lua/#running-commands">run commands</a>, read <a href="/docs/lua/#test-results">test results</a>, and name or free the ports of <a href="/docs/lua/#development-servers">development servers</a>.</li>
         <li><strong>Notify:</strong> on the desktop, by ntfy or a webhook, with <a href="/docs/lua/#notifications-and-http">quiet hours</a> and a summary of what finished while you were away.</li>

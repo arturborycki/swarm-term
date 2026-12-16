@@ -860,6 +860,14 @@ end
 
 local function trim(s) return (tostring(s or ""):gsub("%s+$", "")) end
 
+-- Why git refused: its last fatal or error line, not the progress it prints before.
+local function git_error(r)
+  local text = trim(r and r.stderr)
+  local why
+  for line in text:gmatch("[^\n]+") do why = line:match("^fatal: (.*)") or line:match("^error: (.*)") or why end
+  return why or text
+end
+
 -- Copies files git leaves out (.env and the like) from the repository to its new worktree.
 local function copy_files(list, root, path)
   for _, f in ipairs(type(list) == "table" and list or { list }) do
@@ -895,10 +903,13 @@ function agent.start(o)
     local function opt(k) if o[k] ~= nil then return o[k] end return def[k] end
     local path = o.path or (root .. "-" .. wt)
     local branch = o.branch or ("swarm/" .. wt)
+    if swarm.exec({ "git", "show-ref", "--verify", "--quiet", "refs/heads/" .. branch }, { cwd = root }).ok then
+      error("swarm.agent.start: the branch " .. branch .. " exists already, maybe from an earlier agent: use another name, or delete it if you don't need it (git branch -D " .. branch .. ")", 2)
+    end
     local cmd = { "git", "worktree", "add", "-b", branch, path }
     if opt("base") then table.insert(cmd, opt("base")) end
     local r = swarm.exec(cmd, { cwd = root })
-    if not r.ok then error("swarm.agent.start: git worktree add: " .. (r.stderr or ""):gsub("%s+$", ""), 2) end
+    if not r.ok then error("swarm.agent.start: git worktree add: " .. git_error(r), 2) end
     cwd = path
     name = name or wt
     meta["agent.worktree"] = path
@@ -981,7 +992,7 @@ function agent.finish(session, o)
     if not root then return nil, "can't find the repository of " .. path end
   end
   local left = swarm.exec({ "git", "status", "--porcelain" }, { cwd = path })
-  if not (left and left.ok) then return nil, "git status in " .. path .. ": " .. trim(left and left.stderr) end
+  if not (left and left.ok) then return nil, "git status in " .. path .. ": " .. git_error(left) end
   if trim(left.stdout) ~= "" and not o.force then
     return nil, "uncommitted changes in " .. path .. ":\n" .. trim(left.stdout)
   end
@@ -996,7 +1007,7 @@ function agent.finish(session, o)
   local cmd = { "git", "worktree", "remove", path }
   if o.force then table.insert(cmd, 4, "--force") end
   local r = swarm.exec(cmd, { cwd = root })
-  if not r.ok then return nil, "git worktree remove: " .. trim(r.stderr) end
+  if not r.ok then return nil, "git worktree remove: " .. git_error(r) end
   -- -d keeps a branch whose commits aren't merged anywhere.
   local gone = branch and swarm.exec({ "git", "branch", "-d", branch }, { cwd = root }).ok or false
   return { session = s.name, worktree = path, branch = branch, branch_deleted = gone }

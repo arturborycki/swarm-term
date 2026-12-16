@@ -40,7 +40,9 @@ run scripts on the Mac, with `--host` to reach a host.
 `$SWARM_CONFIG` if set, else `$XDG_CONFIG_HOME/swarm/init.lua`, else
 `~/.config/swarm/init.lua`. `swarmctl config path` prints it. **Swarm → Open
 Configuration (init.lua)**, also in the command palette, opens it in your
-editor, and makes it with a few commented examples if there is none.
+editor, and makes it with a few commented examples if there is none. The
+editor is the one chosen in Settings → Editor and Code Review, which can be
+Swarm's own.
 
 It runs top to bottom each time it loads. It may `require` other files beside
 it (`require("keys")` loads `keys.lua`). Its job is to define things:
@@ -906,12 +908,14 @@ click shows it) and up to four `buttons`: labels, or `{ id, label }`.
 for a key.
 
 `swarm.agent.board()` is a panel of the coding agents on this machine, with
-Approve and Stop buttons. As a service it's always there:
+Approve and Stop buttons. **View → Agent Board** shows it without a script, and
+keeps it on until you turn it off; `swarmctl board` shows it until Ctrl-C. A
+script can also draw it, with a title of its own, say:
 
 ```lua
 -- ~/.config/swarm/scripts/board.lua; in init.lua:
 -- swarm.service{ name = "board", script = "~/.config/swarm/scripts/board.lua" }
-swarm.agent.board()
+swarm.agent.board{ title = "Helpers" }
 ```
 
 ## Trying things out
