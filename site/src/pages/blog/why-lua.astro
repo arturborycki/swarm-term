@@ -1,0 +1,207 @@
+---
+import { Code } from 'astro:components';
+import Guide from '../../layouts/Guide.astro';
+import DemoVideo from '../../components/DemoVideo.astro';
+import { POSTS, longDate } from '../../posts';
+
+const post = POSTS.find((p) => p.href === '/blog/why-lua/')!;
+const article = {
+  '@type': 'BlogPosting',
+  headline: post.title,
+  description: post.summary,
+  datePublished: post.date,
+  url: 'https://swarm-term.com/blog/why-lua/',
+  image: 'https://swarm-term.com/video/swarm-demo.jpg',
+  author: { '@type': 'Organization', name: 'Swarm', url: 'https://swarm-term.com/' },
+};
+const video = {
+  '@type': 'VideoObject',
+  name: 'Swarm in a minute',
+  description: 'A job that survives quitting the app, a custom command, tests on every save and a panel of coding agents.',
+  thumbnailUrl: 'https://swarm-term.com/video/swarm-demo.jpg',
+  contentUrl: 'https://swarm-term.com/video/swarm-demo.mp4',
+  uploadDate: `${post.date}T12:00:00Z`,
+  duration: 'PT59S',
+};
+
+const command = `-- ~/.config/swarm/init.lua
+swarm.action{ name = "dev", title = "Start Working",
+  run = function()
+    local root = "~/src/shop"
+    swarm.split{ direction = "right", cwd = root, run = "npm run dev" }
+    swarm.split{ direction = "down", cwd = root, run = "git log --oneline" }
+  end }
+
+swarm.bind("ctrl+g>w", "dev")   -- Ctrl-G, then W`;
+
+const tests = `-- tests.lua, started with: swarmctl do tests.lua
+swarm.watch_files({ "src/**/*.rs" }, function()
+  local r, why = swarm.tests.run("cargo test")
+  if not r then print(why) return end
+  print(r.summary)                          -- 1 failed, 2 passed
+  for _, line in ipairs(r.list) do print("  " .. line) end
+end)`;
+
+const agents = `local results = swarm.agent.parallel({
+  { name = "api",  worktree = true, prompt = "Add rate limiting to the API" },
+  { name = "docs", worktree = true, prompt = "Document the API's error codes" },
+}, { cwd = "~/src/shop", timeout = 3600 })
+
+for _, r in ipairs(results) do
+  swarm.notify{ title = r.name .. " " .. r.state, body = r.branch }
+end`;
+
+const waiting = `local ok = swarm.wait_for{ session = "server", text = "Listening on", timeout = 30 }
+if ok then swarm.open("http://localhost:3000") end`;
+
+const hook = `swarm.serve({ port = 8787, token = swarm.secret("keychain:ci-hook") }, function(req)
+  local failed = req.json and req.json.status == "failure"
+  swarm.badge{ session = "shop", text = failed and "CI failed" or "CI passed",
+               color = failed and "red" or "green" }
+end)`;
+const theme = 'github-dark-default';
+---
+
+<Guide
+  kind={`# blog · ${longDate(post.date)}`}
+  title="Why Swarm speaks Lua | Swarm blog"
+  description={post.summary}
+  jsonLd={[article, video]}
+>
+  <h1>{post.title}</h1>
+  <p class="lede">
+    Swarm 0.1.18 can be configured and scripted in Lua. Here is why a terminal needs a language at all, why we picked
+    that one, and what you can do with it now.
+  </p>
+
+  <DemoVideo fig="video" />
+
+  <h2 id="settings">Where a settings file stops</h2>
+  <p>
+    Terminals usually start with a settings file: this key opens a tab, that color is the background. It works until you
+    want something to depend on something else. Open these three panes, <em>but only start the server if it isn't
+    running</em>. Run the tests when a file changes, <em>and tell me if they fail</em>. Let the agent go on, <em>unless
+    it wants to delete something</em>.
+  </p>
+  <p>
+    A settings file can't say "if", "when" or "then", so formats like that tend to grow half a language of their own.
+    We would rather use a whole one that already exists.
+  </p>
+  <p>
+    Swarm has an extra reason. Its sessions belong to a daemon, not to the window, so they go on when the app is closed.
+    Something that looks after them should be able to go on too. That's a program, not a setting.
+  </p>
+
+  <h2 id="why-lua">Why Lua</h2>
+  <ul>
+    <li>
+      <strong>It reads like a settings file until you need more.</strong> <code>{'swarm.bind("ctrl+g>n", "tab.new")'}</code>{' '}
+      is as plain as a line of configuration. The next line can be a function.
+    </li>
+    <li>
+      <strong>It's small and made to be embedded.</strong> Lua is compiled into <code>swarmctl</code>, so there's
+      nothing to install, no version to match and no package manager to learn first.
+    </li>
+    <li>
+      <strong>You may know it already.</strong> Neovim and WezTerm are configured in Lua too.
+    </li>
+    <li>
+      <strong>Waiting is easy to write.</strong> Automating a terminal is mostly waiting: for a prompt, a build, an
+      agent. Lua's coroutines let a script wait in the middle of a function while its timers and event handlers carry
+      on, without callbacks inside callbacks.
+    </li>
+  </ul>
+  <Code code={waiting} lang="lua" theme={theme} />
+
+  <h2 id="where">Where it runs</h2>
+  <p>
+    Lua runs in <code>swarmctl</code>, Swarm's command-line tool, and not in the app or the daemon. The app asks{' '}
+    <code>swarmctl</code> what <code>init.lua</code> sets up and gets a plain description back: these keys, these
+    actions, these links. A script that loops forever or runs out of memory is one process you can stop. It doesn't
+    freeze your window, and it can't take your sessions with it.
+  </p>
+  <p>
+    It also means everything works without the app. The same script runs from any shell, on a
+    server's sessions with <code>--host</code>, or as a <a href="/docs/lua/#services">service</a> that the daemon keeps alive.
+  </p>
+
+  <h2 id="what">What it adds</h2>
+
+  <h3>Your own commands</h3>
+  <p>
+    An action is a function with a name. It's in the command palette, on a key if you like, and on the command line as{' '}
+    <code>swarmctl do dev</code>.
+  </p>
+  <Code code={command} lang="lua" theme={theme} />
+
+  <h3>Reactions</h3>
+  <p>
+    Scripts hear what happens in every session: a command finished, a program wants you, a line of output matched, a file
+    changed. This one runs the tests on each save and shows the number of failures on the tab.
+  </p>
+  <Code code={tests} lang="lua" theme={theme} />
+
+  <h3>Coding agents you can leave alone</h3>
+  <p>
+    Claude Code and Codex tell Swarm when they're working, waiting or done. A script can start several, each in its own
+    git worktree, wait for all of them, and tell you how it went.
+  </p>
+  <Code code={agents} lang="lua" theme={theme} />
+  <p>
+    To keep an eye on them yourself, <code>swarm.agent.board()</code> draws a panel beside your terminal with each
+    agent's state and buttons to approve or stop it. It's built from the same{' '}
+    <a href="/docs/lua/#panels">panels</a> your scripts can draw.
+  </p>
+
+  <h3>The world outside the terminal</h3>
+  <p>
+    Scripts take webhooks, run on a schedule and send notifications. When CI fails, the tab for that project can say so.
+    The token below comes from the macOS Keychain, so it's in no file.
+  </p>
+  <Code code={hook} lang="lua" theme={theme} />
+
+  <h2 id="limits">What it isn't</h2>
+  <ul>
+    <li>
+      <strong>It isn't a sandbox.</strong> A script can do whatever you can. That's why a repository's own{' '}
+      <code>.swarm.lua</code> runs only after you've read it and <a href="/docs/lua/#project-files">said you trust it</a>,
+      and has to be trusted again when it changes.
+    </li>
+    <li>
+      <strong>It isn't on your servers.</strong> The Linux build of <code>swarmctl</code> comes without Lua. Scripts run
+      on your Mac and reach sessions on a host with <code>--host</code>.
+    </li>
+    <li>
+      <strong>It isn't finished.</strong> This is the first release with Lua in it, and some names may still change.{' '}
+      <code>swarmctl config check</code> tells you, with the line number, when something in your file isn't understood.
+    </li>
+    <li>
+      <strong>It isn't required.</strong> With no <code>init.lua</code>, Swarm works as it always has.
+    </li>
+  </ul>
+
+  <h2 id="start">Start small</h2>
+  <p>Put one line in <code>~/.config/swarm/init.lua</code>. Swarm picks it up within a couple of seconds.</p>
+  <Code code={'swarm.bind("ctrl+g>n", "tab.new")'} lang="lua" theme={theme} />
+  <p>
+    Then run <code>swarmctl repl</code>, type <code>swarm.</code> and press Tab to see what else is there. The{' '}
+    <a href="/docs/lua/">Lua reference</a> has every function, event and setting, with examples. If you build something
+    with it, or something gets in your way, <a href="/report/">tell us</a>.
+  </p>
+</Guide>
+
+<style>
+  :global(.prose pre.astro-code) {
+    margin: 16px 0;
+    padding: 18px 20px;
+    border-radius: 10px;
+    overflow-x: auto;
+    font-size: 13px;
+    line-height: 1.6;
+    background: var(--code-bg) !important;
+  }
+
+  :global(.prose .demo) {
+    margin: 32px 0;
+  }
+</style>

@@ -6,6 +6,12 @@
       "runtimeExecutable": "npm",
       "runtimeArgs": ["--prefix", "site", "run", "dev", "--", "--port", "4321"],
       "port": 4321
+    },
+    {
+      "name": "site-worker",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": ["--prefix", "site", "exec", "--", "wrangler", "dev", "--local", "--cwd", "site", "--port", "8788"],
+      "port": 8788
     }
   ]
 }

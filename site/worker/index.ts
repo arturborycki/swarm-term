@@ -2,6 +2,7 @@
 //   GET  /download/Swarm-<version>.dmg  counts a download, then redirects to the GitHub release
 //   GET  /download/swarmd-<version>-linux-<arch>.tar.gz  the same, for the Linux daemon
 //   GET  /releases/latest.json          counts an installed Swarm's update check
+//   GET  /video/*                       the demo video, with byte ranges
 //   POST /api/report                    mails an issue report (nothing stored)
 //   POST /api/subscribe                 adds an address to the release-news list
 // Counts are daily totals in D1 (migrations/), with no IP addresses.
@@ -62,6 +63,10 @@ export default {
       return env.ASSETS.fetch(request);
     }
 
+    if (url.pathname.startsWith('/video/')) {
+      return ranged(request, await env.ASSETS.fetch(request));
+    }
+
     if (url.pathname === '/api/report' || url.pathname === '/api/subscribe') {
       if (request.method !== 'POST') {
         return new Response('Method Not Allowed', { status: 405, headers: { Allow: 'POST' } });
@@ -93,6 +98,34 @@ export default {
     return env.ASSETS.fetch(request);
   },
 } satisfies ExportedHandler<Env>;
+
+/**
+ * Static assets ignore Range, and Safari won't play a video without it. Answers
+ * a single range from the whole file, which is at most 25 MiB (the asset limit).
+ */
+async function ranged(request: Request, whole: Response): Promise<Response> {
+  const headers = new Headers(whole.headers);
+  headers.set('Accept-Ranges', 'bytes');
+  const range = request.headers.get('Range')?.match(/^bytes=(\d*)-(\d*)$/);
+  const ifRange = request.headers.get('If-Range');
+  const changed = ifRange !== null && ifRange !== whole.headers.get('ETag');
+  if (request.method !== 'GET' || whole.status !== 200 || !range || (!range[1] && !range[2]) || changed) {
+    return new Response(whole.body, { status: whole.status, headers });
+  }
+  const body = await whole.arrayBuffer();
+  const size = body.byteLength;
+  // `bytes=-500` is the last 500 bytes.
+  const start = range[1] ? Number(range[1]) : Math.max(0, size - Number(range[2]));
+  const end = range[1] && range[2] ? Math.min(Number(range[2]), size - 1) : size - 1;
+  if (start > end) {
+    headers.set('Content-Range', `bytes */${size}`);
+    headers.delete('Content-Length');
+    return new Response(null, { status: 416, headers });
+  }
+  headers.set('Content-Range', `bytes ${start}-${end}/${size}`);
+  headers.set('Content-Length', String(end - start + 1));
+  return new Response(body.slice(start, end + 1), { status: 206, headers });
+}
 
 async function count(env: Env, kind: string, version: string, country: string): Promise<void> {
   try {

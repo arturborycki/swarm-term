@@ -1,0 +1,65 @@
+---
+import Base from '../../layouts/Base.astro';
+import { POSTS, longDate } from '../../posts';
+---
+
+<Base title="Swarm blog: how the terminal is built and what to do with it" description="Notes from building Swarm, the macOS terminal with persistent sessions: design decisions, and what you can do with them.">
+  <section class="frame blog">
+    <p class="label"># blog <span class="dim">[ {POSTS.length} ]</span></p>
+    <h1>Blog</h1>
+    <p class="lede">Why Swarm is the way it is, and what to do with it.</p>
+    <ul>
+      {POSTS.map((post) => (
+        <li>
+          <time datetime={post.date}>{longDate(post.date)}</time>
+          <h2><a href={post.href}>{post.title}</a></h2>
+          <p>{post.summary}</p>
+        </li>
+      ))}
+    </ul>
+  </section>
+</Base>
+
+<style>
+  .blog {
+    padding-top: 64px;
+    padding-bottom: 96px;
+  }
+
+  ul {
+    list-style: none;
+    padding: 0;
+    margin: 40px 0 0;
+    max-width: 720px;
+  }
+
+  li {
+    border-top: 1px solid var(--line);
+    padding: 24px 0;
+  }
+
+  time {
+    font-family: var(--mono);
+    font-size: 13px;
+    color: var(--ink-3);
+  }
+
+  h2 {
+    font-size: 24px;
+    margin: 8px 0;
+  }
+
+  h2 a {
+    color: var(--ink);
+    text-decoration: none;
+  }
+
+  h2 a:hover {
+    color: var(--accent);
+  }
+
+  li p {
+    color: var(--ink-2);
+    margin: 0;
+  }
+</style>

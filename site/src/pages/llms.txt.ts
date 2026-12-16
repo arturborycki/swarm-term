@@ -1,6 +1,7 @@
 import type { APIRoute } from 'astro';
 import { APP_REPO, DMG, REPO, VERSION } from '../site';
 import { GUIDES } from '../guides';
+import { POSTS } from '../posts';
 
 // llms.txt (https://llmstxt.org): a plain-text summary for AI assistants that answer questions
 // about Swarm.
@@ -35,6 +36,7 @@ export const GET: APIRoute = () =>
 - [Install and use Swarm](https://swarm-term.com/docs/): install, sessions and tabs, remote hosts, scrollback, swarmctl, the daemon, troubleshooting.
 - [Lua reference](https://swarm-term.com/docs/lua/): configuration and automation, every function, event and setting.
 - [Changelog](https://swarm-term.com/changelog/): what changed in each version.
+${POSTS.map((post) => `- [${post.title}](https://swarm-term.com${post.href}): ${post.summary}`).join('\n')}
 ${GUIDES.map((guide) => `- [${guide.title}](https://swarm-term.com${guide.href}): ${guide.summary}`).join('\n')}
 
 ## Optional
