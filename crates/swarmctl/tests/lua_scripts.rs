@@ -2090,3 +2090,161 @@ end
     });
     assert_eq!(finish(child).ok().out(), "true\n");
 }
+
+/// A git repository with one commit in `<dir>/<name>`.
+fn git_repo(env: &Env, name: &str) -> std::path::PathBuf {
+    let repo = env.dir.path().join(name);
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join(".gitignore"), ".env\nready\ntorn\n").unwrap();
+    std::fs::write(repo.join(".env"), "KEY=1\n").unwrap();
+    for args in [&["init", "-q", "-b", "main"][..], &["add", "."], &["commit", "-q", "-m", "first"]] {
+        let ok = Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).current_dir(&repo).output().unwrap();
+        assert!(ok.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&ok.stderr));
+    }
+    repo
+}
+
+/// An agent nobody has heard of, reporting its own name with OSC 7501.
+fn unknown_agent(env: &Env, app: &str) -> String {
+    let path = env.dir.path().join(app);
+    let body = format!(
+        "#!/bin/sh\nsay() {{ printf '\\033]7501;%s:app={app}\\033\\\\' \"$1\" > /dev/tty; }}\necho \"port=$PORT env=$(cat .env 2>/dev/null) ready=$(cat ready 2>/dev/null)\"\nsay state=blocked:kind=permission\nread x\necho \"answer=[$x]\"\nsay state=done\nsleep 60\n"
+    );
+    std::fs::write(&path, body).unwrap();
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    path.display().to_string()
+}
+
+#[test]
+fn any_agent_that_reports_itself_is_followed() {
+    let env = Env::new();
+    let fake = unknown_agent(&env, "newagent");
+    // Started with swarm.agent.start, it's known by what was started; nobody said how to
+    // approve its prompts, so a rule that would approve asks the script instead.
+    let script = env.script(
+        "started.lua",
+        &format!(
+            r#"
+local asked
+local r = swarm.agent.run{{ agent = "{fake}", cwd = "/usr", name = "n", approve = true, timeout = 15,
+  on_waiting = function(ev, s) asked = ev.agent == "{fake}" swarm.send_key{{ session = s.id, keys = {{ "y", "enter" }} }} end }}
+print(r.state, asked, r.session.meta.quiet)
+"#
+        ),
+    );
+    assert_eq!(env.run(&["do", &script]).ok().out(), "done\ttrue\t1\n");
+
+    // Defined, any session it runs in counts, and its keys approve.
+    env.init_lua(&format!("swarm.agent.define{{ name = 'newagent', command = '{fake}', approve = {{ 'o', 'k', 'enter' }} }}\n"));
+    let script = env.script(
+        "defined.lua",
+        &format!(
+            r#"
+local s = swarm.new{{ name = "plain", command = {{ "{fake}" }}, open = false }}
+local ev = swarm.agent.wait{{ session = s.id, state = "waiting", timeout = 10 }}
+-- The first one is still open.
+print(ev and ev.agent, #swarm.agent.list())
+local r = swarm.agent.run{{ agent = "newagent", cwd = "/usr", approve = true, timeout = 15, quiet = false }}
+print(r.state, r.session.meta.quiet, swarm.wait_for{{ session = r.session.id, text = "answer=[ok]", timeout = 5 }} ~= nil)
+"#
+        ),
+    );
+    assert_eq!(env.run(&["do", &script]).ok().out(), "newagent\t2\ndone\tnil\ttrue\n");
+
+    env.init_lua("swarm.agent.define{ command = 'x' }\n");
+    assert!(env.run(&["config", "check"]).out().contains("error init.lua:1: swarm.agent.define: name is required"));
+}
+
+#[test]
+fn worktrees_are_prepared_and_taken_away() {
+    let env = Env::new();
+    let repo = git_repo(&env, "repo");
+    let fake = unknown_agent(&env, "newagent");
+    env.init_lua(&format!(
+        "swarm.agent.worktrees{{ dir = '{}', copy = {{ '.env', 'missing' }}, port = true, setup = 'echo yes > ready', teardown = 'echo $PORT > $SWARM_REPO/torn' }}\n",
+        repo.display()
+    ));
+    let script = env.script(
+        "wt.lua",
+        &format!(
+            r#"
+local function start(o) o.agent = "{fake}" o.cwd = "{repo}" return swarm.agent.start(o) end
+local s = start{{ worktree = "one" }}
+local m = swarm.wait_for{{ session = s.id, pattern = [[port=(\d+) env=KEY=1 ready=yes]], timeout = 15 }}
+print("prepared", m ~= nil and m.groups[1] == s.meta["agent.port"])
+local wt = s.meta["agent.worktree"]
+
+-- Work that isn't committed is never thrown away, nor the session ended.
+swarm.exec("echo new > work.txt", {{ cwd = wt }})
+local r, why = swarm.agent.finish(s)
+print("dirty", r, why:find("work.txt", 1, true) ~= nil, swarm.session(s.id) ~= nil)
+
+-- Committed work stays on its branch.
+swarm.exec("git add . && git -c user.name=t -c user.email=t@t commit -qm work", {{ cwd = wt }})
+r, why = swarm.agent.finish(s)
+print("finished", why, r.branch, r.branch_deleted, swarm.session(s.id), swarm.exec({{ "test", "-e", wt }}).ok)
+print("torn down", swarm.exec({{ "cat", "{repo}/torn" }}).stdout == s.meta["agent.port"] .. "\n")
+
+-- A branch with nothing new goes too; the result of a run works as well.
+local two = start{{ worktree = "two", setup = false, port = false, copy = false, teardown = false }}
+swarm.wait_for{{ session = two.id, text = "port= env= ready=", timeout = 15 }}
+print("bare", swarm.agent.finish{{ session = two }}.branch_deleted)
+
+-- A setup that fails is the agent's error, and the agent never starts.
+local bad = start{{ worktree = "bad", setup = "echo no luck; exit 3" }}
+local ev = swarm.agent.wait{{ session = bad.id, state = {{ "error", "waiting", "done" }}, timeout = 15 }}
+print("failed", ev and ev.state, ev and ev.msg)
+print("outside", pcall(start, {{ worktree = "three", copy = "../x" }}))
+"#,
+            repo = repo.display()
+        ),
+    );
+    let r = env.run(&["do", &script]);
+    let out = r.ok().out();
+    let want = "prepared\ttrue\ndirty\tnil\ttrue\ttrue\nfinished\tnil\tswarm/one\tfalse\tnil\tfalse\ntorn down\ttrue\nbare\ttrue\nfailed\terror\tsetup failed (exit 3): echo no luck; exit 3\noutside\tfalse\t";
+    assert!(out.starts_with(want), "{out}\n--- want\n{want}");
+    assert!(out.contains("a path inside the repository"), "{out}");
+    assert!(repo.join(".env").exists() && env.dir.path().join("repo-bad").exists());
+}
+
+/// Every function has its types, and the types name nothing that isn't there.
+#[test]
+fn the_types_for_editors_match_the_api() {
+    let env = Env::new();
+    let r = env.run(&["config", "types"]);
+    let dir = env.dir.path().join("config/swarm");
+    assert_eq!(r.ok().out(), format!("wrote {0}/types/swarm.lua\nwrote {0}/.luarc.json\n", dir.display()));
+    let script = env.script(
+        "api.lua",
+        &format!(
+            r#"
+local function functions(t, prefix, out)
+  for k, v in pairs(t) do
+    if type(k) == "string" then
+      if type(v) == "function" then out[prefix .. k] = true
+      elseif type(v) == "table" and k ~= "args" then functions(v, prefix .. k .. ".", out) end
+    end
+  end
+  return out
+end
+local real = functions(swarm, "", {{}})
+-- The types are Lua too: run on their own, they build the same table.
+local sandbox = {{}}
+assert(loadfile("{}/types/swarm.lua", "t", sandbox))()
+local typed = functions(sandbox.swarm, "", {{}})
+local out = {{}}
+for name in pairs(real) do if not typed[name] then out[#out + 1] = "no types for swarm." .. name end end
+for name in pairs(typed) do if not real[name] then out[#out + 1] = "types for swarm." .. name .. ", which isn't there" end end
+table.sort(out)
+print(table.concat(out, "\n"))
+"#,
+            dir.display()
+        ),
+    );
+    assert_eq!(env.run(&["do", &script]).ok().out(), "\n");
+
+    // Again: the types are brought up to date, and your own settings left alone.
+    std::fs::write(dir.join(".luarc.json"), "{}").unwrap();
+    assert!(env.run(&["config", "types"]).ok().out().contains("is yours"));
+    assert_eq!(std::fs::read_to_string(dir.join(".luarc.json")).unwrap(), "{}");
+}

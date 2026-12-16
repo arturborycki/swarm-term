@@ -85,6 +85,29 @@ pub fn codex_report(event: &Value) -> Option<Report> {
     }
 }
 
+/// `swarmctl agent-setup <agent> <command>`: runs the command that prepares an agent's worktree
+/// and returns its status. The session shows it as the agent working, or failed.
+pub fn run_setup(agent: &str, command: &str) -> i32 {
+    // The agent may be a path; an app name is a plain word.
+    let app = agent.rsplit('/').next().unwrap_or(agent);
+    let app: String = app.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).collect();
+    let report = |state: &str, msg: &str| {
+        let msg = if msg.is_empty() { String::new() } else { format!(":msg={}", base64(clean(msg).as_bytes())) };
+        if let Ok(mut tty) = std::fs::OpenOptions::new().write(true).open("/dev/tty") {
+            let _ = tty.write_all(format!("\x1b]7501;state={state}:app={app}{msg}\x1b\\").as_bytes());
+        }
+    };
+    report("working", &format!("setup: {command}"));
+    let status = std::process::Command::new("/bin/sh").args(["-c", command]).status();
+    let code = status.as_ref().map_or(127, |s| s.code().unwrap_or(1));
+    if code == 0 {
+        report("clear", "");
+    } else {
+        report("error", &format!("setup failed (exit {code}): {command}"));
+    }
+    code
+}
+
 /// `swarmctl agent-hook <agent> [json]`: reports the event to the session's terminal. Never
 /// fails, so a problem here can't get in the agent's way.
 pub fn run_hook(agent: &str, arg: Option<&str>) {

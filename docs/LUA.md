@@ -15,6 +15,7 @@ $ swarmctl config check                                  # what it sets up, and 
 $ swarmctl do dev                                        # run an action
 $ swarmctl do -e 'return #swarm.sessions()'              # or any Lua
 $ swarmctl repl                                          # or try things out live
+$ swarmctl config types                                  # completion and checks in your editor
 ```
 
 | To… | See |
@@ -37,7 +38,9 @@ run scripts on the Mac, with `--host` to reach a host.
 ## The file
 
 `$SWARM_CONFIG` if set, else `$XDG_CONFIG_HOME/swarm/init.lua`, else
-`~/.config/swarm/init.lua`. `swarmctl config path` prints it.
+`~/.config/swarm/init.lua`. `swarmctl config path` prints it. **Swarm → Open
+Configuration (init.lua)**, also in the command palette, opens it in your
+editor, and makes it with a few commented examples if there is none.
 
 It runs top to bottom each time it loads. It may `require` other files beside
 it (`require("keys")` loads `keys.lua`). Its job is to define things:
@@ -64,6 +67,20 @@ swarmctl: the configuration has errors
 
 `swarmctl config check other.lua` checks a draft. With `--json` it prints
 everything the file sets up, as the app reads it.
+
+### In your editor
+
+```
+$ swarmctl config types
+wrote /Users/you/.config/swarm/types/swarm.lua
+wrote /Users/you/.config/swarm/.luarc.json
+```
+
+An editor that uses the Lua language server (the Lua extension for VS Code,
+`lua_ls` in Neovim, and others) then completes `swarm.…` calls and their
+options and points out mistakes in files under that folder. For scripts kept
+elsewhere, add the `types` folder to that project's `workspace.library`. Run it
+again after an update of Swarm. A `.luarc.json` of your own is left alone.
 
 ## Key bindings
 
@@ -301,7 +318,7 @@ handler act on the event's session by default. `ev` has `type`, `session_id`,
 | `keymap` | `config_reloaded` | `bindings`, `problems`: the app loaded init.lua |
 | `panel` | | `panel`, `item`, `button`: a click in a script's panel (below) |
 | `app` | | `name`, and what the app sent: other app events (`started`: an app connected) |
-| `agent` | `agent_status` | `agent` (`claude`, `codex`), `state` (`working`, `waiting`, `done`, `error`, `idle`), `kind`, `msg`: a coding agent's state changed |
+| `agent` | `agent_status` | `agent` (`claude`, `codex`, …), `state` (`working`, `waiting`, `done`, `error`, `idle`), `kind`, `msg`: a coding agent's state changed |
 | `output` | `output_matched` | `line`, `match`, `groups`, `named`, `trigger`: an output trigger matched (below) |
 | `*` | | every event |
 
@@ -568,12 +585,14 @@ end
 print(swarm.agent.last_reply(s.id))
 ```
 
-These rely on the hooks `swarmctl agents install` sets up for Claude Code and
-Codex.
+Claude Code and Codex report their state through the hooks `swarmctl agents
+install` sets up. [Other agents](#other-agents) count too when they report it
+themselves.
 
 | Call | Does |
 |---|---|
-| `swarm.agent.start{ agent, cwd, prompt, args, name, worktree, branch, base, path, group, meta, env, open }` | start `claude` (default) or `codex` in a new session (group `agents`). With `worktree` (a name, or `true`) it first makes a git worktree beside the repository, `<repo>-<name>` on branch `swarm/<name>` (or `path`, `branch`, from `base`). The command line is typed into the shell once, not run again after a reboot. Returns the session. |
+| `swarm.agent.start{ agent, cwd, prompt, args, name, worktree, branch, base, path, group, meta, env, open, quiet }` | start `claude` (default), `codex` or another agent's command in a new session (group `agents`). With `worktree` (a name, or `true`) it first makes a git worktree beside the repository, `<repo>-<name>` on branch `swarm/<name>` (or `path`, `branch`, from `base`). The command line is typed into the shell once, not run again after a reboot. With `quiet = true` the session notifies only when the agent needs you or fails, not when it finishes. Returns the session. |
+| `swarm.agent.finish(s[, opts])` | end the agent's session and take its worktree away (see [Worktrees](#worktrees)) |
 | `swarm.agent.state([s])` | `agent`, `state`, `kind`, `msg`, or nil when no agent is there |
 | `swarm.agent.list()` | every session with an agent, with `cwd`, `worktree`, `branch` |
 | `swarm.agent.send(s, text)` / `{ session, text }` | type a message to the agent and press enter |
@@ -581,7 +600,64 @@ Codex.
 | `swarm.agent.last_reply([s])` | the agent's last answer, and the whole record (`agent`, `conversation`, `cwd`, `reply`, `at_ms`) |
 
 The `agent` event fires on each change, so `swarm.on("agent", …)` follows
-every agent on the machine.
+every agent on the machine. `swarm.meta{ session = s, set = { quiet = "1" } }`
+makes any session quiet.
+
+### Worktrees
+
+A new worktree has only what's in git: no installed dependencies, no `.env`.
+Say once how to prepare one, in init.lua or a trusted `.swarm.lua`:
+
+```lua
+-- .swarm.lua at the top of the repository
+swarm.agent.worktrees{
+  copy     = { ".env", "config/local.json" },   -- files git leaves out, from the repository
+  setup    = "npm ci",                           -- runs in the agent's session before it starts
+  port     = true,                               -- sets PORT to a free one
+  teardown = "docker compose down -v",           -- runs before the worktree is removed
+}
+```
+
+`base` sets what branches start from. In init.lua, `dir` limits it to the
+repositories under a folder; a `.swarm.lua` speaks for its own repository.
+The same options work in `swarm.agent.start`, which win (`false` turns one
+off). `setup` and `teardown` are shell commands run in the worktree, with
+`SWARM_REPO` set to the repository. `setup` shows as the agent working; if it
+fails, the agent isn't started and its state is `error`.
+
+```lua
+local r = swarm.agent.run{ worktree = "fix-login", prompt = "fix the login test" }
+-- … look at the branch, merge it …
+local done, why = swarm.agent.finish(r)
+if not done then print(why) end        -- "uncommitted changes in …"
+```
+
+`swarm.agent.finish(s)` takes a session, or a result, and ends the session,
+runs `teardown` and removes the worktree. It refuses while there are
+uncommitted changes, unless `force = true`, which throws them away. The branch
+goes only if its commits are merged; otherwise it stays. It returns
+`worktree`, `branch` and `branch_deleted`, or nil and why.
+
+### Other agents
+
+Any program that reports its state with the [Program Status
+Protocol](https://swarm-term.com/docs/#program-status) (OSC 7501) can be
+followed like Claude Code. Swarm knows `opencode`, `gemini`, `cursor-agent`,
+`copilot`, `amp`, `aider` and `goose` by name, if they report, and takes
+whatever `swarm.agent.start{ agent = "…" }` started for an agent. For another
+one:
+
+```lua
+-- init.lua
+swarm.agent.define{ name = "myagent", app = "my-agent-cli", command = "~/bin/myagent --chat",
+                    approve = { "y", "enter" }, stop = "ctrl+c" }
+```
+
+`app` is the name it reports (a list for several; `name` by default),
+`command` what `swarm.agent.start` types, `approve` the keys that answer yes
+to a permission prompt and `stop` those that interrupt it (Escape by default).
+Without `approve`, the agent board has no Approve button for it and `approve`
+rules leave its prompts to you.
 
 ### Pipelines
 
@@ -614,6 +690,9 @@ A result has `name`, `session`, `state` (`done`, `error`, `timeout`), `ok`,
   interrupted (Escape; `interrupt = false` leaves it) and reported as `timeout`.
 - `on_done(result)`, and `on_step(i, result)` for a pipeline.
 - `agent`, `cwd`, `args` as defaults for every step.
+- `quiet`: on by default here, since the script gets the result: a helper
+  notifies when it needs you or fails, not when it finishes. `quiet = false`
+  for every notification.
 
 ## Notifications and HTTP
 

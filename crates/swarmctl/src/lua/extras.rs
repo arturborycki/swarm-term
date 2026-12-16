@@ -12,10 +12,14 @@ use tokio::io::AsyncWriteExt;
 use super::config::{self, Service};
 use super::{exec, files};
 use super::triggers::{self, Trigger};
-use super::{event_table, ext, idle_until, from_lua, here, rt_err, seconds, to_lua, wait, Phase, Shared};
+use super::{event_table, ext, idle_until, from_lua, here, here_at, rt_err, seconds, to_lua, wait, Phase, Shared};
 
 fn nil_and(lua: &Lua, msg: impl AsRef<str>) -> mlua::Result<MultiValue> {
     Ok(MultiValue::from_vec(vec![Value::Nil, Value::String(lua.create_string(msg.as_ref())?)]))
+}
+
+fn real(p: &Path) -> PathBuf {
+    p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
 }
 
 /// Starts watching output, once: the script's sessions, or every one with `--all`.
@@ -519,6 +523,42 @@ pub fn install(lua: &Lua, raw: &Table, st0: &Shared) -> mlua::Result<()> {
     )?;
     let st = st0.clone();
     raw.set("off", lua.create_function(move |_, id: u64| Ok(remove_trigger(&st, id)))?)?;
+    raw.set("define_agent", lua.create_function(|_, (app, name): (String, String)| Ok(crate::watch::define_agent(&app, &name)))?)?;
+    raw.set(
+        "agent_in",
+        lua.create_function(|_, (app, started_as): (Option<String>, Option<String>)| Ok(crate::watch::agent_in(app.as_deref(), started_as.as_deref())))?,
+    )?;
+    // A mistake in a declaration: reported with its line while init.lua loads, raised in a script.
+    let st = st0.clone();
+    raw.set(
+        "mistake",
+        lua.create_function(move |lua, msg: String| {
+            if st.borrow().phase != Phase::Config {
+                return Err(rt_err(msg));
+            }
+            // Past the prelude's own functions, to the line that called them.
+            let at = (1..8).map(|level| here_at(lua, level)).find(|at| !at.is_empty() && !at.starts_with("swarm:")).unwrap_or_default();
+            st.borrow_mut().config.error(&at, msg);
+            Ok(())
+        })?,
+    )?;
+    // The folder of the project file that is loading, if one is.
+    let st = st0.clone();
+    raw.set(
+        "project_dir",
+        lua.create_function(move |_, ()| {
+            let s = st.borrow();
+            let project = s.project.as_ref().filter(|_| s.phase == Phase::Config);
+            Ok(project.and_then(|p| Path::new(p).parent()).map(|d| real(d).display().to_string()))
+        })?,
+    )?;
+    raw.set("real_path", lua.create_function(|_, p: String| Ok(real(Path::new(&exec::expand_home(&p))).display().to_string()))?)?;
+    raw.set("swarmctl", std::env::current_exe().map(|p| swarm_proto::paths::stable_exe(&p).display().to_string()).unwrap_or_else(|_| "swarmctl".into()))?;
+    // A port nothing listens on now, for a program that is about to start.
+    raw.set(
+        "unused_port",
+        lua.create_function(|_, ()| std::net::TcpListener::bind(("127.0.0.1", 0)).and_then(|l| l.local_addr()).map(|a| a.port()).map_err(|e| ext(e.into())))?,
+    )?;
     let st = st0.clone();
     raw.set(
         "wait_for",
@@ -735,7 +775,8 @@ function swarm.find(o)
 end
 
 -- ---- Coding agents ----
-local agent_apps = { ["claude-code"] = "claude", claude = "claude", codex = "codex" }
+-- What Swarm knows about an agent: its command, and the keys that approve a prompt and stop it.
+local agents = { claude = { approve = { "enter" } }, codex = { approve = { "y" } } }
 local agent_states = { blocked = "waiting", working = "working", done = "done", error = "error", idle = "idle" }
 
 local agent = {}
@@ -747,13 +788,36 @@ function agent.state(session)
   if not s then return nil end
   local st = swarm.status(s.id)
   local h = st and st.headline
-  if h and agent_apps[h.app or ""] then
-    return { agent = agent_apps[h.app], state = agent_states[h.state] or h.state, kind = h.kind, msg = h.msg, session_id = s.id, name = s.name }
+  local started_as = s.meta and s.meta.agent
+  local name = h and raw.agent_in(h.app, started_as)
+  if name then
+    return { agent = name, state = agent_states[h.state] or h.state, kind = h.kind, msg = h.msg, session_id = s.id, name = s.name }
   end
-  if s.meta and s.meta.agent then
-    return { agent = s.meta.agent, state = "idle", session_id = s.id, name = s.name }
+  if started_as then
+    return { agent = started_as, state = "idle", session_id = s.id, name = s.name }
   end
   return nil
+end
+
+-- Adds an agent, or changes what is known of one.
+function agent.define(o)
+  if type(o) ~= "table" or type(o.name) ~= "string" or not o.name:match("^[%w%-_.]+$") then
+    return raw.mistake("swarm.agent.define: name is required: letters, digits, - _ and .")
+  end
+  local function keys(k)
+    if o[k] == nil then return nil end
+    return type(o[k]) == "table" and o[k] or { tostring(o[k]) }
+  end
+  local known = agents[o.name] or {}
+  agents[o.name] = { command = o.command or known.command, approve = keys("approve") or known.approve, stop = keys("stop") or known.stop }
+  local apps = o.app or o.name
+  for _, app in ipairs(type(apps) == "table" and apps or { apps }) do raw.define_agent(tostring(app), o.name) end
+end
+
+-- The keys that approve a prompt of `name` (nil when not known), and those that stop it.
+function raw.agent_keys(name)
+  local a = agents[name] or {}
+  return a.approve, a.stop or { "escape" }
 end
 
 function agent.list()
@@ -770,12 +834,52 @@ function agent.list()
   return out
 end
 
-local commands = { claude = "claude", codex = "codex" }
+-- Options for worktrees from init.lua and project files: the last one that covers a repository counts.
+local worktrees = {}
+local worktree_options = { copy = true, setup = true, teardown = true, port = true, base = true }
+
+function agent.worktrees(o)
+  if type(o) ~= "table" then return raw.mistake("swarm.agent.worktrees: expected a table of options") end
+  local def = {}
+  for k, v in pairs(o) do
+    if worktree_options[k] then def[k] = v
+    elseif k ~= "dir" then return raw.mistake("swarm.agent.worktrees: no option " .. tostring(k) .. " (dir, copy, setup, teardown, port, base)") end
+  end
+  -- A repository's file speaks for that repository only.
+  def.dir = raw.project_dir() or (o.dir and raw.real_path(o.dir))
+  table.insert(worktrees, def)
+end
+
+local function worktree_defaults(root)
+  for i = #worktrees, 1, -1 do
+    local d = worktrees[i]
+    if not d.dir or root == d.dir or root:sub(1, #d.dir + 1) == d.dir .. "/" then return d end
+  end
+  return {}
+end
+
+local function trim(s) return (tostring(s or ""):gsub("%s+$", "")) end
+
+-- Copies files git leaves out (.env and the like) from the repository to its new worktree.
+local function copy_files(list, root, path)
+  for _, f in ipairs(type(list) == "table" and list or { list }) do
+    if f:sub(1, 1) == "/" or ("/" .. f .. "/"):find("/../", 1, true) then
+      error("swarm.agent.start: copy " .. f .. ": a path inside the repository", 0)
+    end
+    if swarm.exec({ "test", "-e", root .. "/" .. f }).ok then
+      local dir = (path .. "/" .. f):match("^(.*)/[^/]+/?$")
+      swarm.exec({ "mkdir", "-p", dir })
+      local r = swarm.exec({ "cp", "-Rp", root .. "/" .. f, path .. "/" .. f })
+      if not r.ok then error("swarm.agent.start: copy " .. f .. ": " .. trim(r.stderr), 0) end
+    end
+  end
+end
 
 function agent.start(o)
   o = o or {}
   local kind = o.agent or "claude"
-  local program = commands[kind] or kind
+  local program = (agents[kind] or {}).command or kind
+  local setup
   local here = swarm.session()
   local cwd = o.cwd or (here and here.cwd) or os.getenv("PWD")
   local name = o.name
@@ -787,21 +891,38 @@ function agent.start(o)
     local top = swarm.exec({ "git", "rev-parse", "--show-toplevel" }, { cwd = cwd })
     if not top.ok then error("swarm.agent.start: " .. tostring(cwd) .. " isn't in a git repository", 2) end
     local root = top.stdout:gsub("%s+$", "")
+    local def = worktree_defaults(root)
+    local function opt(k) if o[k] ~= nil then return o[k] end return def[k] end
     local path = o.path or (root .. "-" .. wt)
     local branch = o.branch or ("swarm/" .. wt)
     local cmd = { "git", "worktree", "add", "-b", branch, path }
-    if o.base then table.insert(cmd, o.base) end
+    if opt("base") then table.insert(cmd, opt("base")) end
     local r = swarm.exec(cmd, { cwd = root })
     if not r.ok then error("swarm.agent.start: git worktree add: " .. (r.stderr or ""):gsub("%s+$", ""), 2) end
     cwd = path
     name = name or wt
     meta["agent.worktree"] = path
     meta["agent.branch"] = branch
+    meta["agent.repo"] = root
+    if opt("copy") then copy_files(opt("copy"), root, path) end
+    if opt("teardown") then meta["agent.teardown"] = opt("teardown") end
+    setup = opt("setup")
+    local env = { SWARM_REPO = root }
+    if opt("port") then
+      env.PORT = tostring(opt("port") == true and raw.unused_port() or opt("port"))
+      meta["agent.port"] = env.PORT
+    end
+    for k, v in pairs(o.env or {}) do env[k] = v end
+    o = setmetatable({ env = env }, { __index = o })
   end
+  if o.quiet then meta.quiet = "1" end
   local words = { program }
   for _, a in ipairs(o.args or {}) do table.insert(words, q(a)) end
   if o.prompt then table.insert(words, q(o.prompt)) end
-  local s = swarm.new{ name = name, cwd = cwd, input = table.concat(words, " "), open = o.open,
+  local line = table.concat(words, " ")
+  -- The setup runs in the session, where its output can be seen; the agent starts if it worked.
+  if setup then line = q(raw.swarmctl) .. " agent-setup " .. q(kind) .. " " .. q(setup) .. " && " .. line end
+  local s = swarm.new{ name = name, cwd = cwd, input = line, open = o.open,
                        group = o.group or "agents", meta = meta, env = o.env }
   return s
 end
@@ -840,7 +961,48 @@ function agent.last_reply(session)
   return info.reply, info
 end
 
-for _, k in ipairs({ "state", "list", "start", "send", "wait", "last_reply" }) do
+-- Ends an agent's session and takes its worktree away, unless that would lose work.
+function agent.finish(session, o)
+  if type(session) == "table" and session.session then
+    o = o or session
+    session = session.session
+  end
+  o = o or {}
+  local s = swarm.session(type(session) == "table" and session.id or session)
+  if not s then return nil, "no such session" end
+  local path, branch, root = s.meta and s.meta["agent.worktree"], s.meta and s.meta["agent.branch"], s.meta and s.meta["agent.repo"]
+  if not path then
+    swarm.remove(s.id)
+    return { session = s.name }
+  end
+  if not root then
+    local r = swarm.exec({ "git", "rev-parse", "--path-format=absolute", "--git-common-dir" }, { cwd = path })
+    root = r and r.ok and trim(r.stdout):match("^(.*)/%.git$")
+    if not root then return nil, "can't find the repository of " .. path end
+  end
+  local left = swarm.exec({ "git", "status", "--porcelain" }, { cwd = path })
+  if not (left and left.ok) then return nil, "git status in " .. path .. ": " .. trim(left and left.stderr) end
+  if trim(left.stdout) ~= "" and not o.force then
+    return nil, "uncommitted changes in " .. path .. ":\n" .. trim(left.stdout)
+  end
+  swarm.remove(s.id)
+  local teardown = o.teardown
+  if teardown == nil then teardown = s.meta["agent.teardown"] end
+  if teardown then
+    local env = { SWARM_REPO = root, PORT = s.meta["agent.port"] }
+    local r = swarm.exec(teardown, { cwd = path, env = env })
+    if not (r and r.ok) then return nil, "teardown failed, the worktree is still there: " .. trim(r and (r.stderr ~= "" and r.stderr or r.stdout)) end
+  end
+  local cmd = { "git", "worktree", "remove", path }
+  if o.force then table.insert(cmd, 4, "--force") end
+  local r = swarm.exec(cmd, { cwd = root })
+  if not r.ok then return nil, "git worktree remove: " .. trim(r.stderr) end
+  -- -d keeps a branch whose commits aren't merged anywhere.
+  local gone = branch and swarm.exec({ "git", "branch", "-d", branch }, { cwd = root }).ok or false
+  return { session = s.name, worktree = path, branch = branch, branch_deleted = gone }
+end
+
+for _, k in ipairs({ "state", "list", "start", "send", "wait", "last_reply", "finish" }) do
   agent[k] = wrap("swarm.agent." .. k, agent[k])
 end
 for _, k in ipairs({ "badge", "broadcast", "find" }) do
@@ -887,7 +1049,6 @@ function swarm.segment_every(name, seconds, fn, opts)
 end
 
 -- ---- Agent pipelines ----
-local yes_keys = { claude = { "enter" }, codex = { "y" } }
 local finished = { done = true, error = true }
 
 local function approves(rule, ev, s)
@@ -924,10 +1085,11 @@ function agent.drive(list, o)
   local function waiting(ev)
     local s = pending[ev.session_id]
     local max = o.max_approvals
-    if o.approve and (not max or approvals < max) and approves(o.approve, ev, s) then
+    local yes = raw.agent_keys(ev.agent)
+    if o.approve and yes and (not max or approvals < max) and approves(o.approve, ev, s) then
       approvals = approvals + 1
       swarm.log("info", "approved for " .. s.name .. ": " .. (ev.msg or ev.kind or "?"))
-      swarm.send_key{ session = s.id, keys = yes_keys[ev.agent] or { "enter" } }
+      swarm.send_key{ session = s.id, keys = yes }
     elseif o.on_waiting then
       o.on_waiting(ev, s)
     elseif o.notify ~= false then
@@ -952,7 +1114,11 @@ function agent.drive(list, o)
     elseif ev.state == "waiting" then waiting(ev) end
   end
   for id, s in pairs(pending) do
-    if o.interrupt ~= false then pcall(swarm.send_key, { session = id, keys = { "escape" } }) end
+    if o.interrupt ~= false then
+      local a = agent.state(id)
+      local _, stop = raw.agent_keys(a and a.agent)
+      pcall(swarm.send_key, { session = id, keys = stop })
+    end
     pending[id] = nil
     results[id] = { session = s, name = s.name, state = "timeout", ok = false, reply = agent.last_reply(id),
                     worktree = s.meta and s.meta["agent.worktree"], branch = s.meta and s.meta["agent.branch"] }
@@ -967,6 +1133,9 @@ local step_opts = { "approve", "max_approvals", "timeout", "on_waiting", "on_don
 
 -- Starts one agent and waits for it: the result has ok, state, reply, session.
 function agent.run(o)
+  o = copy(o)
+  -- The script gets the result: no "finished" notification for each helper.
+  if o.quiet == nil then o.quiet = true end
   local s = agent.start(o)
   return agent.drive({ s }, o)[1]
 end
@@ -977,7 +1146,8 @@ function agent.parallel(list, o)
   local started = {}
   for i, def in ipairs(list) do
     local d = copy(def)
-    for _, k in ipairs({ "agent", "cwd", "args", "group" }) do if d[k] == nil then d[k] = o[k] end end
+    for _, k in ipairs({ "agent", "cwd", "args", "group", "quiet" }) do if d[k] == nil then d[k] = o[k] end end
+    if d.quiet == nil then d.quiet = true end
     if d.worktree == true then d.worktree = (d.name or ("agent" .. i)) .. "-" .. os.date("%H%M%S") end
     started[i] = agent.start(d)
   end
@@ -993,7 +1163,7 @@ function agent.pipeline(steps, o)
     local function prep(def, j)
       local d = copy(def)
       if type(d.prompt) == "function" then d.prompt = d.prompt(prev, j) end
-      for _, k in ipairs({ "agent", "cwd", "args" }) do if d[k] == nil then d[k] = o[k] end end
+      for _, k in ipairs({ "agent", "cwd", "args", "quiet" }) do if d[k] == nil then d[k] = o[k] end end
       for _, k in ipairs(step_opts) do if d[k] == nil then d[k] = o[k] end end
       return d
     end

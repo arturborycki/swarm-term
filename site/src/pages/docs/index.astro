@@ -82,6 +82,16 @@ const toc = [
         <strong>Move Pane to Tab…</strong> (choose the tab in Go to Anything), <strong>Move Pane to New Window</strong>{' '}
         and <strong>Move Tab to New Window</strong>.
       </p>
+      <p>
+        To type into several panes at once, choose <strong>Edit → Synchronize Inputs</strong>: every pane in this tab
+        (⌥⌘I) or in all tabs gets what you type, until you turn it off there. A link icon on the tab shows that it's on.
+      </p>
+      <h3 id="code-review">Code review</h3>
+      <p>
+        <strong>Toggle Code Review</strong> (⇧⌘+, or in the command palette) opens the changes in the git repository of
+        the pane you're in beside your sessions, with each file's diff: handy for reading what a coding agent did before
+        you commit it. It works for repositories on this Mac.
+      </p>
       <h3 id="layouts">Layouts</h3>
       <p>
         A layout is a set of tabs to start together: each tab's panes, on this Mac or a host, in a folder, maybe running
@@ -230,6 +240,13 @@ run = "tail -f /var/log/app.log"</pre>
         do this over ssh: if you get “Access denied”, ask one to run{' '}
         <code>sudo loginctl enable-linger &lt;your user&gt;</code>.
       </p>
+      <h3 id="send-files">Files and screenshots</h3>
+      <p>
+        Drop files on a remote session and Swarm copies them to the host over ssh, then types where they landed. With an
+        image on the clipboard, ⌘V in a program running on the host does the same: paste a screenshot into Claude Code
+        on a server as you would on this Mac. Copies go to <code>~/.cache/swarm/uploads/</code> on the host, and stay
+        there until you delete them.
+      </p>
       <h3 id="ports">Ports and forwarding</h3>
       <p>
         When a program in a session listens on a port, such as a development server on 3000, Go to Anything (⌘P) lists
@@ -343,6 +360,7 @@ tar -xzf swarmd-{VERSION}-linux-x86_64.tar.gz && rm swarmd-{VERSION}-linux-x86_6
           <tr><td><code>swarmctl ask why did this fail</code></td><td>Ask Claude about this session's output. Uses Claude Code, and sends it that text.</td></tr>
           <tr><td><code>swarmctl do watch.lua</code></td><td>Run a Lua script that drives sessions and reacts to their events, or a custom action from <code>init.lua</code> (see <a href="#lua">Lua</a>).</td></tr>
           <tr><td><code>swarmctl config check</code></td><td>Load <code>init.lua</code> without changing anything and report its mistakes. <code>swarmctl actions</code> lists your actions, and <code>swarmctl repl</code> is a live Lua prompt.</td></tr>
+          <tr><td><code>swarmctl config types</code></td><td>Completion and checks for <code>swarm.…</code> in editors that use the Lua language server.</td></tr>
           <tr><td><code>swarmctl service up</code></td><td>Start the scripts <code>init.lua</code> declares as services; the daemon keeps them running. <code>start</code>, <code>stop</code>, <code>restart</code>, <code>ls</code> and <code>logs</code> too.</td></tr>
           <tr><td><code>swarmctl guard init zsh</code></td><td>Shell code that checks each command line against your <a href="/docs/lua/#command-guards">guards</a> before it runs (bash and fish too).</td></tr>
           <tr><td><code>swarmctl secrets init zsh</code></td><td>Shell code that loads a project's <a href="/docs/lua/#secrets">secrets</a> when you enter its folder. <code>secrets set</code> saves one in the Keychain, <code>secrets run</code> runs one command with them.</td></tr>
@@ -365,7 +383,8 @@ tar -xzf swarmd-{VERSION}-linux-x86_64.tar.gz && rm swarmd-{VERSION}-linux-x86_6
       <p>
         Swarm reads <code>~/.config/swarm/init.lua</code> (or <code>$XDG_CONFIG_HOME/swarm/init.lua</code>, or the file
         <code>$SWARM_CONFIG</code> names). It binds keys, groups them into sequences and modes, and defines your own
-        actions. Nothing needs to be in it: start the file when there's something to change.
+        actions. Nothing needs to be in it. <strong>Swarm → Open Configuration (init.lua)</strong> opens it in your
+        editor, and starts one with a few examples if you have none.
       </p>
       <pre class="term"><span class="d">-- ~/.config/swarm/init.lua</span>
 swarm.action{'{'}
@@ -411,7 +430,7 @@ listening: 1 handler, every session; Ctrl-C to stop</pre>
         <li><strong>React:</strong> to <a href="/docs/lua/#events">events</a>, lines of <a href="/docs/lua/#watching-output">output</a>, changed <a href="/docs/lua/#watching-files">files</a> and <a href="/docs/lua/#timers">cron schedules</a>, or to <a href="/docs/lua/#webhooks">webhooks</a> from GitHub and CI.</li>
         <li><strong>Drive the app:</strong> <a href="/docs/lua/#the-app">split, focus and zoom</a>, start <a href="/docs/lua/#layouts">layouts</a>, and save and restore <a href="/docs/lua/#workspaces">workspaces</a>, the tabs you have open with their folders and commands.</li>
         <li><strong>Show things:</strong> <a href="/docs/lua/#badges">badges</a> on tabs, <a href="/docs/lua/#status-segments">segments</a> in pane headers, <a href="/docs/lua/#links-in-output">links</a> in output and <a href="/docs/lua/#panels">panels</a> with buttons. <code>swarm.agent.board()</code> is a panel of your running coding agents, with Approve and Stop.</li>
-        <li><strong>Coding agents:</strong> start them in <a href="/docs/lua/#coding-agents">git worktrees</a>, chain them into <a href="/docs/lua/#pipelines">pipelines</a>, <a href="/docs/lua/#asking-claude">ask Claude</a> about what a session shows, and give agents Swarm's tools through <a href="/docs/lua/#coding-agents-through-mcp">MCP</a>.</li>
+        <li><strong>Coding agents:</strong> start them in <a href="/docs/lua/#worktrees">git worktrees</a> that are set up and cleaned away for you, chain them into <a href="/docs/lua/#pipelines">pipelines</a>, <a href="/docs/lua/#asking-claude">ask Claude</a> about what a session shows, and give agents Swarm's tools through <a href="/docs/lua/#coding-agents-through-mcp">MCP</a>. <a href="/docs/lua/#other-agents">Any agent</a> that reports its state can be followed.</li>
         <li><strong>Commands and tests:</strong> <a href="/docs/lua/#running-commands">run commands</a>, read <a href="/docs/lua/#test-results">test results</a>, and name or free the ports of <a href="/docs/lua/#development-servers">development servers</a>.</li>
         <li><strong>Notify:</strong> on the desktop, by ntfy or a webhook, with <a href="/docs/lua/#notifications-and-http">quiet hours</a> and a summary of what finished while you were away.</li>
         <li><strong>Stay safe:</strong> <a href="/docs/lua/#secrets">secrets</a> from the Keychain or 1Password that load with a project's folder, <a href="/docs/lua/#command-guards">guards</a> that ask before a risky command, and <a href="/docs/lua/#project-files">project files</a> that run only once you trust them.</li>
