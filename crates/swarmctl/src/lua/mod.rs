@@ -455,13 +455,9 @@ impl Runtime {
                 return self.state.borrow().config.clone();
             }
         };
-        match project::trust_of(&file, &text) {
-            project::Trust::Trusted => {}
-            t => {
-                let why = if t == project::Trust::Changed { "changed since you trusted it" } else { "not trusted" };
-                self.state.borrow_mut().config.warn("", format!("{shown} is {why}; read it, then run swarmctl project trust"));
-                return self.state.borrow().config.clone();
-            }
+        if let Some(why) = project::trust_of(&file, &text).why() {
+            self.state.borrow_mut().config.warn("", format!("{shown} is {why}; read it, then run swarmctl project trust"));
+            return self.state.borrow().config.clone();
         }
         {
             let mut st = self.state.borrow_mut();

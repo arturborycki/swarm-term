@@ -75,6 +75,24 @@ pub fn trust_of(file: &Path, text: &[u8]) -> Trust {
     }
 }
 
+/// The project file for `dir` that doesn't load, and why: "not trusted" or "changed since…".
+pub fn untrusted(dir: &Path) -> Option<(String, &'static str)> {
+    let file = find(dir)?;
+    let why = trust_of(&file, &std::fs::read(&file).ok()?).why()?;
+    Some((file.display().to_string(), why))
+}
+
+impl Trust {
+    /// Why a file doesn't load (`None`: it does).
+    pub fn why(self) -> Option<&'static str> {
+        match self {
+            Trust::Trusted => None,
+            Trust::Untrusted => Some("not trusted"),
+            Trust::Changed => Some("changed since you trusted it"),
+        }
+    }
+}
+
 /// Trusts `file` as it is now.
 pub fn trust(file: &Path) -> std::io::Result<()> {
     let text = std::fs::read(file)?;

@@ -2565,7 +2565,13 @@ async fn do_cmd(host: &Option<String>, req: DoRequest) -> Result<i32> {
             let name = req.script.unwrap_or_default();
             report_config_errors(&cfg);
             let Some(action) = cfg.actions.get(&name) else {
-                return Err(Exit(2, format!("no action named {name:?} in {} (see swarmctl actions)", cfg.path)).into());
+                // It may well be in the project's file, which only loads once it's trusted.
+                let untrusted = std::env::current_dir().ok().and_then(|d| lua::project::untrusted(&d));
+                let hint = match untrusted {
+                    Some((file, why)) => format!("no action named {name:?}: {file} is {why}; read it, then run swarmctl project trust"),
+                    None => format!("no action named {name:?} in {} (see swarmctl actions)", cfg.path),
+                };
+                return Err(Exit(2, hint).into());
             };
             let mut args = lua::config::parse_cli_words(action, &req.args).map_err(|e| Exit(2, e))?;
             if let (Some(serde_json::Value::Object(extra)), Some(obj)) = (extra, args.as_object_mut()) {

@@ -2457,3 +2457,47 @@ fn a_board_can_stay_out_of_sight_until_there_is_an_agent() {
     let _ = board.kill();
     let _ = board.wait();
 }
+
+#[test]
+fn an_action_in_a_file_that_isnt_trusted_says_so() {
+    let env = Env::new();
+    let file = env.dir.path().join("scripts/.swarm.lua");
+    std::fs::write(&file, "swarm.action{ name = 'hi', title = 'Hi', run = function() return 'hi' end }\n").unwrap();
+    let want = |why: &str| format!("no action named \"hi\": {} is {why}; read it, then run swarmctl project trust", file.display());
+    assert!(env.run(&["do", "hi"]).err().contains(&want("not trusted")), "{:?}", env.run(&["do", "hi"]));
+    env.run(&["project", "trust"]).ok();
+    assert_eq!(env.run(&["do", "hi"]).ok().json(), "hi");
+    std::fs::write(&file, "swarm.action{ name = 'hi', title = 'Hi', run = function() return 'ho' end }\n").unwrap();
+    assert!(env.run(&["do", "hi"]).err().contains(&want("changed since you trusted it")));
+}
+
+/// A daemon from long ago: it greets, answers what it knows, and is silent about the rest.
+#[test]
+fn a_daemon_that_is_too_old_is_an_error_not_a_wait() {
+    use swarm_proto::{ServerMsg, frame::{read_frame, write_frame}};
+    let dir = tempfile::Builder::new().prefix("swo").tempdir_in("/tmp").unwrap();
+    std::fs::create_dir_all(dir.path().join("run")).unwrap();
+    std::fs::set_permissions(dir.path().join("run"), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let rt = runtime();
+    let sock = dir.path().join("run/swarmd.sock");
+    let listener = { let _guard = rt.enter(); tokio::net::UnixListener::bind(&sock).unwrap() };
+    rt.spawn(async move {
+        loop {
+            let (s, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let (mut rd, mut wr) = s.into_split();
+                let _ = read_frame::<_, swarm_proto::ClientMsg>(&mut rd).await;
+                let hello = ServerMsg::Welcome { proto: swarm_proto::PROTOCOL_VERSION, daemon_version: "0.1.0".into(), hostname: "old".into(), os: "linux-x86_64".into() };
+                let _ = write_frame(&mut wr, &hello).await;
+                while let Ok(Some(_)) = read_frame::<_, swarm_proto::ClientMsg>(&mut rd).await {}
+            });
+        }
+    });
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_swarmctl"));
+    cmd.args(["events"]).stdin(Stdio::null());
+    Env::vars(&mut cmd, dir.path());
+    let began = std::time::Instant::now();
+    let r = Run(cmd.output().unwrap());
+    assert!(r.err().contains("swarmd 0.1.0 on old doesn't answer"), "{r:?}");
+    assert!(began.elapsed() < Duration::from_secs(20), "{:?}", began.elapsed());
+}
