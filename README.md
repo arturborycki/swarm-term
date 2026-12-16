@@ -43,6 +43,8 @@ brew install --cask arturborycki/swarm/swarm
 - **An inbox for your agents:** the menu bar icon lists every session that
   needs you, on every host; a notification opens its session, and when Claude
   Code asks for permission, "Allow Once" answers it without switching apps.
+  View → Agent Board lists the agents beside your sessions, with Approve and
+  Stop.
 - **Watch, share, export:** watch any session read-only, let another user on
   the machine watch one (`swarmctl share`), save a session's output as a web
   page, or record it for asciinema.

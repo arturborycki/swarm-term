@@ -2194,6 +2194,13 @@ print("bare", swarm.agent.finish{{ session = two }}.branch_deleted)
 local bad = start{{ worktree = "bad", setup = "echo no luck; exit 3" }}
 local ev = swarm.agent.wait{{ session = bad.id, state = {{ "error", "waiting", "done" }}, timeout = 15 }}
 print("failed", ev and ev.state, ev and ev.msg)
+-- A name that's taken says so, whether by a branch or a folder.
+swarm.exec({{ "git", "branch", "swarm/taken" }}, {{ cwd = "{repo}" }})
+local ok, taken = pcall(start, {{ worktree = "taken" }})
+print("taken", ok, tostring(taken):find("the branch swarm/taken exists already", 1, true) ~= nil)
+swarm.exec("mkdir {repo}-there && touch {repo}-there/x")
+ok, taken = pcall(start, {{ worktree = "there" }})
+print("there", ok, tostring(taken):find("repo-there' already exists", 1, true) ~= nil)
 print("outside", pcall(start, {{ worktree = "three", copy = "../x" }}))
 "#,
             repo = repo.display()
@@ -2201,7 +2208,7 @@ print("outside", pcall(start, {{ worktree = "three", copy = "../x" }}))
     );
     let r = env.run(&["do", &script]);
     let out = r.ok().out();
-    let want = "prepared\ttrue\ndirty\tnil\ttrue\ttrue\nfinished\tnil\tswarm/one\tfalse\tnil\tfalse\ntorn down\ttrue\nbare\ttrue\nfailed\terror\tsetup failed (exit 3): echo no luck; exit 3\noutside\tfalse\t";
+    let want = "prepared\ttrue\ndirty\tnil\ttrue\ttrue\nfinished\tnil\tswarm/one\tfalse\tnil\tfalse\ntorn down\ttrue\nbare\ttrue\nfailed\terror\tsetup failed (exit 3): echo no luck; exit 3\ntaken\tfalse\ttrue\nthere\tfalse\ttrue\noutside\tfalse\t";
     assert!(out.starts_with(want), "{out}\n--- want\n{want}");
     assert!(out.contains("a path inside the repository"), "{out}");
     assert!(repo.join(".env").exists() && env.dir.path().join("repo-bad").exists());
@@ -2247,4 +2254,25 @@ print(table.concat(out, "\n"))
     std::fs::write(dir.join(".luarc.json"), "{}").unwrap();
     assert!(env.run(&["config", "types"]).ok().out().contains("is yours"));
     assert_eq!(std::fs::read_to_string(dir.join(".luarc.json")).unwrap(), "{}");
+}
+
+#[test]
+fn the_board_command_shows_the_panel_until_its_parent_ends() {
+    let env = Env::new();
+    let rt = runtime();
+    let app = env.client(&rt);
+    let mut msgs = rt.block_on(app.subscribe_app(true, false)).unwrap();
+    // A parent that goes away without stopping it, as an app that crashes does.
+    let mut parent = Command::new("/bin/sh");
+    parent.args(["-c", &format!("'{}' board --with-parent & sleep 3", env!("CARGO_BIN_EXE_swarmctl"))]);
+    Env::vars(&mut parent, env.dir.path());
+    let mut parent = parent.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let mut next = || rt.block_on(async { tokio::time::timeout(Duration::from_secs(10), msgs.recv()).await.unwrap().unwrap() });
+    let shown = next();
+    let args: Value = serde_json::from_str(&shown.args).unwrap();
+    assert_eq!((shown.name.as_str(), &args["name"], &args["items"][0]["text"]), ("panel.set", &Value::from("agents"), &Value::from("No agents running")));
+    parent.wait().unwrap();
+    // It takes its panel away as it ends.
+    let gone: Value = serde_json::from_str(&next().args).unwrap();
+    assert_eq!((&gone["name"], gone.get("title").is_none_or(Value::is_null)), (&Value::from("agents"), true), "{gone}");
 }

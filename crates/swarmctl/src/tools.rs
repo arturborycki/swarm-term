@@ -285,6 +285,20 @@ pub async fn ask_cmd(host: &Option<String>, session: Option<String>, lines: Opti
     Ok(0)
 }
 
+/// Ends this process as Ctrl-C does once the one that started it is gone, however it went.
+pub fn end_with_parent() {
+    let parent = unsafe { libc::getppid() };
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            if unsafe { libc::getppid() } != parent {
+                unsafe { libc::raise(libc::SIGINT) };
+                return;
+            }
+        }
+    });
+}
+
 /// The Lua behind a workspace command.
 pub fn workspace_script(cmd: &WorkspaceCmd) -> (&'static str, Vec<String>) {
     match cmd {

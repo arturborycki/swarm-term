@@ -381,6 +381,14 @@ enum Cmd {
         #[command(subcommand)]
         cmd: tools::WorkspaceCmd,
     },
+    /// Show the coding agents in a panel in the app, with buttons to approve and stop them,
+    /// until Ctrl-C.
+    #[cfg(feature = "lua")]
+    Board {
+        /// End when the program that started it does (the app's View → Agent Board).
+        #[arg(long, hide = true)]
+        with_parent: bool,
+    },
     /// A Lua prompt connected to your sessions, for trying things out.
     #[cfg(feature = "lua")]
     Repl {
@@ -719,6 +727,25 @@ async fn run(cli: Cli) -> Result<i32> {
         Cmd::Test { failed, format, command } => return tools::test_cmd(*failed, format.as_deref(), command, cli.json).await,
         Cmd::Secrets { cmd } => return tools::secrets_cmd(cmd, cli.json).await,
         Cmd::Ask { session, lines, model, question } => return tools::ask_cmd(&cli.host, session.clone(), *lines, model.clone(), question).await,
+        Cmd::Board { with_parent } => {
+            if *with_parent {
+                tools::end_with_parent();
+            }
+            let req = DoRequest {
+                script: None,
+                args: Vec::new(),
+                eval: Some("swarm.agent.board()".into()),
+                json_args: None,
+                origin: "api".into(),
+                keybinding: None,
+                session: None,
+                all: true,
+                run_for: None,
+                fail_fast: false,
+                json: false,
+            };
+            return do_cmd(&cli.host, req).await;
+        }
         Cmd::Workspace { cmd } => {
             let (code, args) = tools::workspace_script(cmd);
             let req = DoRequest {
@@ -1152,7 +1179,7 @@ async fn run(cli: Cli) -> Result<i32> {
         // Handled before connecting.
         Cmd::Agents { .. } | Cmd::AgentHook { .. } | Cmd::AgentSetup { .. } | Cmd::Up { .. } | Cmd::Do { .. } | Cmd::Config { .. } | Cmd::Actions | Cmd::Service { .. } | Cmd::Project { .. } | Cmd::Guard { .. } | Cmd::Pkg { .. } | Cmd::Mcp => Ok(0),
         #[cfg(feature = "lua")]
-        Cmd::Test { .. } | Cmd::Secrets { .. } | Cmd::Ask { .. } | Cmd::Workspace { .. } | Cmd::Repl { .. } => Ok(0),
+        Cmd::Test { .. } | Cmd::Secrets { .. } | Cmd::Ask { .. } | Cmd::Workspace { .. } | Cmd::Board { .. } | Cmd::Repl { .. } => Ok(0),
         Cmd::Daemon { cmd } => match cmd {
             DaemonCmd::Status | DaemonCmd::Start => {
                 client.ping().await?;
