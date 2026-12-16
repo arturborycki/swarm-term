@@ -1,4 +1,4 @@
-export const VERSION = '0.1.18';
+export const VERSION = '0.1.19';
 export const REPO = 'https://github.com/arturborycki/swarm-term';
 /** The app's source: the Warp fork (AGPL-3.0). */
 export const APP_REPO = 'https://github.com/arturborycki/swarm-app';
@@ -10,8 +10,8 @@ export const DMG = `https://swarm-term.com/download/Swarm-${VERSION}.dmg`;
 /** Linux builds of swarmd, swarm-shim and swarmctl, for installing on a server by hand (scripts/make-linux-tarballs.sh). */
 export const linuxTarball = (arch: 'x86_64' | 'aarch64') =>
   `https://swarm-term.com/download/swarmd-${VERSION}-linux-${arch}.tar.gz`;
-export const LINUX_SHA256_X86_64 = 'd2afac59fd98d5598e7fa61b88f571860ac3b5c523d1b23e2c946a7f22940ac7';
-export const LINUX_SHA256_AARCH64 = '9ae0b6181b5afd55e7ae0734d9061176de83e514ae39af1253f4f771ad31a50c';
+export const LINUX_SHA256_X86_64 = '53c26f250d2a8ce5a3f671fc66634ab2a77a8ad2138123fa9c1bd52a260c0199';
+export const LINUX_SHA256_AARCH64 = '43fdbc91e3d9e1f5a54020bac10b9ae487d96be054387f7c83bbb3b14f228e85';
 /** The DMG's SHA-256 and the Ed25519 signature the app checks before installing it (scripts/sign-update.sh). */
-export const DMG_SHA256 = '58296256a5d531c1f325b13e51de4f3ac750dec7441867d46b03130e49037e59';
-export const DMG_SIGNATURE = 'eqrvWnXQwMARQfNuv5fzh1TVmtVkEJf4XY/z6uoXDeJjj4jl6NxRKnyrcWGb9CG3a5ciiSwCuMA2mBg+WyhgBw==';
+export const DMG_SHA256 = 'bf4534948e3b5efe7d833d384b3814307f855dbc65d1cfa8a229852e49a2eefb';
+export const DMG_SIGNATURE = 'BQeiRqtNnod1bP5NB676jVhJo35CsIau2HR5d4I8W35PFtvvoRjdh1W0IHb01XsGYVgb/o3Pm38nNWGxl4p+Aw==';
