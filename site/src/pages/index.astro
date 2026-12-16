@@ -16,6 +16,7 @@ const shots = Object.entries(
     return { src: mod.default, label: caption?.label ?? file, alt: caption?.alt ?? '' };
   });
 import StarLink from '../components/StarLink.astro';
+import DemoVideo from '../components/DemoVideo.astro';
 import { APP_REPO, DMG, LINUX_SHA256_X86_64, REPO, REPO_PUBLIC, VERSION, linuxTarball } from '../site';
 const tarballName = `swarmd-${VERSION}-linux-x86_64.tar.gz`;
 // Checks the archive against its published checksum before unpacking it.
@@ -163,13 +164,14 @@ const faqPage = {
   </section>
 
   <section class="frame shot">
+    <DemoVideo fig="fig. 1" />
     <figure class="fig">
-      <div class="fig-bar"><span>[ fig. 1 · four sessions, one window ]</span><span>swarm {VERSION}</span></div>
-      <Image src={hero} alt="The Swarm app: a sidebar of four sessions (swarm-term, release, web, notes) beside a terminal showing git log, a passing cargo test and swarmctl ls." widths={[800, 1280, 1920, 2560]} sizes="(max-width: 1200px) 100vw, 1120px" loading="eager" />
+      <div class="fig-bar"><span>[ fig. 2 · four sessions, one window ]</span><span>swarm {VERSION}</span></div>
+      <Image src={hero} alt="The Swarm app: a sidebar of four sessions (swarm-term, release, web, notes) beside a terminal showing git log, a passing cargo test and swarmctl ls." widths={[800, 1280, 1920, 2560]} sizes="(max-width: 1200px) 100vw, 1120px" />
     </figure>
     {shots.map((shot, n) => (
       <figure class="fig">
-        <div class="fig-bar"><span>[ fig. {n + 2} · {shot.label} ]</span><span>swarm {VERSION}</span></div>
+        <div class="fig-bar"><span>[ fig. {n + 3} · {shot.label} ]</span><span>swarm {VERSION}</span></div>
         <Image src={shot.src} alt={shot.alt} widths={[800, 1280, 1920, 2560]} sizes="(max-width: 1200px) 100vw, 1120px" />
       </figure>
     ))}
@@ -256,7 +258,10 @@ const faqPage = {
           Bind keys, add your own actions, and write scripts that react to what your sessions do: rerun tests when a
           file changes, show a red CI run on its tab, or watch your coding agents from a panel with an Approve button.
         </p>
-        <a class="btn" href="/docs/lua/">Lua reference</a>
+        <div class="actions">
+          <a class="btn" href="/docs/lua/">Lua reference</a>
+          <a class="btn" href="/blog/why-lua/">Why Lua?</a>
+        </div>
       </div>
       <pre class="term" aria-label="Example Lua script" set:html={luaSample} />
     </div>

@@ -1,7 +1,7 @@
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
   // Workers serves dist/ as static assets. worker/index.ts runs only for the
-  // paths in run_worker_first: the forms, download counting and the update feed.
+  // paths in run_worker_first: the forms, download counting, the update feed and the video.
   "name": "swarm-term",
   "main": "./worker/index.ts",
   "compatibility_date": "2026-11-01",
@@ -13,7 +13,7 @@
     "directory": "./dist",
     "binding": "ASSETS",
     "not_found_handling": "404-page",
-    "run_worker_first": ["/api/*", "/download/*", "/releases/latest.json"]
+    "run_worker_first": ["/api/*", "/download/*", "/releases/latest.json", "/video/*"]
   },
   // Issue reports. A Worker may only mail verified Email Routing destinations, so
   // it sends to the one info@swarm-term.com forwards to, kept out of the

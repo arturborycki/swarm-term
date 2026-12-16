@@ -1,0 +1,62 @@
+---
+// The one-minute demo, recorded from the app. Its words are on screen; the
+// steps are written out below it for people who can't watch it.
+
+interface Props {
+  fig?: string;
+}
+const { fig = 'demo' } = Astro.props;
+---
+
+<figure class="fig demo">
+  <div class="fig-bar"><span>[ {fig} · swarm in a minute ]</span><span>0:59 · no sound</span></div>
+  <video controls muted playsinline preload="none" width="1920" height="1200" poster="/video/swarm-demo.jpg" aria-label="One-minute demo of Swarm, described below">
+    <source src="/video/swarm-demo.mp4" type="video/mp4" />
+    <a href="/video/swarm-demo.mp4">Download the video</a>
+  </video>
+  <figcaption>
+    <details>
+      <summary>What the video shows</summary>
+      <ol>
+        <li>A long job starts in a tab. Swarm quits. When it opens again, the job has carried on without it.</li>
+        <li>A few lines in <code>init.lua</code> define the command <code>dev</code>. Running <code>swarmctl do dev</code> opens two more panes and starts a web server and a git log in them.</li>
+        <li>A script runs <code>cargo test</code> on every save. A mistake in <code>src/lib.rs</code> shows "1 failed, 2 passed" with the file and line; undoing it shows "3 passed".</li>
+        <li><code>swarm.agent.board()</code> lists two coding agents beside the terminal. One asks to run the tests, and Approve in the panel lets it continue.</li>
+      </ol>
+      <p>Recorded from Swarm 0.1.18. The two agents are small stand-in scripts that report their state as Claude Code and Codex do, and a script sent the approval that the highlighted button sends.</p>
+    </details>
+  </figcaption>
+</figure>
+
+<style>
+  video {
+    display: block;
+    width: 100%;
+    height: auto;
+    background: #101217;
+  }
+
+  figcaption {
+    padding: 10px 14px;
+    border-top: 1px solid var(--line);
+    font-size: 14px;
+    color: var(--ink-2);
+  }
+
+  summary {
+    cursor: pointer;
+    font-family: var(--mono);
+    font-size: 12px;
+  }
+
+  ol {
+    padding-left: 20px;
+    display: grid;
+    gap: 6px;
+  }
+
+  code {
+    font-family: var(--mono);
+    font-size: 0.9em;
+  }
+</style>

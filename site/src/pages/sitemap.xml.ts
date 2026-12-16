@@ -1,8 +1,9 @@
 import type { APIRoute } from 'astro';
 import { GUIDES } from '../guides';
+import { POSTS } from '../posts';
 
 // Pages for search engines; confirmation and error pages are noindex and left out.
-const PAGES = ['/', '/docs/', '/docs/lua/', ...GUIDES.map((guide) => guide.href), '/changelog/', '/news/', '/report/', '/privacy/'];
+const PAGES = ['/', '/docs/', '/docs/lua/', ...GUIDES.map((guide) => guide.href), '/blog/', ...POSTS.map((post) => post.href), '/changelog/', '/news/', '/report/', '/privacy/'];
 
 export const GET: APIRoute = ({ site }) => {
   const lastmod = new Date().toISOString().slice(0, 10);

@@ -8,6 +8,9 @@ output.
 
 ![Swarm: a local zsh session beside a session on a Linux server running btm, in one split window](site/src/assets/shots/01-splits.png)
 
+**See it:** [a one-minute demo](https://swarm-term.com/blog/why-lua/), with the
+story of why Swarm is scripted in Lua.
+
 **Download:** [swarm-term.com](https://swarm-term.com) or
 [Releases](https://github.com/arturborycki/swarm-term/releases). macOS 13
 Ventura or later, universal (Apple silicon and Intel), signed and notarized
