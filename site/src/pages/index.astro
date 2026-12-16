@@ -56,6 +56,24 @@ const features = [
   },
 ];
 
+const luaSample = `<span class="d">-- rerun the tests on every save</span>
+swarm.watch_files({ "src/**/*.rs" }, function()
+  local r = swarm.tests.run("cargo test")
+  if r and not r.ok then
+    swarm.notify{ title = r.summary, body = r.list[1] }
+  end
+end)
+
+<span class="d">-- say when an agent needs you</span>
+swarm.on("agent", function(ctx, ev)
+  if ev.state == "waiting" then
+    swarm.badge{ text = "needs you", color = "yellow" }
+  end
+end)
+
+<span class="d">-- a panel of every agent, with Approve and Stop</span>
+swarm.agent.board()`;
+
 const faq = [
   {
     q: 'Is Swarm a tmux alternative?',
@@ -79,7 +97,7 @@ const faq = [
   },
   {
     q: 'Can I use it from the command line or in scripts?',
-    a: 'Yes. swarmctl lists, starts, attaches to, renames, dumps and ends sessions, on this Mac or on any host with --host.',
+    a: 'Yes. swarmctl lists, starts, attaches to, renames, dumps and ends sessions, on this Mac or on any host with --host. Lua goes further: init.lua sets your keys and actions, and scripts react to events and output, start coding agents, take webhooks and draw panels in the app. See swarm-term.com/docs/lua/.',
   },
   {
     q: 'Is Swarm free, and what does it need?',
@@ -226,6 +244,21 @@ const faqPage = {
 <span class="d">[ctrl-\ detaches; the build keeps going]</span>
 
 <span class="p">$</span> swarmctl dump release &gt; build.log</pre>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="frame split">
+      <div>
+        <p class="label"># lua <span class="dim">[ init.lua ]</span></p>
+        <h2>Make it yours, then let it work for you</h2>
+        <p class="lede">
+          Bind keys, add your own actions, and write scripts that react to what your sessions do: rerun tests when a
+          file changes, show a red CI run on its tab, or watch your coding agents from a panel with an Approve button.
+        </p>
+        <a class="btn" href="/docs/lua/">Lua reference</a>
+      </div>
+      <pre class="term" aria-label="Example Lua script" set:html={luaSample} />
     </div>
   </section>
 

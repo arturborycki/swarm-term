@@ -1,6 +1,6 @@
 ---
-import Base from '../layouts/Base.astro';
-import { DMG, LINUX_SHA256_AARCH64, LINUX_SHA256_X86_64, VERSION, linuxTarball } from '../site';
+import Base from '../../layouts/Base.astro';
+import { DMG, LINUX_SHA256_AARCH64, LINUX_SHA256_X86_64, VERSION, linuxTarball } from '../../site';
 
 const toc = [
   ['install', 'Install'],
@@ -10,6 +10,7 @@ const toc = [
   ['server-install', 'Install on a server yourself'],
   ['scrollback', 'Scrollback'],
   ['swarmctl', 'swarmctl'],
+  ['lua', 'Lua'],
   ['daemon', 'The daemon'],
   ['troubleshooting', 'Troubleshooting'],
 ];
@@ -21,6 +22,7 @@ const toc = [
       <p class="label"># docs <span class="dim">[ {VERSION} ]</span></p>
       <nav aria-label="Docs">
         {toc.map(([id, title]) => <a href={`#${id}`}>{title}</a>)}
+        <a href="/docs/lua/">Lua reference →</a>
       </nav>
     </aside>
 
@@ -340,6 +342,14 @@ tar -xzf swarmd-{VERSION}-linux-x86_64.tar.gz && rm swarmd-{VERSION}-linux-x86_6
           <tr><td><code>swarmctl ports --free 3000</code></td><td>Stop the program of yours that holds a port.</td></tr>
           <tr><td><code>swarmctl ask why did this fail</code></td><td>Ask Claude about this session's output. Uses Claude Code, and sends it that text.</td></tr>
           <tr><td><code>swarmctl do watch.lua</code></td><td>Run a Lua script that drives sessions and reacts to their events, or a custom action from <code>init.lua</code> (see <a href="#lua">Lua</a>).</td></tr>
+          <tr><td><code>swarmctl config check</code></td><td>Load <code>init.lua</code> without changing anything and report its mistakes. <code>swarmctl actions</code> lists your actions, and <code>swarmctl repl</code> is a live Lua prompt.</td></tr>
+          <tr><td><code>swarmctl service up</code></td><td>Start the scripts <code>init.lua</code> declares as services; the daemon keeps them running. <code>start</code>, <code>stop</code>, <code>restart</code>, <code>ls</code> and <code>logs</code> too.</td></tr>
+          <tr><td><code>swarmctl guard init zsh</code></td><td>Shell code that checks each command line against your <a href="/docs/lua/#command-guards">guards</a> before it runs (bash and fish too).</td></tr>
+          <tr><td><code>swarmctl secrets init zsh</code></td><td>Shell code that loads a project's <a href="/docs/lua/#secrets">secrets</a> when you enter its folder. <code>secrets set</code> saves one in the Keychain, <code>secrets run</code> runs one command with them.</td></tr>
+          <tr><td><code>swarmctl project trust</code></td><td>Let the repository's own <code>.swarm.lua</code> run, after reading it. A changed file needs trusting again.</td></tr>
+          <tr><td><code>swarmctl pkg add github:owner/repo</code></td><td>Add a shared Lua package; <code>update</code>, <code>rm</code> and <code>ls</code> too.</td></tr>
+          <tr><td><code>swarmctl mcp</code></td><td>A Model Context Protocol server, so coding agents can see and drive sessions: <code>claude mcp add swarm -- swarmctl mcp</code>.</td></tr>
+          <tr><td><code>swarmctl meta -s build env=prod</code></td><td>Set a session's metadata, which scripts and the app read (an empty value removes a key).</td></tr>
         </tbody>
       </table>
       <p>
@@ -396,20 +406,20 @@ listening: 1 handler, every session; Ctrl-C to stop</pre>
         runs out, when its session is removed, or on Ctrl-C. An error in a handler is printed and the script keeps
         going, unless <code>--fail-fast</code>.
       </p>
+      <p>The rest of what Lua can do, each with its part of the reference:</p>
+      <ul>
+        <li><strong>React:</strong> to <a href="/docs/lua/#events">events</a>, lines of <a href="/docs/lua/#watching-output">output</a>, changed <a href="/docs/lua/#watching-files">files</a> and <a href="/docs/lua/#timers">cron schedules</a>, or to <a href="/docs/lua/#webhooks">webhooks</a> from GitHub and CI.</li>
+        <li><strong>Drive the app:</strong> <a href="/docs/lua/#the-app">split, focus and zoom</a>, start <a href="/docs/lua/#layouts">layouts</a>, and save and restore <a href="/docs/lua/#workspaces">workspaces</a>, the tabs you have open with their folders and commands.</li>
+        <li><strong>Show things:</strong> <a href="/docs/lua/#badges">badges</a> on tabs, <a href="/docs/lua/#status-segments">segments</a> in pane headers, <a href="/docs/lua/#links-in-output">links</a> in output and <a href="/docs/lua/#panels">panels</a> with buttons. <code>swarm.agent.board()</code> is a panel of your running coding agents, with Approve and Stop.</li>
+        <li><strong>Coding agents:</strong> start them in <a href="/docs/lua/#coding-agents">git worktrees</a>, chain them into <a href="/docs/lua/#pipelines">pipelines</a>, <a href="/docs/lua/#asking-claude">ask Claude</a> about what a session shows, and give agents Swarm's tools through <a href="/docs/lua/#coding-agents-through-mcp">MCP</a>.</li>
+        <li><strong>Commands and tests:</strong> <a href="/docs/lua/#running-commands">run commands</a>, read <a href="/docs/lua/#test-results">test results</a>, and name or free the ports of <a href="/docs/lua/#development-servers">development servers</a>.</li>
+        <li><strong>Notify:</strong> on the desktop, by ntfy or a webhook, with <a href="/docs/lua/#notifications-and-http">quiet hours</a> and a summary of what finished while you were away.</li>
+        <li><strong>Stay safe:</strong> <a href="/docs/lua/#secrets">secrets</a> from the Keychain or 1Password that load with a project's folder, <a href="/docs/lua/#command-guards">guards</a> that ask before a risky command, and <a href="/docs/lua/#project-files">project files</a> that run only once you trust them.</li>
+        <li><strong>Keep going:</strong> <a href="/docs/lua/#services">services</a> keep a script running, after a reboot too, and <a href="/docs/lua/#packages">packages</a> share code from git.</li>
+      </ul>
       <p>
-        Scripts can also take webhooks from GitHub or CI (<code>swarm.serve</code>), read test results
-        (<code>swarm.tests</code>), ask Claude about what a session shows (<code>swarm.ask</code>) and draw panels with
-        buttons beside your sessions (<code>swarm.panel</code>). <code>swarm.agent.board()</code> is one such panel:
-        your running coding agents, with Approve and Stop. <code>swarmctl repl</code> is a live prompt for trying
-        things out.
-      </p>
-      <p>
-        <code>swarm.secrets</code> names environment variables for a project's folder that come from the Keychain or
-        1Password; with <code>eval "$(swarmctl secrets init zsh)"</code> in your shell's setup they're there when you
-        enter the folder and gone when you leave, without showing up in scrollback or history.
-        <code>swarm.set("notify.quiet", "22:00-08:00")</code> sets quiet hours, and <code>notify.digest</code> sums up
-        what finished while you were away. The full API is in{' '}
-        <a href="https://github.com/arturborycki/swarm-term/blob/main/docs/LUA.md">docs/LUA.md</a>.
+        <code>swarmctl repl</code> is a live prompt for trying things out. <a href="/docs/lua/">The Lua reference</a> has
+        every function, event and setting.
       </p>
 
       <h3 id="program-status">Program status</h3>

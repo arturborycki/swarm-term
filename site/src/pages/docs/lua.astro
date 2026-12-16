@@ -1,0 +1,195 @@
+---
+// The Lua reference, from docs/LUA.md in this repository: one text for both places.
+import Base from '../../layouts/Base.astro';
+import { VERSION } from '../../site';
+import { Content, getHeadings } from '../../../../docs/LUA.md';
+
+const toc = getHeadings().filter((h) => h.depth === 2);
+---
+
+<Base
+  title="Swarm Lua reference: key bindings, scripts, agents and automation"
+  description="Configure and automate the Swarm terminal with Lua: key bindings and modes, custom actions, session events, output triggers, coding agent pipelines, webhooks, test results, secrets, panels and services."
+>
+  <div class="frame docs">
+    <aside>
+      <p class="label"># lua <span class="dim">[ {VERSION} ]</span></p>
+      <nav aria-label="Lua reference">
+        <a href="/docs/">← All docs</a>
+        {toc.map((h) => <a href={`#${h.slug}`}>{h.text}</a>)}
+      </nav>
+    </aside>
+    <article class="prose"><Content /></article>
+  </div>
+</Base>
+
+<style>
+  .docs {
+    display: grid;
+    grid-template-columns: 220px minmax(0, 1fr);
+    gap: 56px;
+    padding-top: 64px;
+    padding-bottom: 96px;
+  }
+
+  aside {
+    position: sticky;
+    top: 92px;
+    align-self: start;
+    display: grid;
+    gap: 16px;
+    max-height: calc(100vh - 116px);
+    overflow-y: auto;
+  }
+
+  aside nav {
+    display: grid;
+    gap: 2px;
+    font-family: var(--mono);
+    font-size: 13px;
+  }
+
+  aside nav a {
+    color: var(--ink-2);
+    text-decoration: none;
+    padding: 3px 0;
+  }
+
+  aside nav a:hover {
+    color: var(--ink);
+  }
+
+  .prose {
+    max-width: 760px;
+    min-width: 0;
+  }
+
+  /* The text comes from Markdown, so it doesn't carry this file's scope. */
+  .prose :global(h1) {
+    margin-bottom: 12px;
+  }
+
+  .prose :global(h2) {
+    font-size: 26px;
+    margin: 56px 0 16px;
+    padding-top: 24px;
+    border-top: 1px solid var(--line);
+  }
+
+  .prose :global(h3) {
+    margin: 32px 0 12px;
+  }
+
+  .prose :global(:is(h2, h3)) {
+    scroll-margin-top: 80px;
+  }
+
+  .prose :global(:is(p, li)) {
+    color: var(--ink-2);
+  }
+
+  .prose :global(strong) {
+    color: var(--ink);
+    font-weight: 500;
+  }
+
+  .prose :global(a) {
+    color: var(--accent);
+  }
+
+  .prose :global(code) {
+    font-family: var(--mono);
+    font-size: 0.88em;
+    background: var(--accent-soft);
+    padding: 1px 5px;
+    border-radius: 4px;
+    overflow-wrap: anywhere;
+  }
+
+  .prose :global(pre) {
+    margin: 16px 0;
+    padding: 18px 20px;
+    border-radius: 10px;
+    overflow-x: auto;
+    font-size: 13px;
+    line-height: 1.6;
+    background: var(--code-bg) !important;
+  }
+
+  .prose :global(pre code) {
+    background: none;
+    padding: 0;
+    font-size: inherit;
+    overflow-wrap: normal;
+  }
+
+  .prose :global(table) {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 15px;
+    margin: 16px 0;
+  }
+
+  .prose :global(th) {
+    text-align: left;
+    font-weight: 500;
+    color: var(--ink);
+    padding: 8px 12px 8px 0;
+  }
+
+  .prose :global(th:empty) {
+    padding: 0;
+  }
+
+  .prose :global(td) {
+    border-top: 1px solid var(--line);
+    padding: 10px 12px 10px 0;
+    vertical-align: top;
+    color: var(--ink-2);
+  }
+
+  .prose :global(td:first-child) {
+    width: 38%;
+  }
+
+  @media (max-width: 799px) {
+    .docs {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 24px;
+      padding-top: 40px;
+    }
+
+    aside {
+      position: static;
+      max-height: none;
+    }
+
+    aside nav {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px 16px;
+    }
+  }
+
+  @media (max-width: 599px) {
+    .prose :global(:is(tr, td)) {
+      display: block;
+    }
+
+    .prose :global(thead) {
+      display: none;
+    }
+
+    .prose :global(tr) {
+      border-top: 1px solid var(--line);
+      padding: 8px 0;
+    }
+
+    .prose :global(td),
+    .prose :global(td:first-child) {
+      border-top: 0;
+      padding: 4px 0;
+      width: auto;
+    }
+  }
+</style>
