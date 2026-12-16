@@ -1250,28 +1250,87 @@ pub(crate) async fn start_layout(plan: &[layout::Planned], title: &str, local: O
         let info = client.create(opts).await.with_context(|| format!("start {}", p.name.as_deref().unwrap_or("a session")))?;
         started.push((p.clone(), info));
     }
-    // Commands are typed once each shell has drawn its prompt.
+    // Commands are typed once each shell has drawn its prompt and, where an app
+    // is connected to open the layout, once its pane shows the session.
+    let mut app_wait: HashMap<Option<String>, Duration> = HashMap::new();
     let mut runs = Vec::new();
     for (p, info) in &started {
         let Some(cmd) = p.run.clone() else { continue };
         let client = clients[&p.host].clone();
-        let id = info.id.clone();
-        runs.push(tokio::spawn(async move {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while Instant::now() < deadline {
-                if client.list().await.is_ok_and(|v| v.iter().any(|s| s.id == id && s.last_output_ms > 0)) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            client.write(&id, format!("{cmd}\r").into_bytes()).await
-        }));
+        if !app_wait.contains_key(&p.host) {
+            let wait = if app_listens(&client).await { Duration::from_secs(10) } else { Duration::ZERO };
+            app_wait.insert(p.host.clone(), wait);
+        }
+        let (id, wait) = (info.id.clone(), app_wait[&p.host]);
+        runs.push(tokio::spawn(async move { type_when_ready(&client, &id, &cmd, wait).await }));
     }
     for r in runs {
         r.await??;
     }
     Ok(started)
+}
+
+/// Whether an app is connected to `client`'s daemon. Asks with an action meant
+/// for no app in particular, which every app ignores. (No: also for a daemon
+/// from before apps listened.)
+async fn app_listens(client: &Client) -> bool {
+    use swarm_proto::{AppMsg, AppMsgKind};
+    let msg = AppMsg { kind: AppMsgKind::Action, name: "ping".into(), session: None, app: Some(String::new()), args: "{}".into() };
+    client.send_app(msg).await.is_ok_and(|n| n > 0)
+}
+
+/// How the app names itself in a session's client list ("Swarm on <host>").
+const APP_CLIENT_PREFIX: &str = "Swarm on ";
+
+/// Types `cmd` (and Enter) into session `id` once it is ready for it: its shell
+/// has drawn a prompt and, if the app attaches within `app_wait`, the app has
+/// set that shell up. The app types its own setup when it attaches, and output
+/// from before that doesn't show in its pane, so a command typed earlier would
+/// run unseen.
+pub(crate) async fn type_when_ready(client: &Client, id: &str, cmd: &str, app_wait: Duration) -> Result<()> {
+    let info = |list: Vec<SessionInfo>| list.into_iter().find(|s| s.id == id);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if client.list().await.ok().and_then(info).is_some_and(|s| s.last_output_ms > 0) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if !app_wait.is_zero() {
+        let mut attached_at = None;
+        let deadline = Instant::now() + app_wait;
+        while Instant::now() < deadline {
+            let s = client.list().await.ok().and_then(info);
+            if let Some(s) = s.filter(|s| s.clients.iter().any(|c| c.name.starts_with(APP_CLIENT_PREFIX))) {
+                attached_at = Some(s.last_output_ms);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if let Some(mut last) = attached_at {
+            // The app's setup echoes in the session: wait for it to start (briefly),
+            // then for the session to go quiet.
+            let started = Instant::now();
+            let mut quiet_since = Instant::now();
+            let mut moved = false;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let Some(s) = client.list().await.ok().and_then(info) else { break };
+                if s.last_output_ms != last {
+                    last = s.last_output_ms;
+                    moved = true;
+                    quiet_since = Instant::now();
+                } else if (moved || started.elapsed() >= Duration::from_secs(3))
+                    && quiet_since.elapsed() >= Duration::from_millis(700)
+                {
+                    break;
+                }
+            }
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    client.write(id, format!("{cmd}\r").into_bytes()).await
 }
 
 /// Everything a session's output still holds, as plain text (escapes taken out).
