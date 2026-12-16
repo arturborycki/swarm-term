@@ -68,10 +68,19 @@ either runs an action or starts a sequence: binding both, the newer wins and
 `config check` warns about the other.
 
 **Modes:** a key prefixed with a mode name and `/` applies only while the mode
-is active: `swarm.bind("resize/left", "pane.resize", { direction = "left" })`.
-A mode exists once a key is bound in it. `swarm.mode("resize", { exclusive =
-true })` makes keys it doesn't bind do nothing while it's active.
-`swarm.unbind("resize/left")` blocks the key in the mode, and
+is active. For panes side by side and one above the other, bind all four arrows:
+
+```lua
+swarm.bind("cmd+shift+e", "client.mode.enter", { name = "resize" })
+for _, d in ipairs({ "left", "right", "up", "down" }) do
+  swarm.bind("resize/" .. d, "pane.resize", { direction = d })
+end
+swarm.mode("resize", { exclusive = true })
+```
+
+A mode exists once a key is bound in it, and Esc leaves it unless the mode
+binds Esc. `exclusive = true` makes keys it doesn't bind do nothing while it's
+active. `swarm.unbind("resize/left")` blocks the key in the mode, and
 `swarm.unbind{ mode = "resize" }` removes the whole mode.
 
 ## Custom actions
@@ -194,7 +203,7 @@ echo 'print(swarm.host)' | swarmctl do -
 ```
 
 The script runs top to bottom. What it returns is printed as JSON. If it called `swarm.on` or set a timer it keeps
-running, calling handlers one at a time, until:
+running, calling handlers as things happen, until:
 
 - anything calls `swarm.stop(code)` (the exit status, 0 by default): it stops
   at once, from the top level, a handler or a timer;
@@ -255,8 +264,13 @@ if not ev then print(why) end                              -- "timeout"
 ```
 
 The filter is a table (`session` names a session; the other fields must equal
-the event's) or a function. Handlers and timers keep running while a script
-waits.
+the event's) or a function.
+
+Handlers and timers keep running while a script, or another handler, waits in
+`swarm.wait`, `swarm.sleep`, `swarm.exec`, `swarm.split` and the like. Between two waits
+nothing interrupts your code. One function never runs twice at once: its next
+event waits until it has returned, and a `swarm.every` timer that comes due
+while its function still runs skips that turn.
 
 ### Watching output
 
@@ -378,8 +392,7 @@ as `npm run dev` or an agent, never gets the app's setup text).
 
 `swarm.app.perform(name, args)` returns true, or nil and why (no app is
 connected). `args.session` picks the pane (the current session by default).
-`swarm.app.queue` waits until the action that queued it has returned, like
-Rex's `client.queue`. `swarm.app.actions()` lists the names: every short name
+`swarm.app.queue` waits until the action that queued it has returned. `swarm.app.actions()` lists the names: every short name
 under Key bindings, `pane.open` (show `session` in a pane: `direction`,
 `focus`, `beside`), `tab.open`, `pane.zoom`, `config.reload`, and any
 editable binding name with a `:` (`workspace:toggle_command_palette`).
@@ -397,11 +410,12 @@ does.
 
 ```lua
 local sessions = swarm.up("dev")                              -- ~/.config/swarm/layouts/dev.toml
-swarm.up{ name = "logs", tabs = { { panes = { { run = "tail -f a.log" }, { run = "tail -f b.log", split = "down" } } } } }
+swarm.up{ name = "logs", tabs = { { run = "tail -f a.log", panes = { { run = "tail -f b.log", split = "down" } } } } }
 ```
 
 `swarm.up(layout[, { host = … }])` starts a layout by name, or one written as
-a table shaped like the TOML file, and returns its sessions. The app opens
+a table shaped like the TOML file, and returns its sessions. A tab is its first
+pane; `panes` are the ones split off it. The app opens
 them as it does for `swarmctl up`.
 
 ## Other hosts
@@ -669,8 +683,9 @@ local prompt = swarm.require("k8s/prompt")    -- prompt.lua (or prompt/init.lua)
 `pkg add` clones the repository into Swarm's state folder and lists its Lua
 files: read them, since adding a package is trusting it. A `swarm-` prefix is
 dropped from the name (`--name` picks another). `swarm.require` loads a
-package only at the commit you added or last updated to, so a changed
-checkout is refused until `swarmctl pkg update` takes it. A module is loaded
+package only as it was in the commit you added or last updated to: another
+commit is refused until `swarmctl pkg update` takes it, and so is a file that
+was edited. A module is loaded
 once per script and gets its name as `...`.
 
 ## Coding agents through MCP

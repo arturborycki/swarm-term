@@ -2251,6 +2251,7 @@ async fn do_cmd(host: &Option<String>, req: DoRequest) -> Result<i32> {
         rt.hear_all();
     }
     rt.set_keybinding(req.keybinding.clone());
+    rt.set_fail_fast(req.fail_fast);
     let mut cfg = rt.load_config(&lua::config_path()).await;
     if let Some(dir) = &project_dir {
         cfg = rt.load_project(dir).await;
@@ -2311,7 +2312,7 @@ async fn do_cmd(host: &Option<String>, req: DoRequest) -> Result<i32> {
     } else if !rt.has_work() {
         0
     } else {
-        rt.listen(&lua::DoOpts { all: req.all, run_for: req.run_for, fail_fast: req.fail_fast }).await?
+        rt.listen(&lua::DoOpts { all: req.all, run_for: req.run_for }).await?
     };
     rt.finish();
     Ok(code)

@@ -157,12 +157,18 @@ impl Trust {
                     } else {
                         d.clone()
                     };
-                    let d = d.trim_end_matches('/');
-                    cwd == d || cwd.starts_with(&format!("{d}/"))
+                    under(&d, cwd)
                 })
             }
         }
     }
+}
+
+/// Whether folder `cwd` is `dir` or in it, as written or with symlinks followed
+/// (`/tmp` is `/private/tmp` on macOS).
+pub fn under(dir: &str, cwd: &str) -> bool {
+    let real = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| p.into());
+    std::path::Path::new(cwd).starts_with(dir) || real(cwd).starts_with(real(dir))
 }
 
 /// The resume command for `agent`'s conversation `id`, from the agent's own command line

@@ -420,7 +420,7 @@ impl Config {
         }
     }
 
-    /// The `rex config check`-style summary.
+    /// The summary `swarmctl config check` prints.
     pub fn summary(&self) -> String {
         let mut s = String::new();
         s.push_str(&format!("path: {}\n", self.path));

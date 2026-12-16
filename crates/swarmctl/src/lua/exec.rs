@@ -155,6 +155,9 @@ pub struct Exec {
     /// Streams still being read.
     open: Arc<AtomicUsize>,
     read_done: Arc<Notify>,
+    /// Pieces of output on their way to a callback, and news of one's return.
+    pub undelivered: Arc<AtomicUsize>,
+    pub delivered: Notify,
     timed_out: Arc<AtomicBool>,
     status: Cell<Option<std::process::ExitStatus>>,
     pub stdout_cb: Option<Function>,
@@ -194,6 +197,7 @@ pub fn spawn(spec: Spec, id: u64, tx: super::events::Tx) -> Result<Rc<Exec>, Str
     let pid = child.id();
     let open = Arc::new(AtomicUsize::new(0));
     let read_done = Arc::new(Notify::new());
+    let undelivered = Arc::new(AtomicUsize::new(0));
     let out = Arc::new(Mutex::new(Vec::new()));
     let err = Arc::new(Mutex::new(Vec::new()));
     let mut stdout_cb = None;
@@ -220,6 +224,7 @@ pub fn spawn(spec: Spec, id: u64, tx: super::events::Tx) -> Result<Rc<Exec>, Str
         let open = open.clone();
         let done = read_done.clone();
         let tx = tx.clone();
+        let undelivered = undelivered.clone();
         open.fetch_add(1, Ordering::SeqCst);
         tokio::spawn(async move {
             let mut chunk = vec![0u8; 16 * 1024];
@@ -228,6 +233,7 @@ pub fn spawn(spec: Spec, id: u64, tx: super::events::Tx) -> Result<Rc<Exec>, Str
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         if to_lua {
+                            undelivered.fetch_add(1, Ordering::SeqCst);
                             let _ = tx.send(Item::Output { exec: id, stderr: is_err, data: chunk[..n].to_vec() });
                         } else {
                             buf.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&chunk[..n]);
@@ -273,6 +279,8 @@ pub fn spawn(spec: Spec, id: u64, tx: super::events::Tx) -> Result<Rc<Exec>, Str
         err,
         open,
         read_done,
+        undelivered,
+        delivered: Notify::new(),
         timed_out,
         status: Cell::new(None),
         stdout_cb,
@@ -390,7 +398,19 @@ impl UserData for Handle {
                 Some(s) => Some(tokio::time::Instant::now() + super::seconds(s).map_err(|_| super::rt_err("h:wait: bad timeout"))?),
                 None => None,
             };
-            let waited = super::idle_until(&lua, &st, async { exec.wait().await }, deadline).await?;
+            let callbacks = super::sched::awaits_callbacks(&st, &exec);
+            let all = async {
+                let status = exec.wait().await;
+                loop {
+                    let delivered = exec.delivered.notified();
+                    if !callbacks || exec.undelivered.load(Ordering::SeqCst) == 0 {
+                        break;
+                    }
+                    delivered.await;
+                }
+                status
+            };
+            let waited = super::idle_until(&st, all, deadline).await;
             let mut out = mlua::MultiValue::new();
             match waited {
                 Some(status) => out.push_back(Value::Table(exec.result(&lua, status)?)),

@@ -42,7 +42,7 @@ pub fn install(lua: &Lua, tbl: &Table, st0: &Shared, conn0: &Rc<Conn>) -> mlua::
                     let (client, host) = live(&st, &conn, "swarm.session").await?;
                     let list = client.list().await.map_err(ext)?;
                     let query = match q {
-                        Value::Nil => match st.borrow().session.clone().filter(|_| conn.primary) {
+                        Value::Nil => match st.borrow().here().filter(|_| conn.primary) {
                             Some(id) => id,
                             None => return Ok(Value::Nil),
                         },
@@ -83,7 +83,7 @@ pub fn install(lua: &Lua, tbl: &Table, st0: &Shared, conn0: &Rc<Conn>) -> mlua::
                     };
                     if let Some((client, cmd)) = pending {
                         let app_wait = if apps > 0 { Duration::from_secs(10) } else { Duration::ZERO };
-                        type_when_ready(&client, &info.id, &cmd, app_wait).await?;
+                        super::idle_until(&st, type_when_ready(&client, &info.id, &cmd, app_wait), None).await.expect("no deadline")?;
                     }
                     to_lua(&lua, &session_json(&info, host.as_deref()))
                 }
@@ -315,14 +315,19 @@ pub async fn live(st: &Shared, conn: &Rc<Conn>, what: &str) -> mlua::Result<(Cli
     if st.borrow().phase == Phase::Config {
         return Err(rt_err(format!("{what} isn't available while init.lua loads; call it from an action or a script")));
     }
-    let client = conn.client().await.map_err(|e| rt_err(format!("{what}: {e}")))?;
+    let connected = conn.client.borrow().clone();
+    let client = match connected {
+        Some(c) => c,
+        // Connecting (over ssh, to another host) can take a while.
+        None => super::idle_until(st, conn.client(), None).await.expect("no deadline").map_err(|e| rt_err(format!("{what}: {e}")))?,
+    };
     Ok((client, conn.host.clone()))
 }
 
 /// The session a call acts on: `session` if given (id, id prefix or name), else the current one.
 pub async fn target(st: &Shared, conn: &Rc<Conn>, what: &str, session: Option<String>) -> mlua::Result<(Client, String)> {
     let (client, _) = live(st, conn, what).await?;
-    let current = if conn.primary { st.borrow().session.clone() } else { None };
+    let current = if conn.primary { st.borrow().here() } else { None };
     let id = match session {
         Some(q) => {
             let list = client.list().await.map_err(ext)?;

@@ -27,7 +27,8 @@ fn sibling(name: &str) -> PathBuf {
 impl Env {
     fn new() -> Env {
         // Short path: the daemon's socket must fit in sun_path.
-        let dir = tempfile::Builder::new().prefix("swl").tempdir_in("/tmp").unwrap();
+        // Resolved, as programs report it: /tmp is /private/tmp on macOS.
+        let dir = tempfile::Builder::new().prefix("swl").tempdir_in(std::fs::canonicalize("/tmp").unwrap()).unwrap();
         std::fs::create_dir_all(dir.path().join("config/swarm")).unwrap();
         std::fs::create_dir_all(dir.path().join("scripts")).unwrap();
         let mut cmd = Command::new(sibling("swarmd"));
@@ -142,7 +143,7 @@ fn a_script_drives_a_session() {
     let script = env.script(
         "drive.lua",
         r#"
-local s = swarm.new{ name = "work", command = { "/bin/sh" }, open = false, meta = { project = "rex" } }
+local s = swarm.new{ name = "work", command = { "/bin/sh" }, open = false, meta = { project = "web" } }
 assert(s.name == "work" and s.state == "running", "new: " .. tostring(s.name))
 
 swarm.send{ session = "work", text = "echo hello-$((6*7))", enter = true }
@@ -160,7 +161,7 @@ local again = swarm.session("renamed")
 assert(again and again.id == s.id, "rename")
 
 local meta = swarm.meta{ session = s.id, set = { stage = "two", count = 3 } }
-assert(meta.project == "rex" and meta.stage == "two" and meta.count == "3", "meta")
+assert(meta.project == "web" and meta.stage == "two" and meta.count == "3", "meta")
 meta = swarm.meta{ session = s.id, set = { stage = false } }
 assert(meta.stage == nil, "a meta value set to false goes")
 
@@ -525,7 +526,7 @@ fn script_mistakes_say_where_they_are() {
     assert_eq!(r.code(), 1, "{r:?}");
     assert!(r.err().contains("broken.lua:2:"), "{r:?}");
 
-    // A script's bindings reach no keymap: no effect, as in Rex.
+    // A script's bindings reach no keymap: no effect.
     let script = env.script("bind.lua", "swarm.bind(\"cmd+d\", \"pane.split\")\nprint('ok')\n");
     assert_eq!(env.run(&["do", &script]).ok().out(), "ok\n");
 
@@ -571,7 +572,7 @@ print(ok, tostring(err):match("title is required") ~= nil)
 }
 
 // ---------------------------------------------------------------------------
-// Rex parity: commands, waiting, JSON, the app, layouts, other hosts.
+// Commands, waiting, JSON, the app, layouts, other hosts.
 
 impl Env {
     /// Runs swarmctl in the background (to talk to it while it runs).
@@ -677,6 +678,7 @@ local fired = false
 swarm.after(0.1, function() fired = true end)
 local t = swarm.exec.start({ "sleep", "0.4" })
 t:wait()
+print("fired", fired)
 "#,
     );
     let r = env.run(&["do", &script]);
@@ -695,7 +697,8 @@ t:wait()
          cat\tabc\n\
          wait 0.1\tnil\ttimeout\n\
          kill\ttrue\n\
-         signal\tSIGINT\n"
+         signal\tSIGINT\n\
+         fired\ttrue\n"
     );
 }
 
@@ -705,7 +708,7 @@ fn a_command_runs_in_a_session_of_its_own() {
     let script = env.script(
         "on_host.lua",
         r#"
-local r = assert(swarm.exec.session({ "sh", "-c", "pwd; echo 'two words'; exit 4" }, { cwd = "/tmp" }))
+local r = assert(swarm.exec.session({ "sh", "-c", "pwd; echo 'two words'; exit 4" }, { cwd = "/usr" }))
 print(r.code, r.ok, r.timed_out)
 print(r.output)
 local slow = swarm.exec.session({ "sleep", "5" }, { timeout = 0.3 })
@@ -714,7 +717,7 @@ print("left", #swarm.sessions())
 "#,
     );
     let r = env.run(&["do", &script]);
-    assert_eq!(r.ok().out(), "4\tfalse\tfalse\n/tmp\ntwo words\nslow\ttrue\tfalse\nleft\t0\n");
+    assert_eq!(r.ok().out(), "4\tfalse\tfalse\n/usr\ntwo words\nslow\ttrue\tfalse\nleft\t0\n");
 }
 
 #[test]
@@ -737,6 +740,86 @@ swarm.on("created", function(ctx, ev) print("handler", ctx.session_name) swarm.s
     );
     let r = env.run(&["do", &script, "--for", "20s"]);
     assert_eq!(r.ok().out(), "exited\t5\tjob\ttrue\ntimeout\tnil\ttimeout\nbell\t1\nhandler\tjob\n");
+}
+
+#[test]
+fn handlers_and_timers_go_on_while_a_script_waits() {
+    let env = Env::new();
+    let script = env.script(
+        "meanwhile.lua",
+        r#"
+local ticks = 0
+local id = swarm.every(0.05, function() ticks = ticks + 1 end)
+swarm.sleep(0.5)
+print("sleep", ticks >= 4)
+ticks = 0
+swarm.exec({ "sleep", "0.5" })
+print("exec", ticks >= 4)
+swarm.cancel(id)
+
+-- A timer causes what the script waits for.
+swarm.after(0.2, function() swarm.new{ name = "short", command = { "/bin/sh", "-c", "sleep 0.3; exit 4" }, open = false } end)
+local heard = 0
+swarm.on("exited", function(ctx, ev) heard = heard + 1 print("handler", swarm.session().name, ev.code) end)
+local ev = swarm.wait("exited", 10)
+print("waited", ev and ev.code)
+swarm.sleep(0.2)
+print("heard", heard)
+
+-- In a handler's wait too, and calls between waits aren't interrupted.
+local order = {}
+swarm.after(0, function() order[#order + 1] = "a1" swarm.sessions() order[#order + 1] = "a2" swarm.sleep(0.3) order[#order + 1] = "a3" end)
+swarm.after(0.01, function() order[#order + 1] = "b1" swarm.sessions() order[#order + 1] = "b2" end)
+swarm.sleep(0.6)
+print(table.concat(order, " "))
+
+-- A timer that takes longer than its interval doesn't run twice at once.
+local running, most, runs = 0, 0, 0
+id = swarm.every(0.05, function()
+  running = running + 1
+  most = math.max(most, running)
+  runs = runs + 1
+  swarm.sleep(0.2)
+  running = running - 1
+end)
+swarm.sleep(0.7)
+swarm.cancel(id)
+print("overlap", most, runs >= 2 and runs <= 4)
+
+swarm.after(0.1, function() swarm.stop(7) end)
+swarm.sleep(20)
+print("never")
+"#,
+    );
+    let start = Instant::now();
+    let r = env.run(&["do", &script, "--all"]);
+    assert_eq!(r.code(), 7, "{r:?}");
+    assert_eq!(r.out(), "sleep\ttrue\nexec\ttrue\nhandler\tshort\t4\nwaited\t4\nheard\t1\na1 a2 b1 b2 a3\noverlap\t1\ttrue\n");
+    assert!(start.elapsed() < Duration::from_secs(15));
+}
+
+#[test]
+fn a_handler_takes_the_events_it_waits_for() {
+    let env = Env::new();
+    let script = env.script(
+        "own.lua",
+        r#"
+local calls = 0
+-- Each call causes and waits for another event of the kind it handles: it must not hear that one as well.
+swarm.on("renamed", function(ctx, ev)
+  calls = calls + 1
+  swarm.rename{ session = ctx.session_id, name = ev.new .. "+" }
+  local next = swarm.wait("renamed", 10)
+  print("call", calls, ev.new, next.new)
+end)
+local s = swarm.new{ name = "a", command = { "/bin/sh" }, open = false }
+swarm.sleep(0.3)
+swarm.rename{ session = s.id, name = "b" }
+swarm.after(1, function() print("calls", calls) swarm.stop() end)
+"#,
+    );
+    let r = env.run(&["do", &script, "--all"]);
+    assert_eq!(r.ok().out(), "call\t1\tb\tb+\ncalls\t1\n", "{r:?}");
 }
 
 #[test]
@@ -1410,6 +1493,11 @@ swarm.guard{{ text = "x", action = "maybe" }}
     let r = check("make all");
     assert_eq!((r.code(), r.err().trim()), (0, "swarm: make here"));
     assert_eq!(check("deploy now").code(), 0);
+    // The folder reached through a symlink is the same folder.
+    let link = env.dir.path().join("link");
+    std::os::unix::fs::symlink(&here, &link).unwrap();
+    let r = env.run(&["guard", "check", "--cwd", &link.display().to_string(), "--", "make all"]);
+    assert_eq!((r.code(), r.err().trim()), (0, "swarm: make here"));
     // --json for other programs.
     let r = env.run(&["--json", "guard", "check", "--", "rm -rf /"]);
     assert_eq!(r.code(), 3);
@@ -1469,6 +1557,16 @@ fn packages_load_only_at_the_commit_that_was_added() {
     assert!(r.ok().out().contains("greet: "), "{}", r.out());
     assert_eq!(env.run(&["do", "-e", "return swarm.require('greet').hello('you')"]).ok().json(), "hi you");
     let checkout = env.dir.path().join("state/packages/greet");
+    // Edited without a commit: not what was added either.
+    let added = std::fs::read(checkout.join("init.lua")).unwrap();
+    std::fs::write(checkout.join("init.lua"), "return 'edited'").unwrap();
+    let r = env.run(&["do", "-e", "return swarm.require('greet')"]);
+    assert!(r.err().contains("init.lua was changed since you added it"), "{}", r.err());
+    std::fs::write(checkout.join("init.lua"), added).unwrap();
+    std::fs::write(checkout.join("new.lua"), "return 'new'").unwrap();
+    let r = env.run(&["do", "-e", "return swarm.require('greet/new')"]);
+    assert!(r.err().contains("new.lua was changed since you added it"), "{}", r.err());
+    std::fs::remove_file(checkout.join("new.lua")).unwrap();
     let moved = Command::new("git").args(["checkout", "-q", "HEAD~0", "--detach"]).current_dir(&checkout).status().unwrap();
     assert!(moved.success());
     std::fs::write(checkout.join("init.lua"), "return 'tampered'").unwrap();

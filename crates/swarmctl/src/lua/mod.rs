@@ -13,11 +13,12 @@ pub mod guards;
 pub mod packages;
 pub mod keyspec;
 pub mod project;
+mod sched;
 mod sessions;
 pub mod triggers;
 pub mod ui;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -33,7 +34,8 @@ use tokio::time::Instant;
 
 use crate::watch;
 use config::{Action, Config};
-use events::Item;
+pub(crate) use sched::idle_until;
+use sched::{Next, Sched};
 
 /// `$SWARM_CONFIG`, else `$XDG_CONFIG_HOME/swarm/init.lua`, else `~/.config/swarm/init.lua`.
 pub fn config_path() -> PathBuf {
@@ -119,16 +121,14 @@ pub(crate) struct State {
     timers: Vec<Timer>,
     next_timer: u64,
     stop: Option<i32>,
-    /// The session API calls act on by default.
+    /// The session the script is for: what API calls outside a handler act on by default.
     session: Option<String>,
+    sched: Sched,
     conn: Rc<Conn>,
     servers: HashMap<String, Rc<Conn>>,
     /// The sessions a script hears: its own and the ones it started. `None`: every session.
     scope: Option<HashSet<String>>,
-    /// Events `swarm.wait` passed over, for the handlers.
-    pending: events::Pending,
     tx: events::Tx,
-    rx: Rc<tokio::sync::Mutex<events::Rx>>,
     following: bool,
     /// Resolve once following has subscribed; `listen` waits on them.
     follow_ready: Vec<tokio::sync::oneshot::Receiver<()>>,
@@ -138,8 +138,6 @@ pub(crate) struct State {
     app_id: Option<String>,
     /// The key that ran the action (`ctx.keybinding`), when the app ran it.
     keybinding: Option<String>,
-    /// While an action the app started runs: what `swarm.app.queue` asked for.
-    queued: Option<Vec<Queued>>,
     execs: HashMap<u64, Rc<exec::Exec>>,
     next_exec: u64,
     /// Output triggers (`swarm.on_output`, `swarm.wait_for`), shared with the watcher.
@@ -175,19 +173,28 @@ impl State {
     fn client(&self) -> Option<Client> {
         self.conn.client.borrow().clone()
     }
+
+    /// The session API calls act on by default: in a handler, its event's.
+    fn here(&self) -> Option<String> {
+        self.sched.current().session.clone()
+    }
 }
 
 /// One Lua state: the configuration, then maybe a script or an action.
 pub struct Runtime {
     lua: Lua,
     state: Rc<RefCell<State>>,
+    rx: tokio::sync::Mutex<events::Rx>,
+    /// Handlers, timers and callbacks that are running.
+    started: RefCell<Vec<sched::Started>>,
+    /// End the script at the first error in a handler or timer.
+    fail_fast: Cell<bool>,
 }
 
 /// How `swarmctl do` was asked to run.
 pub struct DoOpts {
     pub all: bool,
     pub run_for: Option<Duration>,
-    pub fail_fast: bool,
 }
 
 /// Where a script's code comes from.
@@ -300,67 +307,6 @@ fn known_hosts() -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The next thing for the script's Lua, waiting until `deadline` at most.
-/// `None` when the deadline passed, or when someone else is reading (a
-/// handler inside `swarm.wait`); then only `deadline` ends the wait.
-async fn next_item(st: &Shared, deadline: Option<Instant>) -> Option<Item> {
-    let rx = st.borrow().rx.clone();
-    let wait = async {
-        match rx.try_lock() {
-            Ok(mut rx) => rx.recv().await,
-            Err(_) => std::future::pending().await,
-        }
-    };
-    match deadline {
-        Some(d) => tokio::time::timeout_at(d, wait).await.ok().flatten(),
-        None => wait.await,
-    }
-}
-
-/// Runs a started command's output callback.
-async fn on_output(lua: &Lua, st: &Shared, exec: u64, stderr: bool, data: Vec<u8>) {
-    let f = st.borrow().execs.get(&exec).and_then(|e| if stderr { e.stderr_cb.clone() } else { e.stdout_cb.clone() });
-    let Some(f) = f else { return };
-    let Ok(s) = lua.create_string(&data) else { return };
-    if let Err(e) = f.call_async::<()>(s).await {
-        if st.borrow().stop.is_none() {
-            eprintln!("Error: {}", short_error(&e));
-        }
-    }
-}
-
-/// Handles what arrives while Lua waits for something else: output goes to
-/// its callbacks, events are kept for the handlers.
-async fn absorb(lua: &Lua, st: &Shared, item: Item) {
-    match item {
-        Item::Output { exec, stderr, data } => on_output(lua, st, exec, stderr, data).await,
-        Item::Event(ev) => st.borrow_mut().pending.push(ev),
-        Item::Lost(why) => st.borrow_mut().lost = Some(why),
-    }
-}
-
-/// Waits for `fut` (or `deadline`), running output callbacks meanwhile.
-/// `None`: the deadline passed first.
-pub(crate) async fn idle_until<T>(lua: &Lua, st: &Shared, fut: impl std::future::Future<Output = T>, deadline: Option<Instant>) -> mlua::Result<Option<T>> {
-    tokio::pin!(fut);
-    loop {
-        let timeout = async {
-            match deadline {
-                Some(d) => tokio::time::sleep_until(d).await,
-                None => std::future::pending().await,
-            }
-        };
-        tokio::select! {
-            out = &mut fut => return Ok(Some(out)),
-            _ = timeout => return Ok(None),
-            item = next_item(st, None) => match item {
-                Some(item) => absorb(lua, st, item).await,
-                None => std::future::pending::<()>().await,
-            },
-        }
-    }
-}
-
 impl Runtime {
     pub fn new(client: Option<Client>, host: Option<String>, session: Option<String>) -> Result<Runtime> {
         let lua = Lua::new();
@@ -375,20 +321,18 @@ impl Runtime {
             timers: Vec::new(),
             next_timer: 1,
             stop: None,
+            sched: Sched::new(session.clone()),
             session,
             conn: Rc::new(Conn { host, primary: true, client: RefCell::new(client) }),
             servers: HashMap::new(),
             scope,
-            pending: events::Pending::default(),
             tx,
-            rx: Rc::new(tokio::sync::Mutex::new(rx)),
             following: false,
             follow_ready: Vec::new(),
             ports: Arc::new(AtomicBool::new(false)),
             lost: None,
             app_id: std::env::var("SWARM_APP_ID").ok().filter(|s| !s.is_empty()),
             keybinding: None,
-            queued: None,
             execs: HashMap::new(),
             next_exec: 1,
             triggers: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -399,9 +343,23 @@ impl Runtime {
             watch_add: None,
             project: None,
         }));
-        let rt = Runtime { lua, state };
+        let rt = Runtime { lua, state, rx: tokio::sync::Mutex::new(rx), started: RefCell::default(), fail_fast: Cell::new(false) };
         rt.install().map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(rt)
+    }
+
+    /// `--fail-fast`.
+    pub fn set_fail_fast(&self, on: bool) {
+        self.fail_fast.set(on);
+    }
+
+    /// Runs Lua that isn't the script: a file being loaded, a guard's function.
+    async fn run_alone<T>(&self, fut: impl std::future::Future<Output = mlua::Result<T>>) -> mlua::Result<T> {
+        match self.run_main(&self.main_task(), fut).await {
+            Ok(Some(out)) => out,
+            Ok(None) => Err(rt_err(STOP)),
+            Err(e) => Err(rt_err(format!("{e:#}"))),
+        }
     }
 
     /// `--all`: hear every session, not only the script's own.
@@ -427,7 +385,7 @@ impl Runtime {
                     let _ = self.set_require_dir(dir);
                 }
                 let chunk = self.lua.load(text).set_name(format!("@{}", path.display()));
-                if let Err(e) = chunk.exec_async().await {
+                if let Err(e) = self.run_alone(chunk.exec_async()).await {
                     let msg = short_error(&e);
                     let (src, msg) = split_source(&msg);
                     self.state.borrow_mut().config.error(&src, msg);
@@ -475,7 +433,7 @@ impl Runtime {
         if let Some(d) = file.parent() {
             let _ = self.set_require_dir(d);
         }
-        if let Err(e) = self.lua.load(text).set_name(format!("@{shown}")).exec_async().await {
+        if let Err(e) = self.run_alone(self.lua.load(text).set_name(format!("@{shown}")).exec_async()).await {
             let msg = short_error(&e);
             let (src, msg) = split_source(&msg);
             self.state.borrow_mut().config.error(&src, msg);
@@ -510,8 +468,9 @@ impl Runtime {
         let f = self.state.borrow().action_fns.get(name).cloned();
         let Some(f) = f else { bail!("no action named {name:?} in {}", config_path().display()) };
         let from_app = matches!(origin, "key" | "palette" | "app");
+        let task = self.main_task();
         if from_app {
-            self.state.borrow_mut().queued = Some(Vec::new());
+            *task.queued.borrow_mut() = Some(Vec::new());
         }
         let ctx = self.ctx(origin, None)?;
         let args = to_lua(&self.lua, &args).map_err(lua_anyhow)?;
@@ -519,12 +478,13 @@ impl Runtime {
             Value::Table(t) => t,
             _ => self.lua.create_table().map_err(lua_anyhow)?,
         };
-        let out = f.call_async::<Value>((ctx, args)).await;
-        let queued = self.state.borrow_mut().queued.take();
+        let out = self.run_main(&task, f.call_async::<Value>((ctx, args))).await?;
+        let queued = task.queued.borrow_mut().take();
         let out = match out {
-            Ok(v) => v,
-            Err(_) if self.stopped().is_some() => Value::Nil,
-            Err(e) => return Err(lua_anyhow(e)),
+            None => Value::Nil,
+            Some(Ok(v)) => v,
+            Some(Err(_)) if self.stopped().is_some() => Value::Nil,
+            Some(Err(e)) => return Err(lua_anyhow(e)),
         };
         // What the action queued for the app, in order, now that it has returned.
         for q in queued.unwrap_or_default() {
@@ -570,19 +530,19 @@ impl Runtime {
         if self.state.borrow().client().is_some() {
             self.follow();
         }
-        let out = self.lua.load(text).set_name(format!("@{name}")).call_async::<Value>(()).await;
-        match out {
-            Ok(Value::Nil) => Ok(None),
-            Ok(v) => Ok(Some(from_lua(&self.lua, v).map_err(lua_anyhow)?)),
-            Err(_) if self.stopped().is_some() => Ok(None),
-            Err(e) => Err(anyhow::anyhow!("{}", short_error(&e))),
+        let chunk = self.lua.load(text).set_name(format!("@{name}")).call_async::<Value>(());
+        match self.run_main(&self.main_task(), chunk).await? {
+            None | Some(Ok(Value::Nil)) => Ok(None),
+            Some(Ok(v)) => Ok(Some(from_lua(&self.lua, v).map_err(lua_anyhow)?)),
+            Some(Err(_)) if self.stopped().is_some() => Ok(None),
+            Some(Err(e)) => Err(anyhow::anyhow!("{}", short_error(&e))),
         }
     }
 
     /// Whether the script asked to hear events or set timers, so it keeps running.
     pub fn has_work(&self) -> bool {
         let st = self.state.borrow();
-        st.stop.is_none() && (!st.handlers.is_empty() || !st.timers.is_empty() || !st.trigger_fns.is_empty())
+        st.stop.is_none() && (self.busy() || !st.handlers.is_empty() || !st.timers.is_empty() || !st.trigger_fns.is_empty())
     }
 
     pub fn stopped(&self) -> Option<i32> {
@@ -626,171 +586,10 @@ impl Runtime {
             }
         }
         let deadline = opts.run_for.map(|d| Instant::now() + d);
-        let ctrl_c = tokio::signal::ctrl_c();
-        tokio::pin!(ctrl_c);
-        loop {
-            if let Some(code) = self.stopped() {
-                return Ok(code);
-            }
-            if !self.has_work() {
-                return Ok(0);
-            }
-            // Events swarm.wait passed over come first.
-            let held = self.state.borrow_mut().pending.pop();
-            if let Some(ev) = held {
-                if let Some(code) = self.on_event(ev, primary.as_deref(), opts).await? {
-                    return Ok(code);
-                }
-                continue;
-            }
-            if let Some(why) = self.state.borrow_mut().lost.take() {
-                if !self.state.borrow().handlers.is_empty() {
-                    bail!("{why}");
-                }
-            }
-            let next_timer = self.state.borrow().timers.iter().map(|t| t.due).min();
-            let wake = match (next_timer, deadline) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
-            let sleep = async {
-                match wake {
-                    Some(w) => tokio::time::sleep_until(w).await,
-                    None => std::future::pending().await,
-                }
-            };
-            tokio::select! {
-                _ = &mut ctrl_c => return Ok(130),
-                _ = sleep => {
-                    if deadline.is_some_and(|d| Instant::now() >= d) {
-                        return Ok(0);
-                    }
-                    self.run_due_timers(opts).await?;
-                }
-                item = next_item(&self.state, None) => match item {
-                    Some(Item::Event(ev)) => {
-                        if let Some(code) = self.on_event(ev, primary.as_deref(), opts).await? {
-                            return Ok(code);
-                        }
-                    }
-                    Some(Item::Lost(why)) => {
-                        if !self.state.borrow().handlers.is_empty() {
-                            bail!("{why}");
-                        }
-                    }
-                    Some(other) => absorb(&self.lua, &self.state, other).await,
-                    None => {}
-                },
-            }
-        }
-    }
-
-    /// An event for the handlers. `Some(code)`: the script is over.
-    async fn on_event(&self, ev: watch::Event, primary: Option<&str>, opts: &DoOpts) -> Result<Option<i32>> {
-        if !self.state.borrow().in_scope(&ev.id) {
-            return Ok(None);
-        }
-        self.dispatch(&ev, opts).await?;
-        if ev.kind == "removed" && primary == Some(ev.id.as_str()) {
-            return Ok(Some(self.stopped().unwrap_or(0)));
-        }
-        Ok(self.stopped())
-    }
-
-    async fn run_due_timers(&self, opts: &DoOpts) -> Result<()> {
-        let now = Instant::now();
-        let due: Vec<(u64, Function)> = {
-            let mut st = self.state.borrow_mut();
-            let mut out = Vec::new();
-            st.timers.retain_mut(|t| {
-                if t.due > now {
-                    return true;
-                }
-                out.push((t.id, t.f.clone()));
-                if let Some(c) = &t.cron {
-                    return match until_next(c) {
-                        Some(d) => {
-                            t.due = now + d.max(Duration::from_secs(1));
-                            true
-                        }
-                        None => false,
-                    };
-                }
-                match t.every {
-                    Some(every) => {
-                        t.due = now + every;
-                        true
-                    }
-                    None => false,
-                }
-            });
-            out
-        };
-        for (_, f) in due {
-            let ctx = self.ctx("timer", None)?;
-            if let Err(e) = f.call_async::<()>(ctx).await {
-                if self.stopped().is_none() {
-                    report(&e, opts)?;
-                }
-            }
-            if self.stopped().is_some() {
-                break;
-            }
-        }
-        Ok(())
-    }
-
-    async fn dispatch(&self, ev: &watch::Event, opts: &DoOpts) -> Result<()> {
-        let mut handlers: Vec<Function> = self
-            .state
-            .borrow()
-            .handlers
-            .iter()
-            .filter(|(k, _)| *k == "*" || *k == ev.kind)
-            .map(|(_, f)| f.clone())
-            .collect();
-        // An output match also goes to its trigger's own function.
-        if ev.kind == "output" || ev.kind == "files" {
-            if let Some(id) = ev.fields.get("trigger").and_then(|t| t.as_u64()) {
-                let mut s = self.state.borrow_mut();
-                if let Some((f, once)) = s.trigger_fns.get(&id).cloned() {
-                    if once {
-                        s.trigger_fns.remove(&id);
-                        s.file_watches.remove(&id);
-                        s.triggers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|t| t.id != id);
-                    }
-                    handlers.insert(0, f);
-                }
-            }
-        }
-        if handlers.is_empty() {
-            return Ok(());
-        }
-        let ev_table = event_table(&self.lua, ev).map_err(lua_anyhow)?;
-        let ctx = self.ctx("event", Some((&ev.id, &ev.name)))?;
-        // API calls in a handler act on the event's session.
-        let saved = if ev.id.is_empty() { None } else { Some(self.state.borrow_mut().session.replace(ev.id.clone())) };
-        for f in handlers {
-            let r = f.call_async::<()>((ctx.clone(), ev_table.clone())).await;
-            if let Err(e) = r {
-                if self.stopped().is_some() {
-                    break;
-                }
-                if let Err(fatal) = report(&e, opts) {
-                    if let Some(saved) = saved {
-                        self.state.borrow_mut().session = saved;
-                    }
-                    return Err(fatal);
-                }
-            }
-            if self.stopped().is_some() {
-                break;
-            }
-        }
-        if let Some(saved) = saved {
-            self.state.borrow_mut().session = saved;
-        }
-        Ok(())
+        Ok(match self.drive::<()>(None, opts.all, deadline).await? {
+            sched::End::Interrupted => 130,
+            _ => self.stopped().unwrap_or(0),
+        })
     }
 
     fn install(&self) -> mlua::Result<()> {
@@ -1119,7 +918,11 @@ impl Runtime {
                 if kind == "ports" {
                     st.borrow().ports.store(true, Ordering::Relaxed);
                 }
-                st.borrow_mut().handlers.push((kind, f));
+                {
+                    let mut s = st.borrow_mut();
+                    sched::replay(&mut s, kind, &f);
+                    s.handlers.push((kind, f));
+                }
                 follow(&st);
                 Ok(())
             })?,
@@ -1146,6 +949,7 @@ impl Runtime {
                     let id = s.next_timer;
                     s.next_timer += 1;
                     s.timers.push(Timer { id, due: Instant::now() + d, every: repeat.then_some(d), cron: None, f });
+                    s.sched.changed();
                     Ok(id)
                 })?,
             )?;
@@ -1164,6 +968,7 @@ impl Runtime {
                 let id = s.next_timer;
                 s.next_timer += 1;
                 s.timers.push(Timer { id, due: Instant::now() + d, every: None, cron: Some(schedule), f });
+                s.sched.changed();
                 Ok(id)
             })?,
         )?;
@@ -1183,14 +988,18 @@ impl Runtime {
                 let mut s = st.borrow_mut();
                 let before = s.timers.len();
                 s.timers.retain(|t| t.id != id);
-                Ok(s.timers.len() < before)
+                let waited = s.sched.cancel_timer(id);
+                Ok(waited || s.timers.len() < before)
             })?,
         )?;
 
         let st = self.state.clone();
         swarm.set(
             "active",
-            lua.create_function(move |_, id: u64| Ok(st.borrow().timers.iter().any(|t| t.id == id)))?,
+            lua.create_function(move |_, id: u64| {
+                let s = st.borrow();
+                Ok(s.sched.timer_waits(id) || s.timers.iter().any(|t| t.id == id))
+            })?,
         )?;
 
         // swarm.stop ends the Lua that called it right away.
@@ -1198,7 +1007,9 @@ impl Runtime {
         swarm.set(
             "stop",
             lua.create_function(move |_, code: Option<i32>| -> mlua::Result<()> {
-                st.borrow_mut().stop = Some(code.unwrap_or(0));
+                let mut s = st.borrow_mut();
+                s.stop = Some(code.unwrap_or(0));
+                s.sched.changed();
                 Err(rt_err(STOP))
             })?,
         )?;
@@ -1206,11 +1017,11 @@ impl Runtime {
         let st = self.state.clone();
         swarm.set(
             "sleep",
-            lua.create_async_function(move |lua, secs: f64| {
+            lua.create_async_function(move |_, secs: f64| {
                 let st = st.clone();
                 async move {
                     let d = seconds(secs).map_err(|_| rt_err(format!("swarm.sleep: bad duration {secs}")))?;
-                    idle_until(&lua, &st, tokio::time::sleep(d), None).await?;
+                    idle_until(&st, tokio::time::sleep(d), None).await;
                     Ok(())
                 }
             })?,
@@ -1229,7 +1040,7 @@ impl Runtime {
         let conn = self.state.borrow().conn.clone();
         sessions::install(lua, &swarm, &self.state, &conn)?;
 
-        // swarm.run(name, args): another custom action (swarm.invoke too, as in Rex).
+        // swarm.run(name, args): another custom action (swarm.invoke too).
         let st = self.state.clone();
         let run = lua.create_async_function(move |lua, (name, args): (String, Value)| {
             let st = st.clone();
@@ -1257,12 +1068,15 @@ impl Runtime {
         // ---- Questions (swarm.ui) ----
         let ui_table = lua.create_table()?;
         for (fname, pick) in [("input", false), ("pick", true)] {
+            let st = self.state.clone();
             ui_table.set(
                 fname,
-                lua.create_async_function(move |lua, opts: Table| async move {
+                lua.create_async_function(move |lua, opts: Table| {
+                    let st = st.clone();
+                    async move {
                     let q = question(&opts, pick).map_err(|e| rt_err(format!("swarm.ui.{fname}: {e}")))?;
                     let mut out = MultiValue::new();
-                    match ui::ask(q).await {
+                    match idle_until(&st, ui::ask(q), None).await.expect("no deadline") {
                         ui::Answer::Text(t) => out.push_back(Value::String(lua.create_string(&t)?)),
                         ui::Answer::Other(t) => {
                             let r = lua.create_table()?;
@@ -1286,6 +1100,7 @@ impl Runtime {
                         }
                     }
                     Ok(out)
+                    }
                 })?,
             )?;
         }
@@ -1422,7 +1237,7 @@ impl Runtime {
                             return Ok(out);
                         }
                     };
-                    let status = idle_until(&lua, &st, e.wait(), None).await?.expect("no deadline");
+                    let status = idle_until(&st, e.wait(), None).await.expect("no deadline");
                     st.borrow_mut().execs.remove(&e.id);
                     out.push_back(Value::Table(e.result(&lua, status)?));
                     Ok(out)
@@ -1633,7 +1448,7 @@ end
 /// one for every event and never cancels it.
 const MAX_TIMERS: usize = 1024;
 
-/// `swarm.on` / `swarm.wait` names: ours, Rex's, `*` (or `any`) for all.
+/// `swarm.on` / `swarm.wait` names: ours and their aliases, `*` (or `any`) for all.
 fn event_kind(name: &str) -> Option<&'static str> {
     if name == "*" || name == "any" {
         return Some("*");
@@ -1669,7 +1484,7 @@ fn ctx_table(lua: &Lua, st: &Shared, origin: &str, ev_session: Option<(&str, &st
     let s = st.borrow();
     let (id, name) = match ev_session {
         Some((id, name)) if !id.is_empty() => (Some(id.to_string()), Some(name.to_string()).filter(|n| !n.is_empty())),
-        _ => (s.session.clone(), None),
+        _ => (s.here(), None),
     };
     t.set("session_id", id)?;
     t.set("session_name", name)?;
@@ -1754,36 +1569,14 @@ async fn wait(lua: &Lua, st: &Shared, name: &str, a: Value, b: Value) -> mlua::R
         }
         other => return Err(rt_err(format!("swarm.wait: filter must be a table or a function, got {}", other.type_name()))),
     }
-    // Events swarm.wait passed over before are looked at first.
-    let mut held: Vec<watch::Event> = Vec::new();
-    while let Some(ev) = st.borrow_mut().pending.pop() {
-        held.push(ev);
-    }
-    let mut queue = held.into_iter();
+    let mut seen = 0;
     loop {
-        let ev = match queue.next() {
-            Some(ev) => ev,
-            None => {
-                let item = match deadline {
-                    Some(d) if Instant::now() >= d => None,
-                    d => next_item(st, d).await,
-                };
-                match item {
-                    Some(Item::Event(ev)) => ev,
-                    Some(Item::Lost(why)) => return Ok(MultiValue::from_vec(vec![Value::Nil, Value::String(lua.create_string(format!("lost: {why}"))?)])),
-                    Some(other) => {
-                        absorb(lua, st, other).await;
-                        continue;
-                    }
-                    None => {
-                        if deadline.is_some_and(|d| Instant::now() >= d) {
-                            return Ok(MultiValue::from_vec(vec![Value::Nil, Value::String(lua.create_string("timeout")?)]));
-                        }
-                        continue;
-                    }
-                }
-            }
+        let (seq, ev) = match sched::next_event(st, seen, deadline).await {
+            Next::Event(seq, ev) => (seq, ev),
+            Next::Lost(why) => return Ok(MultiValue::from_vec(vec![Value::Nil, Value::String(lua.create_string(format!("lost: {why}"))?)])),
+            Next::Timeout => return Ok(MultiValue::from_vec(vec![Value::Nil, Value::String(lua.create_string("timeout")?)])),
         };
+        seen = seq;
         let kind_ok = kind == "*" || ev.kind == kind;
         let session_ok = match &session {
             Some(id) => ev.id == *id,
@@ -1799,19 +1592,9 @@ async fn wait(lua: &Lua, st: &Shared, name: &str, a: Value, b: Value) -> mlua::R
             }
         }
         if matched {
-            // What's left of the passed-over events goes back, in order.
-            let rest: Vec<watch::Event> = queue.collect();
-            let mut s = st.borrow_mut();
-            let mut later = Vec::new();
-            while let Some(e) = s.pending.pop() {
-                later.push(e);
-            }
-            for e in rest.into_iter().chain(later) {
-                s.pending.push(e);
-            }
+            sched::take_event(st, seq);
             return Ok(MultiValue::from_vec(vec![ev_table, Value::Table(ctx)]));
         }
-        st.borrow_mut().pending.push(ev);
     }
 }
 
@@ -1862,7 +1645,7 @@ async fn exec_session(lua: &Lua, st: &Shared, cmd: Value, opts: Option<Table>) -
     };
     let max_bytes = opts.get::<Option<usize>>("max_bytes")?.unwrap_or(1024 * 1024);
     let interactive = opts.get::<Option<bool>>("interactive")?.unwrap_or(false);
-    // The folder: cwd, else that of the program in `session` (Rex's `block`).
+    // The folder: cwd, else that of the program in `session` (or `block`).
     let mut cwd: Option<String> = opts.get("cwd")?;
     let from: Option<String> = match opts.get::<Value>("session")? {
         Value::String(s) => Some(s.to_string_lossy()),
@@ -1926,7 +1709,7 @@ async fn exec_session(lua: &Lua, st: &Shared, cmd: Value, opts: Option<Table>) -
             tokio::time::sleep(Duration::from_millis(200)).await;
             break;
         }
-        idle_until(lua, st, tokio::time::sleep(Duration::from_millis(40)), None).await?;
+        idle_until(st, tokio::time::sleep(Duration::from_millis(40)), None).await;
     }
     let text = crate::history_text(&client, &info.id).await.unwrap_or_default();
     let _ = client.remove(&info.id).await;
@@ -1978,11 +1761,13 @@ async fn app_call(lua: &Lua, st: &Shared, name: String, args: Value, queue: bool
         }
         Some(serde_json::Value::Object(o)) => o.get("id").and_then(|v| v.as_str()).map(str::to_string),
         Some(_) => return Err(rt_err(format!("swarm.app {name}: session must be a session id or name"))),
-        None => st.borrow().session.clone(),
+        None => st.borrow().here(),
     };
     let q = Queued { name, session, args };
     if queue {
-        if let Some(list) = st.borrow_mut().queued.as_mut() {
+        let task = st.borrow().sched.current();
+        let mut queued = task.queued.borrow_mut();
+        if let Some(list) = queued.as_mut() {
             list.push(q);
             return Ok(MultiValue::from_vec(vec![Value::Boolean(true)]));
         }
@@ -2007,7 +1792,7 @@ async fn split(lua: &Lua, st: &Shared, opts: Option<Table>) -> mlua::Result<Mult
     }
     let focus = opts.get::<Option<bool>>("focus")?.unwrap_or(true);
     let beside = match opts.get::<Value>("beside")? {
-        Value::Nil => st.borrow().session.clone(),
+        Value::Nil => st.borrow().here(),
         Value::String(s) => {
             let client = st.borrow().client().ok_or_else(|| rt_err("swarm.split: not connected"))?;
             let list = client.list().await.map_err(ext)?;
@@ -2026,7 +1811,7 @@ async fn split(lua: &Lua, st: &Shared, opts: Option<Table>) -> mlua::Result<Mult
     if let Some((client, cmd)) = pending {
         // Typed once the app shows the pane, so the command's output shows in it.
         let app_wait = if n > 0 { std::time::Duration::from_secs(10) } else { std::time::Duration::ZERO };
-        sessions::type_when_ready(&client, &info.id, &cmd, app_wait).await?;
+        idle_until(st, sessions::type_when_ready(&client, &info.id, &cmd, app_wait), None).await.expect("no deadline")?;
     }
     let mut out = vec![to_lua(lua, &session_json(&info, host.as_deref()))?];
     if n == 0 {
@@ -2080,7 +1865,7 @@ async fn up(lua: &Lua, st: &Shared, spec: Value, opts: Option<Table>) -> mlua::R
     let host = host.or(primary_host.clone());
     let plan = crate::layout::plan(&layout, host.as_deref()).map_err(ext)?;
     let local = client.map(|c| (&primary_host, c));
-    let started = crate::start_layout(&plan, &title, local).await.map_err(ext)?;
+    let started = idle_until(st, crate::start_layout(&plan, &title, local), None).await.expect("no deadline").map_err(ext)?;
     let list: Vec<serde_json::Value> = started
         .iter()
         .map(|(p, info)| {
@@ -2193,9 +1978,9 @@ fn shorten_paths(msg: &str) -> String {
 }
 
 /// A handler or timer failed: printed, and fatal only with --fail-fast.
-fn report(e: &mlua::Error, opts: &DoOpts) -> Result<()> {
+fn report(e: &mlua::Error, fail_fast: bool) -> Result<()> {
     eprintln!("Error: {}", short_error(e));
-    if opts.fail_fast {
+    if fail_fast {
         return Err(crate::Exit(1, "stopped at the first failure (--fail-fast)".into()).into());
     }
     Ok(())

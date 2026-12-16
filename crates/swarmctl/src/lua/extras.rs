@@ -12,7 +12,7 @@ use tokio::io::AsyncWriteExt;
 use super::config::{self, Service};
 use super::{exec, files};
 use super::triggers::{self, Trigger};
-use super::{event_table, ext, from_lua, here, rt_err, seconds, to_lua, wait, Phase, Shared};
+use super::{event_table, ext, idle_until, from_lua, here, rt_err, seconds, to_lua, wait, Phase, Shared};
 
 fn nil_and(lua: &Lua, msg: impl AsRef<str>) -> mlua::Result<MultiValue> {
     Ok(MultiValue::from_vec(vec![Value::Nil, Value::String(lua.create_string(msg.as_ref())?)]))
@@ -26,7 +26,7 @@ fn ensure_watching(st: &Shared) {
     }
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let all = s.scope.is_none();
-    let ids: Vec<String> = s.scope.iter().flatten().cloned().chain(s.session.clone()).collect();
+    let ids: Vec<String> = s.scope.iter().flatten().cloned().chain(s.here()).collect();
     triggers::start(s.conn.host.clone(), s.triggers.clone(), s.tx.clone(), all, ids, rx);
     s.watch_add = Some(tx);
 }
@@ -89,7 +89,7 @@ async fn wait_for(lua: &Lua, st: &Shared, opts: Table) -> mlua::Result<MultiValu
     let pattern: Option<String> = opts.get("pattern")?;
     let text: Option<String> = opts.get("text")?;
     let mut t = trigger_opts(st, "swarm.wait_for", pattern, text, Some(&opts)).await?;
-    let session = match t.session.clone().or_else(|| st.borrow().session.clone()) {
+    let session = match t.session.clone().or_else(|| st.borrow().here()) {
         Some(s) => s,
         None => return Err(rt_err("swarm.wait_for: no session (pass session = …, run inside a Swarm session, or use swarmctl do -s)")),
     };
@@ -202,7 +202,7 @@ async fn notify(lua: &Lua, st: &Shared, opts: Table) -> mlua::Result<MultiValue>
         Value::Table(t) => t.sequence_values::<String>().collect::<mlua::Result<_>>()?,
         other => return Err(rt_err(format!("swarm.notify: via must be a name or a list, got {}", other.type_name()))),
     };
-    let session = get("session")?.or_else(|| st.borrow().session.clone());
+    let session = get("session")?.or_else(|| st.borrow().here());
     let mut failed = Vec::new();
     let mut sent = 0;
     for v in &via {
@@ -539,23 +539,27 @@ pub fn install(lua: &Lua, raw: &Table, st0: &Shared) -> mlua::Result<()> {
                     }
                     other => return Err(rt_err(format!("swarm.notify: expected a table or text, got {}", other.type_name()))),
                 };
-                notify(&lua, &st, opts).await
+                idle_until(&st, notify(&lua, &st, opts), None).await.expect("no deadline")
             }
         })?,
     )?;
+    let st = st0.clone();
     raw.set(
         "http",
-        lua.create_async_function(|lua, opts: Value| async move {
-            let opts = match opts {
-                Value::Table(t) => t,
-                Value::String(s) => {
-                    let t = lua.create_table()?;
-                    t.set("url", s)?;
-                    t
-                }
-                other => return Err(rt_err(format!("swarm.http: expected a table or a URL, got {}", other.type_name()))),
-            };
-            http(&lua, opts).await
+        lua.create_async_function(move |lua, opts: Value| {
+            let st = st.clone();
+            async move {
+                let opts = match opts {
+                    Value::Table(t) => t,
+                    Value::String(s) => {
+                        let t = lua.create_table()?;
+                        t.set("url", s)?;
+                        t
+                    }
+                    other => return Err(rt_err(format!("swarm.http: expected a table or a URL, got {}", other.type_name()))),
+                };
+                idle_until(&st, http(&lua, opts), None).await.expect("no deadline")
+            }
         })?,
     )?;
 

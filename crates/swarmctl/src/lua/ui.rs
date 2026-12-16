@@ -242,7 +242,7 @@ mod tests {
 
     #[test]
     fn rows_are_numbered() {
-        let it = Item { id: "x".into(), title: "rex".into(), subtitle: Some("~/Apps/rex".into()), detail: Some("M".into()), selected: false };
-        assert_eq!(label(0, &it), "1. rex — ~/Apps/rex [M]");
+        let it = Item { id: "x".into(), title: "web".into(), subtitle: Some("~/Apps/web".into()), detail: Some("M".into()), selected: false };
+        assert_eq!(label(0, &it), "1. web — ~/Apps/web [M]");
     }
 }

@@ -1,9 +1,8 @@
 //! What a script hears: session events from the daemon, events the app
 //! reports, port changes, and output from commands started with
-//! `swarm.exec.start`. One channel carries them all, read by the listening
-//! loop (`swarmctl do`) and by `swarm.wait`.
+//! `swarm.exec.start`. One channel carries them all to the loop in `sched`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,7 +22,7 @@ pub enum Item {
     Lost(String),
 }
 
-/// Events skipped by `swarm.wait` are kept for the handlers, up to this many.
+/// How many events may wait for a handler or a `swarm.wait`.
 pub const MAX_PENDING: usize = 10_000;
 
 pub type Tx = mpsc::UnboundedSender<Item>;
@@ -143,20 +142,3 @@ pub fn app_event(msg: &AppMsg, host: Option<&str>) -> Event {
 
 /// Events that come from the app rather than the daemon.
 pub const APP_KINDS: &[&str] = &["focus", "keymap", "app"];
-
-/// Events kept for later: a bounded queue.
-#[derive(Default)]
-pub struct Pending(VecDeque<Event>);
-
-impl Pending {
-    pub fn push(&mut self, ev: Event) {
-        if self.0.len() >= MAX_PENDING {
-            self.0.pop_front();
-        }
-        self.0.push_back(ev);
-    }
-
-    pub fn pop(&mut self) -> Option<Event> {
-        self.0.pop_front()
-    }
-}

@@ -215,7 +215,7 @@ pub fn agent_state(s: swarm_proto::StatusState) -> &'static str {
     }
 }
 
-/// `swarm.on` names: ours, plus the names Rex users know, mapped to ours.
+/// `swarm.on` names: ours, plus aliases for them.
 #[cfg_attr(not(feature = "lua"), allow(dead_code))]
 pub fn canonical(name: &str) -> Option<&'static str> {
     if let Some(k) = KINDS.iter().find(|k| **k == name) {

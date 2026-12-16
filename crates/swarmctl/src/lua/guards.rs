@@ -2,6 +2,7 @@
 //! names commands to stop or confirm before the shell runs them. The shell
 //! asks `swarmctl guard check -- <line>` (set up by `swarmctl guard init`).
 
+
 use mlua::{Function, Lua, Table, Value};
 use serde::Serialize;
 
@@ -101,10 +102,6 @@ pub fn install(lua: &Lua, raw: &Table, st: &Shared) -> mlua::Result<()> {
     raw.set("guard", lua.create_function(move |lua, def: Table| declare(lua, &st, def))?)
 }
 
-fn under(dir: &str, cwd: &str) -> bool {
-    cwd == dir || cwd.starts_with(&format!("{dir}/"))
-}
-
 impl Runtime {
     /// Runs the guards on `line`, typed in `cwd`.
     pub async fn check_command(&self, line: &str, cwd: &str, session: Option<&str>) -> Decision {
@@ -113,7 +110,7 @@ impl Runtime {
         let mut messages = Vec::new();
         for Guard { re, when, action, message, dirs, info } in guards {
             let pattern = info.pattern;
-            if !dirs.is_empty() && !dirs.iter().any(|d| under(d, cwd)) {
+            if !dirs.is_empty() && !dirs.iter().any(|d| crate::resume::under(d, cwd)) {
                 continue;
             }
             let Some(m) = re.find(line) else { continue };
@@ -126,7 +123,7 @@ impl Runtime {
                 let _ = ctx.set("cwd", cwd);
                 let _ = ctx.set("session_id", session);
                 let _ = ctx.set("match", m.as_str());
-                match f.call_async::<Value>((line, ctx)).await {
+                match self.run_alone(f.call_async::<Value>((line, ctx))).await {
                     Ok(Value::Nil) | Ok(Value::Boolean(false)) => continue,
                     Ok(Value::String(s)) => message = Some(s.to_string_lossy()),
                     Ok(_) => {}
@@ -161,6 +158,7 @@ _swarm_guard_accept_line() {{
       return
     elif (( rc == 2 )); then
       zle -M "$out  Run it anyway? [y/N]"
+      zle -R
       read -k 1 k
       zle -M ""
       [[ $k == [yY] ]] || return

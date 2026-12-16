@@ -103,6 +103,8 @@ pub fn run_hook(agent: &str, arg: Option<&str>) {
         _ => None,
     };
     let Some(event) = event else { return };
+    // Before the report: whoever waits for "done" reads the reply next.
+    remember_reply(agent, &event);
     let report = match agent {
         "claude" => claude_report(&event),
         _ => codex_report(&event),
@@ -113,7 +115,6 @@ pub fn run_hook(agent: &str, arg: Option<&str>) {
         }
     }
     remember_resume(agent, &event);
-    remember_reply(agent, &event);
 }
 
 /// The agent's last reply, from its turn-ended event: Codex sends it along; Claude

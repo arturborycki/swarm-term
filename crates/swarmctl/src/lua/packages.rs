@@ -85,7 +85,7 @@ fn valid_name(n: &str) -> bool {
     !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) && !n.starts_with('.')
 }
 
-fn git(args: &[&str], cwd: Option<&Path>) -> Result<String> {
+fn git_bytes(args: &[&str], cwd: Option<&Path>) -> Result<Vec<u8>> {
     let mut c = Command::new("git");
     c.args(args).env("GIT_TERMINAL_PROMPT", "0");
     if let Some(d) = cwd {
@@ -95,7 +95,11 @@ fn git(args: &[&str], cwd: Option<&Path>) -> Result<String> {
     if !out.status.success() {
         bail!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    Ok(out.stdout)
+}
+
+fn git(args: &[&str], cwd: Option<&Path>) -> Result<String> {
+    Ok(String::from_utf8_lossy(&git_bytes(args, cwd)?).trim().to_string())
 }
 
 /// The Lua files in a package, for people to read before trusting it.
@@ -237,8 +241,8 @@ pub fn pkg_cmd(cmd: &str, arg: Option<&str>, name: Option<&str>, json: bool) -> 
 }
 
 /// The file `swarm.require("name/sub")` loads, after checking the package
-/// is still at the commit that was added.
-fn resolve(spec: &str) -> Result<(String, PathBuf), String> {
+/// is still at the commit that was added, and that file's code, which must be the commit's.
+fn resolve(spec: &str) -> Result<(String, PathBuf, Vec<u8>), String> {
     let all = load();
     let (pkg_name, sub) = match spec.split_once('/') {
         // `github:owner/repo` is a source, not name/module.
@@ -265,14 +269,20 @@ fn resolve(spec: &str) -> Result<(String, PathBuf), String> {
         None => vec![root.join("init.lua"), root.join(format!("{}.lua", pkg.name))],
     };
     let file = candidates.into_iter().find(|p| p.is_file()).ok_or_else(|| format!("package {}: nothing to load for {spec:?} (init.lua?)", pkg.name))?;
-    Ok((format!("{}{}", pkg.name, sub.map(|s| format!("/{s}")).unwrap_or_default()), file))
+    let inside = file.strip_prefix(&root).unwrap_or(&file).display().to_string();
+    let added = git_bytes(&["cat-file", "blob", &format!("{}:{inside}", pkg.commit)], Some(&root)).ok();
+    let text = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    if added.as_ref() != Some(&text) {
+        return Err(format!("package {}: {inside} was changed since you added it; undo that, or remove and add the package again", pkg.name));
+    }
+    Ok((format!("{}{}", pkg.name, sub.map(|s| format!("/{s}")).unwrap_or_default()), file, text))
 }
 
 pub fn install(lua: &Lua, raw: &Table, _st: &Shared) -> mlua::Result<()> {
     raw.set(
         "require",
         lua.create_async_function(|lua, spec: String| async move {
-            let (key, file) = resolve(&spec).map_err(|e| rt_err(format!("swarm.require: {e}")))?;
+            let (key, file, text) = resolve(&spec).map_err(|e| rt_err(format!("swarm.require: {e}")))?;
             let loaded: Table = lua.named_registry_value::<Option<Table>>("swarm_packages")?.map_or_else(
                 || {
                     let t = lua.create_table()?;
@@ -284,7 +294,6 @@ pub fn install(lua: &Lua, raw: &Table, _st: &Shared) -> mlua::Result<()> {
             if let Some(v) = loaded.get::<Option<Value>>(key.as_str())? {
                 return Ok(v);
             }
-            let text = std::fs::read(&file).map_err(|e| rt_err(format!("swarm.require: {}: {e}", file.display())))?;
             let v: Value = lua.load(text).set_name(format!("@{}", file.display())).call_async(key.clone()).await?;
             let v = if v.is_nil() { Value::Boolean(true) } else { v };
             loaded.set(key.as_str(), &v)?;
