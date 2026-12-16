@@ -2408,3 +2408,28 @@ assert(swarm.agent.wait{{ session = s.id, state = "done", timeout = 15 }})
     let _ = board.kill();
     let _ = board.wait();
 }
+
+#[test]
+fn an_agent_starts_from_the_command_line() {
+    let env = Env::new();
+    let repo = git_repo(&env, "repo");
+    let done = finished_agent(&env, "done");
+    let run = |args: &[&str]| {
+        let mut cmd = env.swarmctl(args);
+        cmd.current_dir(&repo);
+        Run(cmd.output().unwrap())
+    };
+    let dir = env.dir.path().display().to_string();
+    // Named after its task, and a second one on the same task gets a name of its own.
+    let r = run(&["agent", "-a", &done, "Please", "fix the login test, and make it fast!"]);
+    assert_eq!(r.ok().out(), format!("fix-login-test-make works in {dir}/repo-fix-login-test-make on swarm/fix-login-test-make\n"));
+    let r = run(&["--json", "agent", "-a", &done, "fix the login test, make it fast"]);
+    assert_eq!(r.ok().json()["branch"], "swarm/fix-login-test-make-2");
+    let r = run(&["agent", "-a", &done, "-n", "mine", "--here", "x"]);
+    assert_eq!(r.ok().out(), "started mine\n");
+    // A name that's taken is refused when it was asked for.
+    let r = run(&["agent", "-a", &done, "-n", "fix-login-test-make", "x"]);
+    assert!(r.err().starts_with("swarmctl: the branch swarm/fix-login-test-make exists already"), "{r:?}");
+    let r = run(&["agent", "-a", &done, "--cwd", "/usr", "x"]);
+    assert!(r.err().contains("/usr isn't in a git repository"), "{r:?}");
+}

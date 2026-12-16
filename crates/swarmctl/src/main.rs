@@ -381,6 +381,28 @@ enum Cmd {
         #[command(subcommand)]
         cmd: tools::WorkspaceCmd,
     },
+    /// Start a coding agent on a task, in a git worktree of its own.
+    #[cfg(feature = "lua")]
+    Agent {
+        /// What it should do.
+        #[arg(required = true)]
+        task: Vec<String>,
+        /// A name for its tab, worktree and branch (made from the task by default).
+        #[arg(short, long)]
+        name: Option<String>,
+        /// claude (the default), codex, or another agent's command.
+        #[arg(short, long)]
+        agent: Option<String>,
+        /// The repository, or folder, to work in (the current one by default).
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Work in the folder itself instead of a worktree.
+        #[arg(long)]
+        here: bool,
+        /// Show its tab right away.
+        #[arg(long)]
+        focus: bool,
+    },
     /// Show the coding agents in a panel in the app, with buttons to approve and stop them,
     /// until Ctrl-C.
     #[cfg(feature = "lua")]
@@ -727,6 +749,27 @@ async fn run(cli: Cli) -> Result<i32> {
         Cmd::Test { failed, format, command } => return tools::test_cmd(*failed, format.as_deref(), command, cli.json).await,
         Cmd::Secrets { cmd } => return tools::secrets_cmd(cmd, cli.json).await,
         Cmd::Ask { session, lines, model, question } => return tools::ask_cmd(&cli.host, session.clone(), *lines, model.clone(), question).await,
+        Cmd::Agent { task, name, agent, cwd, here, focus } => {
+            // Where it was run, which the session's own folder needn't be.
+            let cwd = cwd.clone().or_else(|| std::env::current_dir().ok().map(|d| d.display().to_string()));
+            let o = serde_json::json!({
+                "task": task.join(" "), "name": name, "agent": agent, "cwd": cwd, "here": here, "focus": focus, "json": cli.json,
+            });
+            let req = DoRequest {
+                script: None,
+                args: vec![o.to_string()],
+                eval: Some(tools::AGENT_SCRIPT.into()),
+                json_args: None,
+                origin: "api".into(),
+                keybinding: None,
+                session: None,
+                all: true,
+                run_for: None,
+                fail_fast: false,
+                json: cli.json,
+            };
+            return do_cmd(&cli.host, req).await;
+        }
         Cmd::Board { with_parent } => {
             if *with_parent {
                 tools::end_with_parent();
@@ -1179,7 +1222,7 @@ async fn run(cli: Cli) -> Result<i32> {
         // Handled before connecting.
         Cmd::Agents { .. } | Cmd::AgentHook { .. } | Cmd::AgentSetup { .. } | Cmd::Up { .. } | Cmd::Do { .. } | Cmd::Config { .. } | Cmd::Actions | Cmd::Service { .. } | Cmd::Project { .. } | Cmd::Guard { .. } | Cmd::Pkg { .. } | Cmd::Mcp => Ok(0),
         #[cfg(feature = "lua")]
-        Cmd::Test { .. } | Cmd::Secrets { .. } | Cmd::Ask { .. } | Cmd::Workspace { .. } | Cmd::Board { .. } | Cmd::Repl { .. } => Ok(0),
+        Cmd::Test { .. } | Cmd::Secrets { .. } | Cmd::Ask { .. } | Cmd::Workspace { .. } | Cmd::Agent { .. } | Cmd::Board { .. } | Cmd::Repl { .. } => Ok(0),
         Cmd::Daemon { cmd } => match cmd {
             DaemonCmd::Status | DaemonCmd::Start => {
                 client.ping().await?;

@@ -607,6 +607,12 @@ function swarm.agent.merge(session, options) end
 ---@return string? why
 function swarm.agent.discard(session, options) end
 
+---A short name for a task, such as "fix-login-test"; with `cwd`, one not taken in the repository there (`true`: the current folder).
+---@param task string
+---@param cwd string|true?
+---@return string
+function swarm.agent.name_for(task, cwd) end
+
 ---Ends an agent's session and removes its worktree, unless work would be lost.
 ---@param session swarm.SessionRef|swarm.Session|swarm.AgentResult
 ---@param options { force: boolean?, teardown: string|false? }?

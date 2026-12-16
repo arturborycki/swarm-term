@@ -552,6 +552,8 @@ pub fn install(lua: &Lua, raw: &Table, st0: &Shared) -> mlua::Result<()> {
             Ok(project.and_then(|p| Path::new(p).parent()).map(|d| real(d).display().to_string()))
         })?,
     )?;
+    // Where this process is: the PWD variable is the shell's word, and may be another place.
+    raw.set("cwd", lua.create_function(|_, ()| Ok(std::env::current_dir().ok().map(|d| d.display().to_string())))?)?;
     raw.set("real_path", lua.create_function(|_, p: String| Ok(real(Path::new(&exec::expand_home(&p))).display().to_string()))?)?;
     raw.set("swarmctl", std::env::current_exe().map(|p| swarm_proto::paths::stable_exe(&p).display().to_string()).unwrap_or_else(|_| "swarmctl".into()))?;
     // A port nothing listens on now, for a program that is about to start.
@@ -687,7 +689,7 @@ swarm.watch_files = wrap("swarm.watch_files", function(globs, fn, opts)
   opts = opts or {}
   if not opts.cwd then
     local ok, here = pcall(swarm.session)
-    opts.cwd = (ok and here and here.cwd) or os.getenv("PWD")
+    opts.cwd = (ok and here and here.cwd) or raw.cwd()
   end
   return raw.watch_files(globs, fn, opts)
 end)
@@ -883,13 +885,39 @@ local function copy_files(list, root, path)
   end
 end
 
+-- A short name for a task: its first telling words. With `cwd`, one that no worktree or
+-- branch of the repository there has yet.
+local small_words = {}
+for w in ("a an the to and or of for in on at with from by is are it its this that please can you so"):gmatch("%a+") do small_words[w] = true end
+function agent.name_for(task, cwd)
+  if cwd == true then cwd = raw.cwd() end
+  local words, length = {}, 0
+  for w in tostring(task or ""):lower():gmatch("[%w]+") do
+    if not small_words[w] then
+      length = length + #w + 1
+      if #words == 4 or (length > 28 and #words > 0) then break end
+      words[#words + 1] = w:sub(1, 24)
+    end
+  end
+  local base = #words > 0 and table.concat(words, "-") or "agent"
+  local top = cwd and swarm.exec({ "git", "rev-parse", "--show-toplevel" }, { cwd = cwd })
+  if not (top and top.ok) then return base end
+  local root, name, n = trim(top.stdout), base, 1
+  while swarm.exec({ "git", "show-ref", "--verify", "--quiet", "refs/heads/swarm/" .. name }, { cwd = root }).ok
+    or swarm.exec({ "test", "-e", root .. "-" .. name }).ok do
+    n = n + 1
+    name = base .. "-" .. n
+  end
+  return name
+end
+
 function agent.start(o)
   o = o or {}
   local kind = o.agent or "claude"
   local program = (agents[kind] or {}).command or kind
   local setup
   local here = swarm.session()
-  local cwd = o.cwd or (here and here.cwd) or os.getenv("PWD")
+  local cwd = o.cwd or (here and here.cwd) or raw.cwd()
   local name = o.name
   local meta = { agent = kind }
   for k, v in pairs(o.meta or {}) do meta[k] = v end
@@ -1098,7 +1126,7 @@ function agent.finish(session, o)
   return { session = s.name, worktree = path, branch = branch, branch_deleted = gone }
 end
 
-for _, k in ipairs({ "state", "list", "start", "send", "wait", "last_reply", "changes", "merge", "discard", "finish" }) do
+for _, k in ipairs({ "state", "list", "start", "send", "wait", "last_reply", "name_for", "changes", "merge", "discard", "finish" }) do
   agent[k] = wrap("swarm.agent." .. k, agent[k])
 end
 for _, k in ipairs({ "badge", "broadcast", "find" }) do

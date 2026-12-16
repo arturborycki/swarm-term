@@ -542,7 +542,7 @@ swarm.secrets = raw.declare_secrets
 swarm.secrets_env = wrap("swarm.secrets_env", function(dir)
   local here = swarm.session()
   local env = {}
-  for name, ref in pairs(raw.secrets_for(dir or (here and here.cwd) or os.getenv("PWD") or "/")) do
+  for name, ref in pairs(raw.secrets_for(dir or (here and here.cwd) or raw.cwd() or "/")) do
     local v, why = raw.secret(ref)
     if not v then return nil, name .. ": " .. why end
     env[name] = v
