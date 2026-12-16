@@ -70,7 +70,21 @@ pub fn install(lua: &Lua, tbl: &Table, st0: &Shared, conn0: &Rc<Conn>) -> mlua::
                         Some(t) => t,
                         None => lua.create_table()?,
                     };
-                    let (info, host) = create_session(&lua, &st, &conn, &opts, "swarm.new", true).await?;
+                    let opened = opts.get::<Option<bool>>("open")?.unwrap_or(true);
+                    let (info, host, pending) = create_session(&lua, &st, &conn, &opts, "swarm.new", true).await?;
+                    // The app shows it in a tab of its own, in the background.
+                    let apps = if opened && conn.primary {
+                        let args = serde_json::json!({ "focus": false });
+                        super::send_app_action(&st, super::Queued { name: "tab.open".into(), session: Some(info.id.clone()), args })
+                            .await
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    if let Some((client, cmd)) = pending {
+                        let app_wait = if apps > 0 { Duration::from_secs(10) } else { Duration::ZERO };
+                        type_when_ready(&client, &info.id, &cmd, app_wait).await?;
+                    }
                     to_lua(&lua, &session_json(&info, host.as_deref()))
                 }
             })?,
@@ -337,10 +351,73 @@ pub fn session_and_flag(v: &Value, flag: &str) -> mlua::Result<(Option<String>, 
     })
 }
 
+/// How the app names itself in a session's client list ("Swarm on <host>").
+const APP_CLIENT_PREFIX: &str = "Swarm on ";
+
+/// Types `cmd` (and Enter) into session `id` once it is ready for it: its shell
+/// has drawn a prompt and, if the app attaches within `app_wait`, the app has
+/// set that shell up. The app types its own setup when it attaches, and output
+/// from before that doesn't show in its pane, so a command typed earlier would
+/// run unseen.
+pub async fn type_when_ready(client: &Client, id: &str, cmd: &str, app_wait: Duration) -> mlua::Result<()> {
+    let info = |list: Vec<SessionInfo>| list.into_iter().find(|s| s.id == id);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if client.list().await.ok().and_then(info).is_some_and(|s| s.last_output_ms > 0) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if !app_wait.is_zero() {
+        let mut attached_at = None;
+        let deadline = Instant::now() + app_wait;
+        while Instant::now() < deadline {
+            let s = client.list().await.ok().and_then(info);
+            if let Some(s) = s.filter(|s| s.clients.iter().any(|c| c.name.starts_with(APP_CLIENT_PREFIX))) {
+                attached_at = Some(s.last_output_ms);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if let Some(mut last) = attached_at {
+            // The app's setup echoes in the session: wait for it to start (briefly),
+            // then for the session to go quiet.
+            let started = Instant::now();
+            let mut quiet_since = Instant::now();
+            let mut moved = false;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let Some(s) = client.list().await.ok().and_then(info) else { break };
+                if s.last_output_ms != last {
+                    last = s.last_output_ms;
+                    moved = true;
+                    quiet_since = Instant::now();
+                } else if (moved || started.elapsed() >= Duration::from_secs(3))
+                    && quiet_since.elapsed() >= Duration::from_millis(700)
+                {
+                    break;
+                }
+            }
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    client.write(id, format!("{cmd}\r").into_bytes()).await.map_err(ext)
+}
+
 /// Starts a session from `swarm.new`'s options. The script hears its events
 /// from then on (it joins the script's scope). `open`: whether the app may
-/// open it as a tab by itself (`swarm.split` places it instead).
-pub async fn create_session(lua: &Lua, st: &Shared, conn: &Rc<Conn>, opts: &Table, what: &str, open_default: bool) -> mlua::Result<(SessionInfo, Option<String>)> {
+/// open it as a tab by itself (`swarm.split` places it instead). Returns the
+/// command still to type (`run` or `input`), which the caller types with
+/// [`type_when_ready`] once the app has been asked to show the session.
+pub async fn create_session(
+    lua: &Lua,
+    st: &Shared,
+    conn: &Rc<Conn>,
+    opts: &Table,
+    what: &str,
+    open_default: bool,
+) -> mlua::Result<(SessionInfo, Option<String>, Option<(Client, String)>)> {
     let (client, host) = live(st, conn, what).await?;
     let command = match opts.get::<Value>("command")? {
         Value::Nil => Vec::new(),
@@ -369,7 +446,8 @@ pub async fn create_session(lua: &Lua, st: &Shared, conn: &Rc<Conn>, opts: &Tabl
     }
     let mut ui: BTreeMap<String, String> = BTreeMap::new();
     ui.insert("created_by".into(), "swarmctl".into());
-    if opts.get::<Option<bool>>("open")?.unwrap_or(open_default) {
+    let opened = opts.get::<Option<bool>>("open")?.unwrap_or(open_default);
+    if opened {
         ui.insert("auto_attach".into(), "true".into());
     }
     if let Some(g) = opts.get::<Option<String>>("group")? {
@@ -394,18 +472,7 @@ pub async fn create_session(lua: &Lua, st: &Shared, conn: &Rc<Conn>, opts: &Tabl
     if conn.primary {
         st.borrow_mut().hear(&info.id);
     }
-    if let Some(cmd) = run.or(input) {
-        // Typed once the shell has drawn its prompt, as `swarmctl up` does.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline {
-            if client.list().await.is_ok_and(|v| v.iter().any(|s| s.id == info.id && s.last_output_ms > 0)) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        client.write(&info.id, format!("{cmd}\r").into_bytes()).await.map_err(ext)?;
-    }
-    let _ = lua;
-    Ok((info, host))
+    let _ = (lua, opened);
+    let pending = run.or(input).map(|cmd| (client, cmd));
+    Ok((info, host, pending))
 }

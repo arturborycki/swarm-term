@@ -369,8 +369,12 @@ Scripts and actions can ask the app to do things; the daemon passes them on.
 swarm.app.perform("pane.split", { direction = "down" })      -- now
 swarm.app.queue("tab.next")                                  -- once the action returns
 local s = swarm.split{ direction = "right", cwd = "~/code/web", run = "npm run dev" }
-swarm.focus(s.id); swarm.zoom()
+swarm.focus(s.id); swarm.zoom(s.id)                          -- zoom takes the pane; alone it zooms the script's own
 ```
+
+`run` is typed once the app has shown the new pane and set its shell up, so
+the command's output shows in the pane (and a program that reads input, such
+as `npm run dev` or an agent, never gets the app's setup text).
 
 `swarm.app.perform(name, args)` returns true, or nil and why (no app is
 connected). `args.session` picks the pane (the current session by default).
@@ -434,7 +438,7 @@ a plain string where noted) and otherwise acts on the current one.
 |---|---|
 | `swarm.sessions()` | every session, as tables (`id`, `name`, `title`, `cwd`, `command`, `state`, `exit_code`, `foreground`, `meta`, …) |
 | `swarm.session([s])` | one session, or nil |
-| `swarm.new{ name, cwd, command, run, env, group, meta, open }` | start a session. `command`: a list (argv) or a string for `sh -c`; `run`: a line typed into the shell once it's ready, and run again after a reboot. `open = false` keeps it out of the app's tabs. |
+| `swarm.new{ name, cwd, command, run, env, group, meta, open }` | start a session. `command`: a list (argv) or a string for `sh -c`; `run`: a line typed into the shell once it's ready, and run again after a reboot. The app shows it in a background tab; `open = false` keeps it out of the app's tabs. |
 | `swarm.send(text)` / `swarm.send{ text, enter, session }` | type text |
 | `swarm.send_key(key)` / `swarm.send_key{ keys = {…}, session }` | press keys (`ctrl+c`, `enter`, `up`…) |
 | `swarm.capture([s])` / `{ session, unwrap }` | the screen: `lines`, `text`, `cursor`, `alt_screen` |

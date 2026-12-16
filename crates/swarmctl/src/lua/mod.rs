@@ -2017,12 +2017,17 @@ async fn split(lua: &Lua, st: &Shared, opts: Option<Table>) -> mlua::Result<Mult
         other => return Err(rt_err(format!("swarm.split: beside must be a session, got {}", other.type_name()))),
     };
     let conn = st.borrow().conn.clone();
-    let (info, host) = sessions::create_session(lua, st, &conn, &opts, "swarm.split", false).await?;
+    let (info, host, pending) = sessions::create_session(lua, st, &conn, &opts, "swarm.split", false).await?;
     let mut args = serde_json::json!({ "direction": direction, "focus": focus });
     if let Some(b) = beside {
         args["beside"] = b.into();
     }
     let n = send_app_action(st, Queued { name: "pane.open".into(), session: Some(info.id.clone()), args }).await?;
+    if let Some((client, cmd)) = pending {
+        // Typed once the app shows the pane, so the command's output shows in it.
+        let app_wait = if n > 0 { std::time::Duration::from_secs(10) } else { std::time::Duration::ZERO };
+        sessions::type_when_ready(&client, &info.id, &cmd, app_wait).await?;
+    }
     let mut out = vec![to_lua(lua, &session_json(&info, host.as_deref()))?];
     if n == 0 {
         out.push(Value::String(lua.create_string("no app is connected to show it")?));
