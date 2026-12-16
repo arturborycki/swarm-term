@@ -591,6 +591,54 @@ pub struct ProgramStatus {
 /// UI metadata key: a command the daemon runs again in a session it
 /// recreates after a reboot (restore after reboot must be on).
 pub const META_RESTART: &str = "restart";
+/// UI metadata key, set by the shim: how the program running in the session says to bring it
+/// back (the Program Resume Protocol, OSC 7577), as a [`ResumeRecord`].
+pub const META_RESUME: &str = "resume";
+/// The same in a session recreated after a reboot, until `swarmctl resume-program` runs it.
+pub const META_RESUME_RUN: &str = "resume.run";
+/// Longest [`ResumeRecord`] kept, encoded (metadata values hold no more).
+pub const MAX_RESUME: usize = 4096;
+
+/// A program's own resume command. Its arguments are data: they go to the program as they are,
+/// and never into text that a shell reads.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ResumeRecord {
+    pub argv: Vec<String>,
+    /// The folder to run it in.
+    pub cwd: Option<String>,
+    /// The program named the folder itself: without it, it isn't resumed.
+    #[serde(default)]
+    pub needs_cwd: bool,
+}
+
+impl ResumeRecord {
+    pub fn encode(&self) -> Option<String> {
+        serde_json::to_string(self).ok().filter(|s| s.len() <= MAX_RESUME)
+    }
+
+    /// `None` for anything that isn't a command this could have stored.
+    pub fn decode(text: &str) -> Option<ResumeRecord> {
+        serde_json::from_str::<ResumeRecord>(text).ok().filter(|r| r.is_valid())
+    }
+
+    /// The program is a bare name or an absolute path, and nothing has control characters.
+    pub fn is_valid(&self) -> bool {
+        let Some(program) = self.argv.first() else { return false };
+        let named = if program.contains('/') { program.starts_with('/') } else { !program.is_empty() && !program.starts_with('-') };
+        let clean = |s: &String| !s.chars().any(char::is_control);
+        named && self.argv.iter().all(clean) && self.cwd.as_ref().is_none_or(|c| c.starts_with('/') && clean(c))
+    }
+
+    /// The command for people to read: quoted, with nothing that could mislead.
+    pub fn shown(&self) -> String {
+        let quote = |a: &String| {
+            let plain = !a.is_empty() && a.chars().all(|c| c.is_ascii_alphanumeric() || "-_./=:,@%+~".contains(c));
+            if plain { a.clone() } else { format!("'{}'", a.replace('\'', "'\\''")) }
+        };
+        clean_text(&self.argv.iter().map(quote).collect::<Vec<_>>().join(" "))
+    }
+}
+
 /// Longest command kept for [`META_RESTART`].
 pub const MAX_RESTART_COMMAND: usize = 1024;
 

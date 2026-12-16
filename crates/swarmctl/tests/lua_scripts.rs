@@ -2501,3 +2501,69 @@ fn a_daemon_that_is_too_old_is_an_error_not_a_wait() {
     assert!(r.err().contains("swarmd 0.1.0 on old doesn't answer"), "{r:?}");
     assert!(began.elapsed() < Duration::from_secs(20), "{:?}", began.elapsed());
 }
+
+/// Reports how to bring itself back as the specification's wrapper does, then waits for a line.
+const REPORTING_PROGRAM: &str = r#"#!/bin/sh
+args=$(for a in "$0" "$@"; do printf '%s' "$a" | base64 | tr -d '\n'; echo; done | paste -sd, -)
+tell() {
+  body=$(printf 'pid=%s:time=%s:argv=%s' "$$" "$(date +%s)" "$args")
+  mac=$(printf '%s:%s' "$body" "$OSC7577_TOKEN" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64)
+  printf '\033]7577;%s:mac=%s\033\\' "$body" "$mac" > /dev/tty
+}
+tell
+echo "up in $(pwd -P) with $# arguments:"; for a in "$@"; do echo "<$a>"; done
+while read line; do case $line in again) args="$args,bW9yZQ"; tell; echo told;; quit) exit;; esac; done
+"#;
+
+#[test]
+fn a_program_comes_back_after_a_reboot_as_it_said() {
+    let mut env = Env::new();
+    let root = env.dir.path().to_path_buf();
+    let keeper = root.join("keeper");
+    std::fs::write(&keeper, REPORTING_PROGRAM).unwrap();
+    std::fs::set_permissions(&keeper, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::create_dir_all(root.join("work")).unwrap();
+    env.run(&["daemon", "restore", "on"]).ok();
+    let lua = |env: &Env, code: &str| serde_json::from_str::<Value>(&env.run(&["do", "--all", "-e", code]).ok().out()).unwrap_or(Value::Null);
+    lua(&env, &format!("swarm.new{{ name = 'p', cwd = '{}/work', command = {{ '/bin/sh' }}, open = false }}", root.display()));
+    let start = format!("swarm.send{{ session = 'p', text = [['{}' 'two words' '$(touch pwned)' '; touch pwned']], enter = true }}", keeper.display());
+    lua(&env, &format!("{start} assert(swarm.wait_for{{ session = 'p', text = '; touch pwned>', timeout = 10 }})"));
+    let resume = |env: &Env| -> Vec<String> {
+        let found = "for _ = 1, 50 do local r = swarm.session('p').meta.resume if r then return swarm.json.decode(r) end swarm.sleep(.1) end return {}";
+        lua(env, found)["argv"].as_array().map(|a| a.iter().map(|v| v.as_str().unwrap().to_string()).collect()).unwrap_or_default()
+    };
+    let argv = [keeper.to_str().unwrap(), "two words", "$(touch pwned)", "; touch pwned"];
+    assert_eq!(resume(&env), argv);
+    assert!(env.run(&["on-reboot", "-s", "p"]).ok().out().contains("'$(touch pwned)'"));
+    // What is only shown in the session has no say in it.
+    lua(&env, "swarm.new{ name = 'q', command = { '/bin/sh' }, open = false } swarm.send{ session = 'q', text = [[printf '\\033]7577;pid=%s:time=%s:argv=dG9wCg:mac=%064d\\033\\\\' $$ $(date +%s) 0]], enter = true } swarm.sleep(1) assert(not swarm.session('q').meta.resume)");
+
+    // Its token still counts after the shim was replaced in place.
+    assert!(env.run(&["daemon", "upgrade-shims", "--force"]).ok().out().contains('p'));
+    lua(&env, "swarm.send{ session = 'p', text = 'again', enter = true } assert(swarm.wait_for{ session = 'p', text = 'told', timeout = 10 }) swarm.sleep(.5)");
+    assert_eq!(resume(&env).last().map(String::as_str), Some("more"));
+    std::thread::sleep(Duration::from_secs(3)); // The snapshot is written a moment later.
+
+    // "Reboot".
+    let _ = env.daemon.kill();
+    let _ = env.daemon.wait();
+    let _ = Command::new("pkill").args(["-9", "-f", &format!("runtime-dir {}", root.join("run").display())]).status();
+    std::thread::sleep(Duration::from_millis(500));
+    let mut daemon = Command::new(sibling("swarmd"));
+    daemon.arg("run").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    Env::vars(&mut daemon, &root);
+    env.daemon = daemon.spawn().unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    let screen = lua(&env, "assert(swarm.wait_for{ session = 'p', text = '<more>', timeout = 15 }) return swarm.capture('p').text");
+    let screen = screen.as_str().unwrap();
+    let real = std::fs::canonicalize(root.join("work")).unwrap();
+    let want = format!("up in {} with 4 arguments:\n<two words>\n<$(touch pwned)>\n<; touch pwned>\n<more>", real.display());
+    assert!(screen.contains(&want), "{screen}");
+    assert!(screen.contains("resuming: ") && !root.join("work/pwned").exists(), "{screen}");
+    assert_eq!(resume(&env).len(), 5, "it says how again");
+    assert_eq!(lua(&env, "return swarm.session('p').meta['resume.run'] == nil"), true);
+
+    // Quitting it leaves nothing to bring back.
+    let gone = "swarm.send{ session = 'p', text = 'quit', enter = true } for _ = 1, 80 do if not swarm.session('p').meta.resume then return true end swarm.sleep(.1) end";
+    assert_eq!(lua(&env, gone), true);
+}

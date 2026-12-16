@@ -18,6 +18,7 @@ mod cron;
 mod export;
 mod layout;
 mod mcp;
+mod program;
 mod resume;
 #[cfg(feature = "lua")]
 mod lua;
@@ -429,6 +430,10 @@ enum Cmd {
         /// The event as JSON (Codex passes it here; Claude Code on standard input).
         event: Option<String>,
     },
+    /// Typed into a session that came back after a reboot: runs the program that was in it, as
+    /// the program said to.
+    #[command(hide = true)]
+    ResumeProgram,
     /// Run by `swarm.agent.start`: prepares a worktree in the agent's session, shown as the
     /// agent's state.
     #[command(hide = true)]
@@ -620,6 +625,11 @@ fn main() {
     if let Some(Cmd::AgentHook { agent, event }) = &cli.cmd {
         agents::run_hook(agent, event.as_deref());
         return;
+    }
+    if let Some(Cmd::ResumeProgram) = &cli.cmd {
+        let Err(e) = program::resume() else { return };
+        eprintln!("swarmctl: {e:#}");
+        std::process::exit(1);
     }
     if let Some(Cmd::AgentSetup { agent, command }) = &cli.cmd {
         std::process::exit(agents::run_setup(agent, command));
@@ -945,12 +955,19 @@ async fn run(cli: Cli) -> Result<i32> {
             };
             let info = match value {
                 Some(v) => {
-                    let ui = BTreeMap::from([(swarm_proto::META_RESTART.to_string(), v)]);
+                    let mut ui = BTreeMap::from([(swarm_proto::META_RESTART.to_string(), v.clone()), (agents::META_RESTART_BY.to_string(), String::new())]);
+                    if v.is_empty() {
+                        ui.insert(swarm_proto::META_RESUME.to_string(), String::new());
+                    }
                     client.set_meta(&s.id, MetaUpdate { name: None, ui }).await?
                 }
                 None => s,
             };
-            match info.ui.get(swarm_proto::META_RESTART) {
+            // As the daemon chooses: the user's command, the program's own, then a hook's.
+            let set = info.ui.get(swarm_proto::META_RESTART);
+            let by_user = set.filter(|_| !info.ui.contains_key(agents::META_RESTART_BY)).cloned();
+            let own = info.ui.get(swarm_proto::META_RESUME).and_then(|r| swarm_proto::ResumeRecord::decode(r)).map(|r| r.shown());
+            match by_user.or(own).or(set.cloned()) {
                 Some(cmd) => println!("after a reboot, {} runs: {cmd}", info.display_name()),
                 None => println!("after a reboot, {} comes back as a shell", info.display_name()),
             }
@@ -1223,7 +1240,7 @@ async fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         // Handled before connecting.
-        Cmd::Agents { .. } | Cmd::AgentHook { .. } | Cmd::AgentSetup { .. } | Cmd::Up { .. } | Cmd::Do { .. } | Cmd::Config { .. } | Cmd::Actions | Cmd::Service { .. } | Cmd::Project { .. } | Cmd::Guard { .. } | Cmd::Pkg { .. } | Cmd::Mcp => Ok(0),
+        Cmd::Agents { .. } | Cmd::AgentHook { .. } | Cmd::AgentSetup { .. } | Cmd::ResumeProgram | Cmd::Up { .. } | Cmd::Do { .. } | Cmd::Config { .. } | Cmd::Actions | Cmd::Service { .. } | Cmd::Project { .. } | Cmd::Guard { .. } | Cmd::Pkg { .. } | Cmd::Mcp => Ok(0),
         #[cfg(feature = "lua")]
         Cmd::Test { .. } | Cmd::Secrets { .. } | Cmd::Ask { .. } | Cmd::Workspace { .. } | Cmd::Agent { .. } | Cmd::Board { .. } | Cmd::Repl { .. } => Ok(0),
         Cmd::Daemon { cmd } => match cmd {

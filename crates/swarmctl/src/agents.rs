@@ -274,7 +274,7 @@ fn remember_resume(agent: &str, event: &Value) {
 pub const META_RESTART_BY: &str = "restart.by";
 
 /// The user's resume settings from init.lua (none without Lua).
-fn resume_settings() -> std::collections::BTreeMap<String, Value> {
+pub(crate) fn resume_settings() -> std::collections::BTreeMap<String, Value> {
     #[cfg(feature = "lua")]
     {
         let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return Default::default() };
@@ -657,7 +657,7 @@ fn first_line(text: &str) -> String {
     text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string()
 }
 
-fn base64(data: &[u8]) -> String {
+pub(crate) fn base64(data: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {

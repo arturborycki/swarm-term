@@ -20,6 +20,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::buffer::Ring;
 use crate::scan::Scanner;
+use crate::resume::{Resume, System};
 use crate::spill::Spill;
 
 /// Output chunks a client may have queued before it is considered lagged.
@@ -172,6 +173,8 @@ pub(crate) struct Inner {
     pub(crate) next_client: u64,
     /// Where output leaving `ring` goes, if spill-to-disk is on.
     pub(crate) spill: Option<Arc<Spill>>,
+    /// How to bring the program in the session back; `None` if programs weren't given a token.
+    pub(crate) resume: Option<Resume>,
     last_notify: Instant,
     /// An activity change was held back by the notify interval; the periodic
     /// `refresh` publishes it, so the last output's numbers aren't lost.
@@ -192,6 +195,7 @@ impl Inner {
             clients: HashMap::new(),
             next_client: 1,
             spill: None,
+            resume: None,
             last_notify: Instant::now(),
             unpublished: false,
         }
@@ -266,6 +270,12 @@ impl Session {
         for (k, v) in &opts.env {
             cmd.env(k, v);
         }
+        // This session's own, never one from around the daemon.
+        let resume = Resume::new();
+        match &resume {
+            Some(r) => cmd.env(crate::resume::TOKEN_ENV, r.token()),
+            None => cmd.env_remove(crate::resume::TOKEN_ENV),
+        }
         let command = if opts.command.is_empty() { vec![cmd.get_shell()] } else { opts.command.clone() };
 
         let child = pair.slave.spawn_command(cmd).context("spawn command")?;
@@ -301,6 +311,7 @@ impl Session {
             alt_screen: false,
         };
         let mut inner = Inner::new(Ring::new(scrollback), crate::screen::Screen::new(info.size.rows, info.size.cols), info);
+        inner.resume = resume;
         if let Some(cfg) = spill {
             match Spill::create(cfg, id) {
                 Ok(s) => inner.spill = Some(s),
@@ -481,6 +492,14 @@ impl Session {
             inner.info.alt_screen = a;
         }
         inner.info.last_output_ms = now_ms();
+        if !ev.resume.is_empty() {
+            if let Some(r) = &mut inner.resume {
+                for body in &ev.resume {
+                    r.report(body, now_ms(), self.pid, &System);
+                }
+            }
+            significant |= publish_resume(&mut inner);
+        }
         if !ev.status.is_empty() || prompt {
             self.apply_status(ev.status, prompt);
         }
@@ -874,7 +893,8 @@ impl Session {
     pub fn refresh(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let fg = self.foreground();
-        if fg != inner.info.foreground || inner.unpublished {
+        let resume = inner.resume.as_mut().is_some_and(|r| !r.is_empty() && r.tidy(now_ms(), &System)) && publish_resume(&mut inner);
+        if fg != inner.info.foreground || inner.unpublished || resume {
             inner.info.foreground = fg;
             self.notify(&mut inner, true);
         }
@@ -926,6 +946,19 @@ fn cap_text(mut text: String, max: usize) -> String {
         text.truncate(end);
     }
     text
+}
+
+/// Puts the command to bring back in the session's metadata. Returns whether it changed.
+fn publish_resume(inner: &mut Inner) -> bool {
+    let chosen = inner.resume.as_ref().and_then(|r| r.chosen(&System)).and_then(swarm_proto::ResumeRecord::encode);
+    if chosen.as_ref() == inner.info.ui.get(swarm_proto::META_RESUME) {
+        return false;
+    }
+    match chosen {
+        Some(c) => inner.info.ui.insert(swarm_proto::META_RESUME.into(), c),
+        None => inner.info.ui.remove(swarm_proto::META_RESUME),
+    };
+    true
 }
 
 /// Applies UI metadata changes: an empty value removes the key; oversized

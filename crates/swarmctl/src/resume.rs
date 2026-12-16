@@ -140,7 +140,8 @@ impl Trust {
         t
     }
 
-    fn allows(&self, agent: &str, cwd: Option<&str>, home: &str) -> bool {
+    /// Whether `agent` (or another program, by its name) may be resumed in `cwd`.
+    pub fn allows(&self, agent: &str, cwd: Option<&str>, home: &str) -> bool {
         let on = self.agents.get(agent).copied().unwrap_or(!self.no_defaults);
         if !on {
             return false;
