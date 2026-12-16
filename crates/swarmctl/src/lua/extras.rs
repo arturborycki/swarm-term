@@ -78,10 +78,11 @@ fn remove_trigger(st: &Shared, id: u64) -> bool {
     let mut s = st.borrow_mut();
     let had = s.trigger_fns.remove(&id).is_some();
     s.file_watches.remove(&id);
+    let served = s.listeners.remove(&id).map(|(_, task)| task.abort()).is_some();
     let mut set = s.triggers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let before = set.len();
     set.retain(|t| t.id != id);
-    had || set.len() != before
+    had || served || set.len() != before
 }
 
 /// `swarm.wait_for{ pattern | text, session, timeout, screen, ignore_case }`.
@@ -203,11 +204,30 @@ async fn notify(lua: &Lua, st: &Shared, opts: Table) -> mlua::Result<MultiValue>
         other => return Err(rt_err(format!("swarm.notify: via must be a name or a list, got {}", other.type_name()))),
     };
     let session = get("session")?.or_else(|| st.borrow().here());
+    let urgent = opts.get::<Option<bool>>("urgent")?.unwrap_or(false);
+    let quiet = !urgent && setting("notify.quiet").is_some_and(|q| config::is_quiet(&q, crate::cron::minute_of_day()));
+    let mut held = false;
     let mut failed = Vec::new();
     let mut sent = 0;
     for v in &via {
         let r = match v.as_str() {
-            "desktop" => desktop(&title, &body).await,
+            "desktop" => {
+                // The app shows it: it knows what's on screen, and a click opens the session.
+                let args = serde_json::json!({ "title": title, "body": body, "urgent": urgent });
+                let q = super::Queued { name: "notify".into(), session: session.clone(), args };
+                if super::send_app_action(st, q).await.unwrap_or(0) > 0 {
+                    Ok(())
+                } else if quiet {
+                    held = true;
+                    Ok(())
+                } else {
+                    desktop(&title, &body).await
+                }
+            }
+            "ntfy" if quiet => {
+                held = true;
+                Ok(())
+            }
             "ntfy" => match get("topic")?.or_else(|| setting("notify.ntfy.topic")) {
                 None => Err("no topic (topic = …, or swarm.set(\"notify.ntfy.topic\", …))".into()),
                 Some(topic) => {
@@ -261,6 +281,9 @@ async fn notify(lua: &Lua, st: &Shared, opts: Table) -> mlua::Result<MultiValue>
     }
     let mut out = MultiValue::new();
     out.push_back(Value::Boolean(true));
+    if held && failed.is_empty() {
+        out.push_back(Value::String(lua.create_string("held: quiet hours")?));
+    }
     if !failed.is_empty() {
         out.push_back(Value::String(lua.create_string(failed.join("; "))?));
     }

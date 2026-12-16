@@ -22,6 +22,10 @@ mod resume;
 #[cfg(feature = "lua")]
 mod lua;
 #[cfg(feature = "lua")]
+mod testrun;
+#[cfg(feature = "lua")]
+mod tools;
+#[cfg(feature = "lua")]
 mod services;
 #[cfg(not(feature = "lua"))]
 mod services {
@@ -211,6 +215,14 @@ enum Cmd {
         /// Session id, id prefix or name.
         #[arg(short, long)]
         session: Option<String>,
+        /// Stop the program listening on this port instead.
+        #[cfg(feature = "lua")]
+        #[arg(long, value_name = "PORT", conflicts_with = "session")]
+        free: Option<u16>,
+        /// With --free: kill it if it doesn't end when asked.
+        #[cfg(feature = "lua")]
+        #[arg(long, requires = "free")]
+        force: bool,
     },
     /// Find text in sessions' output: every session's scrollback, spilled
     /// output included, newest lines first. Plain text, case-insensitive
@@ -328,6 +340,53 @@ enum Cmd {
     Project {
         #[command(subcommand)]
         cmd: ProjectCmd,
+    },
+    /// Run tests, show the number of failures on this session's tab and list
+    /// them; --failed runs only those again. Understands cargo, pytest, jest,
+    /// vitest and go test. Without a command, the last one used here.
+    #[cfg(feature = "lua")]
+    Test {
+        /// Only the tests that failed last time.
+        #[arg(long)]
+        failed: bool,
+        /// What the output is, when it isn't recognized.
+        #[arg(long)]
+        format: Option<String>,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+    /// Environment variables from the Keychain or 1Password for a project's folder (swarm.secrets).
+    #[cfg(feature = "lua")]
+    Secrets {
+        #[command(subcommand)]
+        cmd: tools::SecretsCmd,
+    },
+    /// Ask Claude about this session's output, or about text piped in: swarmctl ask why did this fail.
+    /// Uses Claude Code, and sends it that text.
+    #[cfg(feature = "lua")]
+    Ask {
+        /// Session id, id prefix or name (the one this runs in by default).
+        #[arg(short, long)]
+        session: Option<String>,
+        /// How many of its last lines to send (200).
+        #[arg(long)]
+        lines: Option<usize>,
+        #[arg(long)]
+        model: Option<String>,
+        question: Vec<String>,
+    },
+    /// Save the tabs open in the app under a name, and open them again later.
+    #[cfg(feature = "lua")]
+    Workspace {
+        #[command(subcommand)]
+        cmd: tools::WorkspaceCmd,
+    },
+    /// A Lua prompt connected to your sessions, for trying things out.
+    #[cfg(feature = "lua")]
+    Repl {
+        /// The session calls act on by default: id, id prefix or name.
+        #[arg(short, long)]
+        session: Option<String>,
     },
     /// Run by a coding agent's hook: reports the agent's event to the session it runs in.
     #[command(hide = true)]
@@ -641,6 +700,58 @@ async fn run(cli: Cli) -> Result<i32> {
         let req = DoRequest { script, args, eval, json_args, origin, keybinding, session: target.session, all, run_for, fail_fast, json: cli.json };
         return do_cmd(&cli.host, req).await;
     }
+    #[cfg(feature = "lua")]
+    match &cmd {
+        Cmd::Test { failed, format, command } => return tools::test_cmd(*failed, format.as_deref(), command, cli.json).await,
+        Cmd::Secrets { cmd } => return tools::secrets_cmd(cmd, cli.json).await,
+        Cmd::Ask { session, lines, model, question } => return tools::ask_cmd(&cli.host, session.clone(), *lines, model.clone(), question).await,
+        Cmd::Workspace { cmd } => {
+            let (code, args) = tools::workspace_script(cmd);
+            let req = DoRequest {
+                script: None,
+                args,
+                eval: Some(code.into()),
+                json_args: None,
+                origin: "api".into(),
+                keybinding: None,
+                session: None,
+                all: true,
+                run_for: None,
+                fail_fast: false,
+                json: cli.json,
+            };
+            return do_cmd(&cli.host, req).await;
+        }
+        Cmd::Repl { session } => {
+            let client = connect(&cli.host).await?;
+            let here = std::env::var("SWARM_SESSION_ID").ok().filter(|s| !remote && !s.is_empty());
+            let session = match session {
+                Some(q) => Some(find(&client, q).await?.id),
+                None => here,
+            };
+            let rt = lua::Runtime::new(Some(client), cli.host.clone(), session)?;
+            rt.hear_all();
+            report_config_errors(&rt.load_config(&lua::config_path()).await);
+            let code = rt.repl().await?;
+            rt.close_panels().await;
+            rt.finish();
+            return Ok(code);
+        }
+        Cmd::Ports { free: Some(port), force, .. } => {
+            if remote {
+                bail!("--free works on this machine only");
+            }
+            return match lua::more::free_port(*port, *force).await {
+                Ok(Some((pid, program))) => {
+                    println!("stopped {program} ({pid})");
+                    Ok(0)
+                }
+                Ok(None) => Err(Exit(1, format!("nothing of yours listens on port {port}")).into()),
+                Err(e) => bail!("{e}"),
+            };
+        }
+        _ => {}
+    }
     if let Cmd::Up { layout } = &cmd {
         return up(layout.as_deref(), cli.host.as_deref()).await;
     }
@@ -886,7 +997,7 @@ async fn run(cli: Cli) -> Result<i32> {
             }
             Ok(0)
         }
-        Cmd::Ports { session } => {
+        Cmd::Ports { session, .. } => {
             let mut ports = client.ports().await.map_err(|e| older_daemon(&client, e))?;
             let sessions = client.list().await?;
             if let Some(q) = session {
@@ -912,6 +1023,12 @@ async fn run(cli: Cli) -> Result<i32> {
                     println!("No session has a program listening on a port.");
                     return Ok(0);
                 }
+                #[cfg(feature = "lua")]
+                let names = {
+                    let rt = lua::Runtime::new(None, None, None)?;
+                    rt.load_config(&lua::config_path()).await;
+                    rt.load_project(&std::env::current_dir().unwrap_or_default()).await.ports
+                };
                 println!("{:<10}  {:<20}  {:>5}  {:<8}  {:<16}  ADDRESS", "ID", "NAME", "PORT", "PID", "PROGRAM");
                 for (id, list) in &ports {
                     let id_short: String = id.chars().take(10).collect();
@@ -922,7 +1039,11 @@ async fn run(cli: Cli) -> Result<i32> {
                         .unwrap_or_default();
                     for p in list {
                         let addr = if p.loopback_only { "localhost" } else { "all interfaces" };
-                        println!("{id_short:<10}  {name:<20}  {:>5}  {:<8}  {:<16}  {addr}", p.port, p.pid, p.program);
+                        #[cfg(feature = "lua")]
+                        let known = names.iter().find(|n| n.port == p.port).and_then(|n| n.name.as_ref()).map(|n| format!("  ({n})")).unwrap_or_default();
+                        #[cfg(not(feature = "lua"))]
+                        let known = "";
+                        println!("{id_short:<10}  {name:<20}  {:>5}  {:<8}  {:<16}  {addr}{known}", p.port, p.pid, p.program);
                     }
                 }
             }
@@ -1016,6 +1137,8 @@ async fn run(cli: Cli) -> Result<i32> {
         }
         // Handled before connecting.
         Cmd::Agents { .. } | Cmd::AgentHook { .. } | Cmd::Up { .. } | Cmd::Do { .. } | Cmd::Config { .. } | Cmd::Actions | Cmd::Service { .. } | Cmd::Project { .. } | Cmd::Guard { .. } | Cmd::Pkg { .. } | Cmd::Mcp => Ok(0),
+        #[cfg(feature = "lua")]
+        Cmd::Test { .. } | Cmd::Secrets { .. } | Cmd::Ask { .. } | Cmd::Workspace { .. } | Cmd::Repl { .. } => Ok(0),
         Cmd::Daemon { cmd } => match cmd {
             DaemonCmd::Status | DaemonCmd::Start => {
                 client.ping().await?;
@@ -2308,12 +2431,14 @@ async fn do_cmd(host: &Option<String>, req: DoRequest) -> Result<i32> {
     }
     // A script or an action that set handlers or timers keeps running until they're done.
     let code = if let Some(code) = rt.stopped() {
-        code
+        Ok(code)
     } else if !rt.has_work() {
-        0
+        Ok(0)
     } else {
-        rt.listen(&lua::DoOpts { all: req.all, run_for: req.run_for }).await?
+        rt.listen(&lua::DoOpts { all: req.all, run_for: req.run_for }).await
     };
+    rt.close_panels().await;
+    let code = code?;
     rt.finish();
     Ok(code)
 }

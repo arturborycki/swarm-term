@@ -18,6 +18,8 @@ pub enum Item {
     Event(Event),
     /// A piece of a started command's output, for its callback.
     Output { exec: u64, stderr: bool, data: Vec<u8> },
+    /// A request to a `swarm.serve` server, and where its answer goes.
+    Request { server: u64, req: super::serve::Request, reply: tokio::sync::oneshot::Sender<super::serve::Reply> },
     /// The connection to the daemon was lost: no more events will come.
     Lost(String),
 }
@@ -141,4 +143,4 @@ pub fn app_event(msg: &AppMsg, host: Option<&str>) -> Event {
 }
 
 /// Events that come from the app rather than the daemon.
-pub const APP_KINDS: &[&str] = &["focus", "keymap", "app"];
+pub const APP_KINDS: &[&str] = &["focus", "keymap", "panel", "app"];

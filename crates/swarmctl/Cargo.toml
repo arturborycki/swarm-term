@@ -21,6 +21,7 @@ regex = { version = "1", optional = true }
 sha2 = { version = "0.10", optional = true }
 notify = { version = "8", optional = true, default-features = false, features = ["macos_fsevent"] }
 globset = { version = "0.4", optional = true }
+rustyline = { version = "15", optional = true, default-features = false, features = ["with-file-history", "derive"] }
 
 [dev-dependencies]
 tempfile.workspace = true
@@ -29,4 +30,4 @@ tempfile.workspace = true
 default = ["lua"]
 # Lua scripting (`swarmctl do`, `swarmctl config`). Builds Lua from C source,
 # so it needs a C compiler for the target.
-lua = ["dep:mlua", "dep:regex", "dep:sha2", "dep:notify", "dep:globset"]
+lua = ["dep:mlua", "dep:regex", "dep:sha2", "dep:notify", "dep:globset", "dep:rustyline"]

@@ -68,8 +68,13 @@ brew install --cask arturborycki/swarm/swarm
   also watch files, run on cron schedules, chain agents into pipelines, guard
   risky command lines, put links and status segments in the app, and come as
   packages (`swarmctl pkg`); `swarmctl mcp` gives coding agents the same
-  tools. See
+  tools. They can take webhooks from CI, read test results, load a project's
+  secrets from the Keychain or 1Password, ask Claude about what's on screen and
+  draw panels with buttons; `swarmctl repl` is a live prompt. See
   [docs/LUA.md](docs/LUA.md).
+- **Workspaces and tests:** `swarmctl workspace save api` keeps your open tabs,
+  folders and running commands to start again later; `swarmctl test` shows the
+  number of failures on the tab and `--failed` runs only those.
 - **`swarmctl`:** list, start, attach to, rename, dump and end sessions, on
   this Mac or with `--host`; send keys, capture the screen and wait for
   programs from scripts and agents.

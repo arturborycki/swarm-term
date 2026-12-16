@@ -280,6 +280,25 @@ fn agent_argv(agent: &str) -> Option<Vec<String>> {
     None
 }
 
+/// The process group in the foreground of `pid`'s terminal, by its leader.
+#[cfg_attr(not(feature = "lua"), allow(dead_code))]
+pub fn foreground_of(pid: u32) -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        return stat.rsplit_once(')')?.1.split_whitespace().nth(5)?.parse().ok();
+    }
+    #[cfg(target_os = "macos")]
+    return macos::info(pid).map(|i| i.e_tpgid).filter(|p| *p > 0);
+    #[allow(unreachable_code)]
+    None
+}
+
+#[cfg_attr(not(feature = "lua"), allow(dead_code))]
+pub fn process_argv(pid: u32) -> Option<Vec<String>> {
+    process_info(pid).map(|(_, argv)| argv)
+}
+
 /// A process's parent and command line.
 fn process_info(pid: u32) -> Option<(u32, Vec<String>)> {
     #[cfg(target_os = "linux")]
@@ -313,14 +332,19 @@ fn process_info(pid: u32) -> Option<(u32, Vec<String>)> {
 
 #[cfg(target_os = "macos")]
 mod macos {
-    /// The parent of `pid`, from the kernel's BSD info.
+    /// The parent of `pid`.
     pub fn parent(pid: u32) -> Option<u32> {
+        info(pid).map(|i| i.pbi_ppid)
+    }
+
+    /// The kernel's BSD info on `pid`.
+    pub fn info(pid: u32) -> Option<libc::proc_bsdinfo> {
         let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
         let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
         let n = unsafe {
             libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDTBSDINFO, 0, &mut info as *mut _ as *mut libc::c_void, size)
         };
-        (n == size).then_some(info.pbi_ppid)
+        (n == size).then_some(info)
     }
 
     /// `pid`'s arguments as the kernel holds them (`KERN_PROCARGS2`), each one whole: unlike

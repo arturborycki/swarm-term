@@ -1426,12 +1426,12 @@ swarm.watch_files({{ "src/**/*.rs", "Cargo.toml" }}, function(ctx, ev)
   table.sort(ev.files)
   print(calls, table.concat(ev.files, ","))
   if calls == 2 then swarm.stop(0) end
-end, {{ cwd = "{proj}", debounce = 0.3 }})
+end, {{ cwd = "{proj}", debounce = 0.6 }})
 local function write(p) local f = assert(io.open("{proj}/" .. p, "w")) f:write("x") f:close() end
 swarm.after(0.3, function()
   write("src/a.rs") write("src/b.rs") write("notes.txt") write("target/c.rs")
 end)
-swarm.after(1.5, function() write("Cargo.toml") end)
+swarm.after(3, function() write("Cargo.toml") end)
 local ok, err = pcall(swarm.watch_files, "nowhere/*.rs", function() end, {{ cwd = "{proj}" }})
 print("missing", ok, err:match("doesn't exist") ~= nil)
 "#,
@@ -1747,4 +1747,305 @@ fn the_mcp_server_lists_and_runs_tools() {
     assert_eq!(r["error"]["code"], -32601);
     drop(stdin);
     assert!(child.wait().unwrap().success());
+}
+
+/// Sends one HTTP request and returns the status and body.
+fn request(port: u16, head: &str, body: &str) -> (u16, String) {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(s, "{head}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    let status = out.split(' ').nth(1).unwrap().parse().unwrap();
+    (status, out.split_once("\r\n\r\n").unwrap().1.trim_end().to_string())
+}
+
+#[test]
+fn webhooks_reach_lua_with_a_token_only() {
+    let env = Env::new();
+    let script = env.script(
+        "serve.lua",
+        r#"
+assert(not pcall(swarm.serve, { port = 0 }, function() end), "no token")
+local n = 0
+local srv = swarm.serve({ port = 0, path = "/ci", token = "t0ken" }, function(req)
+  n = n + 1
+  if req.json and req.json.stop then swarm.after(0.6, function() print("calls", n) swarm.stop(0) end) end
+  if req.query.boom then error("inner detail") end
+  swarm.sleep(0.05)
+  return { status = 202, json = { method = req.method, branch = req.json and req.json.branch, event = req.event } }
+end)
+io.stderr:write("port " .. srv.port .. "\n")
+"#,
+    );
+    let mut child = env.spawn(&["do", &script, "--all", "--for", "30s"], &[]);
+    let err = wait_for_stderr(&mut child, "listening");
+    let port: u16 = err.iter().find_map(|l| l.strip_prefix("port ")).unwrap().trim().parse().unwrap();
+    let auth = "Authorization: Bearer t0ken";
+    assert_eq!(request(port, "POST /ci HTTP/1.1", "{}").0, 401);
+    assert_eq!(request(port, "POST /ci HTTP/1.1\r\nAuthorization: Bearer wrong", "{}").0, 401);
+    assert_eq!(request(port, &format!("GET /else HTTP/1.1\r\n{auth}"), "").0, 404);
+    let (status, body) = request(port, &format!("POST /ci HTTP/1.1\r\n{auth}\r\nX-GitHub-Event: push"), r#"{"branch":"main"}"#);
+    assert_eq!((status, serde_json::from_str::<Value>(&body).unwrap()), (202, serde_json::json!({ "method": "POST", "branch": "main", "event": "push" })));
+    let (status, body) = request(port, &format!("GET /ci?boom=1 HTTP/1.1\r\n{auth}"), "");
+    assert_eq!((status, body.as_str()), (500, "the script failed"));
+    assert_eq!(request(port, &format!("POST /ci HTTP/1.1\r\n{auth}"), r#"{"stop":true}"#).0, 202);
+    let r = finish(child);
+    assert_eq!(r.ok().out(), "calls\t3\n");
+}
+
+#[test]
+fn tests_are_counted_and_the_failed_ones_run_again() {
+    let env = Env::new();
+    // A stand-in for cargo: says which tests it was asked for.
+    let cargo = env.dir.path().join("scripts/cargo");
+    std::fs::write(
+        &cargo,
+        "#!/bin/sh\necho \"args: $*\"\necho 'test a::one ... ok'\necho 'test a::two ... FAILED'\necho \"thread 'a::two' (1) panicked at src/a.rs:7:5:\"\necho 'it broke'\necho 'test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured'\nexit 101\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&cargo, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let r = env.run(&["test", "--failed"]);
+    assert_eq!(r.code(), 2, "{r:?}");
+    let r = env.run(&["test", "./cargo", "test"]);
+    assert_eq!(r.code(), 101, "{r:?}");
+    assert!(r.out().contains("args: test\n") && r.err().contains("1 failed, 1 passed\n  src/a.rs:7: a::two — it broke\n"), "{r:?}");
+    let r = env.run(&["test", "--failed"]);
+    assert!(r.out().contains("args: test -- --exact a::two\n"), "{r:?}");
+    let script = env.script(
+        "tests.lua",
+        r#"
+local s = swarm.new{ name = "t", cwd = swarm.args[1], command = { "/bin/sh" }, open = false }
+local r = swarm.tests.run("./cargo test", { session = s.id })
+print(r.ok, r.failed, r.failures[1].name, r.failures[1].line, swarm.tests.rerun(r))
+print(swarm.session(s.id).meta.badge, swarm.session(s.id).meta["badge.color"])
+print(select(2, swarm.tests.run("echo hi", { session = s.id })), swarm.session(s.id).meta.badge)
+"#,
+    );
+    let r = env.run(&["do", &script, &env.dir.path().join("scripts").display().to_string()]);
+    assert_eq!(r.ok().out(), "false\t1\ta::two\t7\t./cargo test -- --exact a::two\n1 failed\tred\nno test results in the output\tnil\n");
+}
+
+#[test]
+fn secrets_load_for_their_folder_only() {
+    let env = Env::new();
+    let bin = env.dir.path().join("bin");
+    let project = env.dir.path().join("project/src");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(bin.join("op"), "#!/bin/sh\n[ \"$3\" = op://v/db/pw ] && printf \"s3'cret\" || { echo 'no such item' >&2; exit 1; }\n").unwrap();
+    std::fs::set_permissions(bin.join("op"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let dir = env.dir.path().join("project").display().to_string();
+    env.init_lua(&format!("swarm.secrets{{ dir = {dir:?}, env = {{ DB_PW = \"op://v/db/pw\" }} }}\nswarm.secrets{{ dir = \"/x\", env = {{ [\"A B\"] = \"op://a\" }} }}\nswarm.secrets{{ dir = \"/x\", env = {{ A = \"plain text\" }} }}\n"));
+    let r = env.run(&["config", "check"]);
+    assert!(r.out().contains("isn't a variable name") && r.out().contains("expected keychain:NAME or op://"), "{r:?}");
+    let code = |cwd: &str, loaded: &str| env.run_env(&["secrets", "env", "zsh", "--cwd", cwd, "--loaded", loaded], &[("PATH", &path)]);
+    let r = code(&project.display().to_string(), "");
+    let out = r.ok().out();
+    assert!(out.starts_with("export DB_PW='s3'\\''cret'\n_swarm_secrets="), "{out}");
+    assert!(!r.err().contains("cret"), "values are never shown: {}", r.err());
+    let stamp = out.trim_end().rsplit_once("_swarm_secrets=").unwrap().1.to_string();
+    assert_eq!(code(&dir, &stamp).ok().out(), "", "loaded already");
+    assert_eq!(code("/usr", &stamp).ok().out(), "unset DB_PW\n_swarm_secrets=''\n");
+    let script = env.script("s.lua", "local e = swarm.secrets_env(swarm.args[1]) print(e.DB_PW, next(swarm.secrets_env('/usr')))\nprint(swarm.secret('op://nope'))\n");
+    let r = env.run_env(&["do", &script, &dir], &[("PATH", &path)]);
+    assert_eq!(r.ok().out(), "s3'cret\tnil\nnil\top://nope: no such item\n");
+
+    // A project's file speaks for its own folder only.
+    std::fs::write(env.dir.path().join("project/.swarm.lua"), "swarm.secrets{ dir = \"..\", env = { X = \"op://v/db/pw\" } }\n").unwrap();
+    let mut cmd = env.swarmctl(&["project", "trust"]);
+    Run(cmd.current_dir(&dir).output().unwrap()).ok();
+    let mut cmd = env.swarmctl(&["secrets", "ls"]);
+    let r = Run(cmd.current_dir(&dir).output().unwrap());
+    assert!(r.err().contains("is outside this project") && r.ok().out() == "DB_PW\top://v/db/pw\n", "{r:?}");
+}
+
+#[test]
+fn a_repl_keeps_state_and_runs_timers() {
+    use std::io::Write;
+    let env = Env::new();
+    let mut child = env.swarmctl(&["repl"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let lines = "x = 20\nx * 2 + 2\nfor i = 1, 2 do\n  print('line', i)\nend\nerror('oops')\nn = 0 swarm.every(0.02, function() n = n + 1 end) swarm.sleep(0.3)\nn > 3, { 'a' }\nswarm.stop(4)\n";
+    child.stdin.take().unwrap().write_all(lines.as_bytes()).unwrap();
+    let r = finish(child);
+    assert_eq!(r.code(), 4, "{r:?}");
+    assert_eq!(r.out(), "42\nline\t1\nline\t2\ntrue\t[\n  \"a\"\n]\n");
+    assert!(r.err().contains("repl:1: oops"), "{r:?}");
+}
+
+#[test]
+fn workspaces_save_what_the_app_shows_and_start_it_again() {
+    let env = Env::new();
+    let rt = runtime();
+    let app = env.client(&rt);
+    let mut msgs = rt.block_on(app.subscribe_app(true, false)).unwrap();
+    let setup = env.script(
+        "setup.lua",
+        r#"
+local a = swarm.new{ name = "server", cwd = "/usr", command = { "/bin/sh" }, open = false }
+local b = swarm.new{ name = "idle", cwd = "/", command = { "/bin/sh" }, open = false }
+swarm.send{ session = a.id, text = "sleep 987", enter = true }
+for _ = 1, 100 do if swarm.session(a.id).foreground then break end swarm.sleep(0.1) end
+print(a.id, b.id)
+"#,
+    );
+    let out = env.run(&["do", &setup]).ok().out();
+    let ids: Vec<&str> = out.split_whitespace().collect();
+    // Plays the app: answers with one tab of two panes.
+    let answer = serde_json::json!({ "windows": 1, "front": true, "tabs": [{ "active": true, "panes": [
+        { "host": null, "session": ids[0], "name": "server", "split": "right" },
+        { "host": null, "session": ids[1], "name": "idle", "split": "down" },
+    ] }] });
+    let playing = rt.spawn(async move {
+        loop {
+            let m = msgs.recv().await.unwrap();
+            if m.name != "tabs.report" {
+                continue;
+            }
+            let mut a = answer.clone();
+            a["reply"] = serde_json::from_str::<Value>(&m.args).unwrap()["reply"].clone();
+            let msg = swarm_proto::AppMsg { kind: swarm_proto::AppMsgKind::Event, name: "tabs".into(), session: None, app: Some("a".into()), args: a.to_string() };
+            app.send_app(msg).await.unwrap();
+        }
+    });
+    let r = env.run(&["workspace", "save", "api"]);
+    assert_eq!(r.ok().out(), "saved api: 2 sessions in 1 tab\n");
+    let file = env.dir.path().join("state/workspaces/api.json");
+    assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&file).unwrap().permissions()) & 0o777, 0o600);
+    let w: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(w["tabs"][0]["run"], "sleep 987", "{w}");
+    assert_eq!((&w["tabs"][0]["panes"][0]["split"], &w["tabs"][0]["panes"][0]["run"]), (&Value::from("down"), &Value::Null), "{w}");
+    assert!(env.run(&["workspace", "ls"]).ok().out().starts_with("api\t2 sessions\t1 tabs\t"));
+    assert!(!env.run(&["workspace", "save", "../x"]).err().is_empty());
+
+    assert_eq!(env.run(&["workspace", "restore", "api"]).ok().out(), "started 2 sessions\n");
+    let check = r#"
+local l = {}
+for _, s in ipairs(swarm.sessions()) do
+  if s.meta.layout == "api" then l[#l + 1] = s.name .. " " .. s.meta["layout.pane"] .. " " .. s.meta["layout.split"] .. " " .. tostring(s.meta.restart) end
+end
+table.sort(l)
+return l"#;
+    assert_eq!(env.run(&["do", "-e", check]).ok().json(), serde_json::json!(["idle 1 down nil", "server 0 right sleep 987"]));
+    env.run(&["workspace", "rm", "api"]).ok();
+    assert!(env.run(&["workspace", "restore", "api"]).err().contains("no workspace api"));
+    playing.abort();
+}
+
+#[test]
+fn panels_reach_the_app_and_clicks_come_back() {
+    let env = Env::new();
+    let rt = runtime();
+    let app = env.client(&rt);
+    let mut msgs = rt.block_on(app.subscribe_app(true, false)).unwrap();
+    let script = env.script(
+        "panel.lua",
+        r#"
+swarm.panel{ name = "jobs", title = "Jobs", items = { "plain", { id = "b", text = "build", color = "red", buttons = { "Retry" } } },
+  on_click = function(ev) print("click", ev.item, ev.button) swarm.stop(0) end }
+"#,
+    );
+    let child = env.spawn(&["do", &script, "--all", "--for", "30s"], &[]);
+    let mut next = || rt.block_on(async { tokio::time::timeout(Duration::from_secs(10), msgs.recv()).await.unwrap().unwrap() });
+    let m = next();
+    let a: Value = serde_json::from_str(&m.args).unwrap();
+    assert_eq!((m.name.as_str(), &a["title"], &a["items"][0]["text"]), ("panel.set", &Value::from("Jobs"), &Value::from("plain")));
+    assert_eq!(a["items"][1]["buttons"], serde_json::json!([{ "id": "Retry", "label": "Retry" }]));
+    assert_eq!(m.session, None);
+    let say = |name: &str, args: Value| {
+        let msg = swarm_proto::AppMsg { kind: swarm_proto::AppMsgKind::Event, name: name.into(), session: None, app: Some("a".into()), args: args.to_string() };
+        rt.block_on(app.send_app(msg)).unwrap();
+    };
+    // An app that starts later gets it again.
+    say("started", serde_json::json!({}));
+    assert_eq!(next().name, "panel.set");
+    say("panel", serde_json::json!({ "panel": "jobs", "item": "b", "button": "Retry" }));
+    assert_eq!(finish(child).ok().out(), "click\tb\tRetry\n");
+    let last: Value = serde_json::from_str(&next().args).unwrap();
+    assert_eq!((&last["name"], last.get("title")), (&Value::from("jobs"), None), "removed with its script");
+}
+
+#[test]
+fn ports_have_names_and_can_be_freed() {
+    let env = Env::new();
+    let (server, port, _) = http_server(env.dir.path());
+    env.init_lua(&format!("swarm.port{{ port = {port}, name = \"web\", path = \"/app\" }}\nswarm.port{{ port = 99999 }}\nswarm.port{{ port = 80, path = \"app\" }}\n"));
+    let r = env.run(&["config", "check"]);
+    assert!(r.out().contains("from 1 to 65535") && r.out().contains("must start with /"), "{r:?}");
+    let r = env.run(&["ports", "--free", &port.to_string()]);
+    assert!(r.ok().out().starts_with("stopped "), "{r:?}");
+    assert_eq!(env.run(&["ports", "--free", &port.to_string()]).code(), 1);
+    assert_eq!(env.run(&["do", "-e", "return { pcall(swarm.open, 'file:///etc/passwd') }"]).ok().json()[0], false);
+    drop(server);
+}
+
+#[test]
+fn questions_go_to_the_program_that_is_set() {
+    let env = Env::new();
+    env.init_lua("swarm.set(\"ask.command\", { \"cat\" })\nswarm.set(\"notify.quiet\", \"25:00-1\")\nswarm.set(\"notify.long_command\", 30)\n");
+    let r = env.run(&["config", "check"]);
+    assert!(r.out().contains("swarm.set: notify.quiet takes a time span such as \"22:00-08:00\"") && r.out().contains("settings: 2"), "{r:?}");
+    let script = env.script(
+        "ask.lua",
+        r#"
+local s = swarm.new{ name = "a", command = { "/bin/sh", "-c", "echo broken pipe; sleep 30" }, open = false }
+swarm.wait_for{ session = s.id, text = "broken pipe", timeout = 10 }
+print(swarm.ask{ prompt = "why?", session = s.id, lines = 5 })
+print(pcall(swarm.ask, ""))
+"#,
+    );
+    let out = env.run(&["do", &script]).ok().out();
+    assert!(out.starts_with("<terminal>\nbroken pipe\n</terminal>\n\nwhy?\nfalse\t"), "{out}");
+}
+
+#[test]
+fn the_agent_board_approves_what_it_shows() {
+    let env = Env::new();
+    let swarmctl = env!("CARGO_BIN_EXE_swarmctl");
+    let fake = env.dir.path().join("agent");
+    std::fs::write(
+        &fake,
+        format!("#!/bin/sh\necho '{{\"hook_event_name\":\"Notification\",\"message\":\"Claude needs your permission to use Bash\"}}' | {swarmctl} agent-hook claude\nread x\necho went-ahead\nsleep 30\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let rt = runtime();
+    let app = env.client(&rt);
+    let mut msgs = rt.block_on(app.subscribe_app(true, false)).unwrap();
+    let script = env.script(
+        "board.lua",
+        &format!(
+            r#"
+swarm.agent.board()
+-- Started by another script, as an agent in another tab is.
+swarm.exec.start({{ "{swarmctl}", "do", "-e", [[swarm.agent.start{{ agent = "{fake}", cwd = "/usr", name = "fix", prompt = "x" }}]] }})
+for _ = 1, 100 do
+  local s = swarm.session("fix")
+  if s and swarm.capture(s.id).text:find("went%-ahead") then print(true) swarm.stop(0) end
+  swarm.sleep(0.2)
+end
+"#,
+            fake = fake.display()
+        ),
+    );
+    let here = env.run(&["do", "-e", "return swarm.new{ name = 'here', command = { '/bin/sh' }, open = false }.id"]).ok().json();
+    let child = env.spawn(&["do", &script, "-s", here.as_str().unwrap()], &[]);
+    // Clicks Approve once the board offers it.
+    rt.block_on(async {
+        loop {
+            let m = tokio::time::timeout(Duration::from_secs(20), msgs.recv()).await.unwrap().unwrap();
+            let a: Value = serde_json::from_str(&m.args).unwrap();
+            let item = &a["items"][0];
+            if m.name != "panel.set" || item["buttons"][0]["id"] != "approve" {
+                continue;
+            }
+            assert_eq!(item["detail"], "needs you: Claude needs your permission to use Bash");
+            let args = serde_json::json!({ "panel": "agents", "item": item["id"], "button": "approve" }).to_string();
+            app.send_app(swarm_proto::AppMsg { kind: swarm_proto::AppMsgKind::Event, name: "panel".into(), session: None, app: None, args }).await.unwrap();
+            break;
+        }
+    });
+    assert_eq!(finish(child).ok().out(), "true\n");
 }

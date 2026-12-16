@@ -104,6 +104,10 @@ pub struct Config {
     pub guards: Vec<super::guards::GuardInfo>,
     /// Status segments the app shows (`swarm.segment`), in order.
     pub segments: Vec<Segment>,
+    /// Development servers' ports (`swarm.port`).
+    pub ports: Vec<Port>,
+    /// Environment variables read from a password store (`swarm.secrets`): references, not values.
+    pub secrets: Vec<super::secrets::Secrets>,
     /// Rules that turn output into links (`swarm.link`), in order.
     pub links: Vec<Link>,
     /// The project file loaded after init.lua, if any (`.swarm.lua`).
@@ -136,6 +140,19 @@ pub struct Link {
     pub open: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    pub source: String,
+}
+
+/// `swarm.port{ port, name, path, open }`.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct Port {
+    pub port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The page to open, from `/`.
+    pub path: String,
+    /// `swarm.dev_servers` opens it in the browser when the server starts.
+    pub open: bool,
     pub source: String,
 }
 
@@ -194,6 +211,7 @@ pub const APP_ACTIONS: &[&str] = &[
     "font.reset",
     "font.smaller",
     "host.connect",
+    "notify",
     "pane.clear",
     "pane.close",
     "pane.find",
@@ -208,6 +226,7 @@ pub const APP_ACTIONS: &[&str] = &[
     "pane.send_key",
     "pane.split",
     "pane.zoom",
+    "panel.set",
     "session.new",
     "session.open",
     "session.switch",
@@ -220,9 +239,26 @@ pub const APP_ACTIONS: &[&str] = &[
     "tab.prev",
     "tab.previous",
     "tab.rename",
+    "tabs.report",
     "window.close",
     "window.new",
 ];
+
+/// `22:00-08:00` as minutes of the day.
+pub fn quiet_hours(span: &str) -> Option<(u32, u32)> {
+    let time = |t: &str| -> Option<u32> {
+        let (h, m) = t.trim().split_once(':')?;
+        let (h, m): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
+        (h < 24 && m < 60).then_some(h * 60 + m)
+    };
+    let (from, to) = span.split_once('-')?;
+    Some((time(from)?, time(to)?)).filter(|(a, b)| a != b)
+}
+
+/// Whether minute `now` of the day is in quiet hours `span` (which may cross midnight).
+pub fn is_quiet(span: &str, now: u32) -> bool {
+    quiet_hours(span).is_some_and(|(from, to)| if from < to { (from..to).contains(&now) } else { now >= from || now < to })
+}
 
 /// The types an action argument can have.
 pub const ARG_TYPES: &[&str] = &["string", "number", "integer", "boolean", "object", "array", "any"];
@@ -336,6 +372,9 @@ impl Config {
                     let one = |v: &serde_json::Value| v.as_str().is_some_and(|s| NOTIFY_VIA.contains(&s));
                     one(&value) || value.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(one))
                 }
+                "quiet" => value.as_str().is_some_and(|v| quiet_hours(v).is_some()),
+                "unfocused" | "digest" => value.is_boolean(),
+                "long_command" => value.as_bool() == Some(false) || value.as_f64().is_some_and(|n| n >= 1.0),
                 "ntfy.topic" | "ntfy.server" | "ntfy.token" | "webhook.url" => value.as_str().is_some_and(|s| !s.is_empty()),
                 _ => {
                     self.warn(source, format!("swarm.set: this version doesn't know the setting {key:?}"));
@@ -343,8 +382,27 @@ impl Config {
                 }
             };
             if !ok {
-                let want = if rest == "via" { format!("{} (or a list of them)", NOTIFY_VIA.join(", ")) } else { "text".into() };
+                let want = match rest {
+                    "via" => format!("{} (or a list of them)", NOTIFY_VIA.join(", ")),
+                    "quiet" => "a time span such as \"22:00-08:00\"".into(),
+                    "unfocused" | "digest" => "true or false".into(),
+                    "long_command" => "a number of seconds, or false".into(),
+                    _ => "text".into(),
+                };
                 self.error(source, format!("swarm.set: {key} takes {want}, not {value}"));
+                return;
+            }
+            self.settings.insert(key.to_string(), value);
+            return;
+        }
+        if key == "ask.model" || key == "ask.command" {
+            let ok = if key == "ask.model" {
+                value.as_str().is_some_and(|s| !s.is_empty() && !s.starts_with('-'))
+            } else {
+                value.as_array().is_some_and(|a| !a.is_empty() && a.iter().all(|v| v.is_string()))
+            };
+            if !ok {
+                self.error(source, format!("swarm.set: {key} takes {}, not {value}", if key == "ask.model" { "a model's name" } else { "a command as a list of words" }));
                 return;
             }
             self.settings.insert(key.to_string(), value);
@@ -434,6 +492,8 @@ impl Config {
         s.push_str(&format!("guards: {}\n", self.guards.len()));
         s.push_str(&format!("segments: {}\n", self.segments.len()));
         s.push_str(&format!("links: {}\n", self.links.len()));
+        s.push_str(&format!("ports: {}\n", self.ports.len()));
+        s.push_str(&format!("secrets: {}\n", self.secrets.iter().map(|s| s.env.len()).sum::<usize>()));
         if let Some(p) = &self.project {
             s.push_str(&format!("project: {p}\n"));
         }
