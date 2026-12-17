@@ -110,7 +110,7 @@ final class HostConnection {
     private static func explain(_ error: Error) -> String {
         switch error as? ConnectError {
         case .HostKeyChanged(let fingerprint):
-            "This host's key isn't the one you trusted (now \(fingerprint)). Someone may be intercepting the "
+            "This host's key isn't the one you trusted (now \(fingerprint.unhyphenated)). Someone may be intercepting the "
                 + "connection, or the host was reinstalled. If you know it was, forget the old key in the host's settings."
         case .NotAuthorized:
             "The host doesn't accept this iPad's key. Add the key to ~/.ssh/authorized_keys on the host."

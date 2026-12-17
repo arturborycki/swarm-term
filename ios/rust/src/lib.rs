@@ -257,7 +257,8 @@ impl Connection {
         answers(&self.link.client, Duration::from_secs(3)).await
     }
 
-    /// Every session, those waiting for the user first, then the most recently active.
+    /// Every session, those waiting for the user first, then the newest. Not by
+    /// activity: rows would change places under the user's finger.
     pub async fn sessions(&self) -> Result<Vec<Session>, SwarmError> {
         let (infos, statuses) = tokio::try_join!(self.link.client.list(), self.link.client.status())?;
         let mut sessions: Vec<Session> = infos
@@ -268,7 +269,8 @@ impl Connection {
             })
             .collect();
         let waits = |s: &Session| s.program.as_ref().is_some_and(|p| p.state == ProgramState::Blocked);
-        sessions.sort_by_key(|s| std::cmp::Reverse((waits(s), s.running, s.last_output_ms)));
+        // Ids sort by when the session was made.
+        sessions.sort_by(|a, b| (waits(b), b.running, &b.id).cmp(&(waits(a), a.running, &a.id)));
         Ok(sessions)
     }
 

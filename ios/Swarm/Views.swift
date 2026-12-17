@@ -6,7 +6,7 @@ struct MainView: View {
     @State private var session: String?
     @State private var editing: Host?
     @State private var showKey = false
-    @State private var columns = NavigationSplitViewVisibility.all
+    @State private var columns = NavigationSplitViewVisibility.doubleColumn
 
     var body: some View {
         NavigationSplitView(columnVisibility: $columns) {
@@ -15,7 +15,13 @@ struct MainView: View {
             if let open = model.open {
                 SessionList(connection: open, selection: $session)
             } else {
-                ContentUnavailableView("No host open", systemImage: "server.rack", description: Text("Choose a host, or add one."))
+                // The host list starts hidden (portrait has no room for it), so this says where to begin.
+                ContentUnavailableView {
+                    Label("No host open", systemImage: "server.rack")
+                } actions: {
+                    if !model.store.hosts.isEmpty { Button("Show Hosts") { columns = .all } }
+                    Button("Add Host") { editing = Host() }
+                }
             }
         } detail: {
             if let open = model.open, let session {
@@ -28,6 +34,8 @@ struct MainView: View {
         .onChange(of: host) { _, id in
             session = nil
             model.select(model.store.hosts.first { $0.id == id })
+            // In portrait the host list covers the sessions, and the question about a new host's key.
+            if id != nil { columns = .doubleColumn }
         }
         .onChange(of: session) { _, id in
             if id != nil { columns = .detailOnly }
@@ -85,12 +93,14 @@ struct HostEditor: View {
     var body: some View {
         NavigationStack {
             Form {
-                TextField("Name (optional)", text: $host.name)
+                LabeledContent("Name") { TextField("Optional", text: $host.name) }
                 Group {
-                    TextField("Address", text: $host.address).keyboardType(.URL)
-                    TextField("Port", text: $port).keyboardType(.numberPad)
-                    TextField("User", text: $host.user)
+                    LabeledContent("Address") { TextField("Name or IP address", text: $host.address).keyboardType(.URL) }
+                    // Not the number pad: on iPad it's a popover that covers Cancel and takes the next tap.
+                    LabeledContent("Port") { TextField("22", text: $port).keyboardType(.numbersAndPunctuation) }
+                    LabeledContent("User") { TextField("Login on the host", text: $host.user) }
                 }
+                .multilineTextAlignment(.leading)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 if host.trustedKey != nil {
@@ -123,6 +133,12 @@ struct HostEditor: View {
     }
 }
 
+extension String {
+    /// For showing keys: text layout breaks long words with hyphens that look like part of them.
+    /// Zero-width spaces let it break anywhere instead, so this isn't for copying.
+    var unhyphenated: String { map { String($0) }.joined(separator: "\u{200B}") }
+}
+
 /// The public key, to put on a host.
 struct KeyView: View {
     @Environment(AppModel.self) private var model
@@ -133,7 +149,7 @@ struct KeyView: View {
             Form {
                 if let key = model.key, let line = try? authorizedKey(x963: key.x963, comment: "Swarm on \(UIDevice.current.name)") {
                     Section {
-                        Text(line).font(.footnote.monospaced()).textSelection(.enabled)
+                        Text(line.unhyphenated).font(.footnote.monospaced()).accessibilityLabel(line)
                         Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = line }
                         ShareLink(item: line)
                     } header: {
@@ -195,7 +211,10 @@ struct SessionRow: View {
             Image(systemName: mark.0).foregroundStyle(mark.1).accessibilityLabel(mark.2)
             VStack(alignment: .leading, spacing: 2) {
                 Text(session.name).lineLimit(1)
-                Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                // The end of a path says the most.
+                Text(detail).font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(session.program == nil ? 1 : 2)
+                    .truncationMode(session.program == nil ? .head : .tail)
             }
         }
     }
@@ -240,7 +259,7 @@ struct ConnectionStatus: View {
                 Button("Try Again") { connection.connect() }
             }
         case .askTrust(let key, let fingerprint):
-            message("New host", "lock.shield", "This host’s key is\n\(fingerprint)\nTrust it only if that’s what the host itself shows.") {
+            message("New host", "lock.shield", "This host’s key is\n\(fingerprint.unhyphenated)\nTrust it only if that’s what the host itself shows.") {
                 Button("Trust This Host") { connection.trust(key) }.buttonStyle(.borderedProminent)
             }
         }
@@ -250,7 +269,8 @@ struct ConnectionStatus: View {
         ContentUnavailableView {
             Label(title, systemImage: image)
         } description: {
-            Text(text).textSelection(.enabled)
+            // Not with the spaces that `unhyphenated` adds.
+            if text.contains("\u{200B}") { Text(text) } else { Text(text).textSelection(.enabled) }
         } actions: {
             action()
         }
@@ -265,6 +285,7 @@ struct TerminalScreen: View {
     var body: some View {
         let terminal = connection.terminal(for: id)
         TerminalHost(view: terminal.view)
+            .padding(.horizontal, 6)
             .background(.black)
             .overlay(alignment: .top) {
                 if let note = note(terminal) {

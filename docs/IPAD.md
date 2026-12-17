@@ -123,11 +123,13 @@ The session takes the size of the client that typed last (`docs/DESIGN.md` §7).
 ## 6. Screens
 
 - **Hosts.** Name, `user@address:port`; add, edit, delete; the iPad's key. `~/.ssh/config` isn't reachable on iOS, so hosts are typed in. Later: a QR code shown by the Mac app or `swarmctl` with address, user and host key, which also removes the fingerprint question.
-- **Sessions.** "Waiting for you" first, then the rest by last activity. Marks use a shape and a color, as in the Mac app. New session, pull to refresh; updates arrive by themselves.
+- **Sessions.** "Waiting for you" first, then the rest, newest first. Not by activity: rows would change places under the finger. Marks use a shape and a color, as in the Mac app. New session, pull to refresh; updates arrive by themselves.
 - **Terminal.** Full width. A capsule over it says when it's reconnecting or the program has ended. Old output stays readable meanwhile.
 - **Agents waiting for you** (not built). See below.
 
-On a wide screen these are three columns (hosts, sessions, terminal), and opening a session hides the lists. In a narrow window they are a stack.
+On a wide screen these are three columns (hosts, sessions, terminal). Opening a host hides the hosts, because in portrait they cover the sessions and the question about a new host's key; opening a session hides both lists. The sidebar button brings them back one at a time. In a narrow window they are a stack.
+
+Fingerprints and keys are shown without hyphenation: iOS otherwise adds hyphens where it breaks a long word, and they look like part of the key.
 
 ### Agents: approve and reply
 
@@ -198,10 +200,11 @@ In the app: copy the key, pass it to `test-host.sh authorize '<line>'`, add the 
 **Checked on 2026-12-16** against the OrbStack machine (OpenSSH 10.2, swarmd 0.1.19), with its own runtime and state folders:
 
 - In the iPhone 17 Simulator (iOS 27.0): the key made through the Secure Enclave API; the fingerprint question; the list with a waiting agent; attaching with replay; typing; rotation resizing the session (46×24 to 86×6 and back); letting go 15 seconds after leaving, and resuming with the output printed meanwhile; `htop` drawn on a fresh attach; a killed SSH connection replaced within seconds; no stray input from replayed queries.
+- In the iPad Pro 11-inch Simulator (iOS 27.2), portrait and landscape: adding a host; one, two and three columns, with the terminal resized to match each time (96×45 in portrait, 140×18 in landscape with the keyboard, confirmed by the host); `htop` redrawn at each size; letting go in the background and resuming.
 - `cargo test -- --ignored` in `ios/rust` covers the same path without a screen, plus an unknown key, a changed host key and a host key of another kind.
 
 **Not checked yet:**
-- The iPad layout. Access to an iPad Simulator wasn't granted during the work, so only the narrow, iPhone layout has been seen.
+- Split View and resized windows on the iPad, and other iPad sizes.
 - Building with `Swarm.xcodeproj`. Trusting the build plugin is the user's decision, so the app that ran was compiled from the same sources with `swiftc`, leaving the plugin out. The Xcode project resolves its packages, but its build has not run to the end.
 - A real device: Secure Enclave hardware, real suspension, mobile networks, a hardware keyboard.
 - Speed and memory with a full 16 MB replay.
