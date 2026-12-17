@@ -31,6 +31,7 @@ final class HostConnection {
     /// Filled in while a view is being drawn, so not observed.
     @ObservationIgnored private var terminals: [String: TerminalController] = [:]
     private var work: Task<Void, Never>?
+    private var connectedAt: ContinuousClock.Instant?
     private var refreshing = false
     private var refreshAgain = false
 
@@ -44,6 +45,20 @@ final class HostConnection {
     func connect() {
         work?.cancel()
         work = Task { await run() }
+    }
+
+    /// Connects again after the connection was lost; not at once if it hadn't lasted.
+    private func reconnect() {
+        let lasted = connectedAt.map { $0.duration(to: .now) } ?? .zero
+        work?.cancel()
+        work = Task {
+            if lasted < .seconds(10) {
+                state = .waiting("the connection was lost")
+                try? await Task.sleep(for: .seconds(3))
+                if Task.isCancelled { return }
+            }
+            await run()
+        }
     }
 
     func trust(_ hostKey: String) {
@@ -67,6 +82,7 @@ final class HostConnection {
                     return
                 }
                 connection = made
+                connectedAt = .now
                 events.connection = made
                 daemon = made.daemon()
                 state = .connected
@@ -190,7 +206,7 @@ final class HostConnection {
     fileprivate func closed(_ from: Connection?) {
         // Closed by the app itself, or an older connection.
         guard from != nil, from === connection else { return }
-        connect()
+        reconnect()
     }
 
     /// Carries the connection's calls to the main actor.

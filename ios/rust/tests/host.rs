@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 use p256::ecdsa::{signature::Signer, Signature, SigningKey};
 use swarm_mobile::*;
 
+/// One test at a time: one of them ends every bridge to the test daemon.
+static HOST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct Key(SigningKey);
 
 impl KeySigner for Key {
@@ -21,10 +24,16 @@ impl KeySigner for Key {
     }
 }
 
-struct Quiet;
-impl ConnectionListener for Quiet {
+#[derive(Default)]
+struct Events {
+    closed: Mutex<Option<Instant>>,
+}
+
+impl ConnectionListener for Events {
     fn on_change(&self) {}
-    fn on_closed(&self) {}
+    fn on_closed(&self) {
+        *self.closed.lock().unwrap() = Some(Instant::now());
+    }
 }
 
 #[derive(Default)]
@@ -65,9 +74,17 @@ impl Screen {
     }
 }
 
+/// Made on the first run and kept in the build folder, so the host has to be told only once.
 fn key() -> SigningKey {
-    // Fixed, so the host has to be told only once. It opens nothing but the test sshd.
-    SigningKey::from_slice(&[0x42; 32]).unwrap()
+    let file = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("test-key");
+    let secret = std::fs::read(&file).unwrap_or_else(|_| {
+        use std::io::Read;
+        let mut fresh = [0; 32];
+        std::fs::File::open("/dev/urandom").unwrap().read_exact(&mut fresh).unwrap();
+        std::fs::write(&file, fresh).unwrap();
+        fresh.to_vec()
+    });
+    SigningKey::from_slice(&secret).unwrap()
 }
 
 fn target() -> Target {
@@ -78,8 +95,12 @@ fn target() -> Target {
 }
 
 async fn open(key: SigningKey, target: Target) -> Result<Arc<Connection>, ConnectError> {
+    open_with(key, target, Arc::default()).await
+}
+
+async fn open_with(key: SigningKey, target: Target, events: Arc<Events>) -> Result<Arc<Connection>, ConnectError> {
     let x963 = key.verifying_key().to_sec1_point(false).as_bytes().to_vec();
-    connect(target, x963, Arc::new(Key(key)), Arc::new(Quiet)).await
+    connect(target, x963, Arc::new(Key(key)), events).await
 }
 
 async fn trusted() -> Target {
@@ -97,6 +118,7 @@ async fn trusted() -> Target {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a host"]
 async fn a_session_from_start_to_resume() {
+    let _host = HOST.lock().await;
     let x963 = key().verifying_key().to_sec1_point(false).as_bytes().to_vec();
     println!("{}", authorized_key(x963, "swarm-mobile tests".into()).unwrap());
     let target = trusted().await;
@@ -139,6 +161,7 @@ async fn a_session_from_start_to_resume() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a host"]
 async fn wrong_keys_are_refused() {
+    let _host = HOST.lock().await;
     let target = trusted().await;
     let stranger = SigningKey::from_slice(&[0x43; 32]).unwrap();
     assert!(matches!(open(stranger, target.clone()).await, Err(ConnectError::NotAuthorized)));
@@ -149,5 +172,24 @@ async fn wrong_keys_are_refused() {
     for other in [other_ed25519.to_string(), authorized_key(x963, String::new()).unwrap()] {
         let target = Target { trusted_host_key: Some(other), ..target.clone() };
         assert!(matches!(open(key(), target).await, Err(ConnectError::HostKeyChanged { .. })));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a host"]
+async fn a_dropped_link_is_noticed_at_once() {
+    let _host = HOST.lock().await;
+    let events = Arc::new(Events::default());
+    let conn = open_with(key(), trusted().await, events.clone()).await.unwrap();
+    let made = conn.create_shell(80, 24).await.unwrap();
+    let screen = Arc::new(Screen::default());
+    let term = conn.attach(made.id, 80, 24, None, screen.clone()).await.unwrap();
+    // Ends the bridges to this daemon, told from any other by the folder in their environment.
+    term.input(b"for p in $(pgrep -f 'swarmd bridge'); do grep -qz \"^SWARM_RUNTIME_DIR=$SWARM_RUNTIME_DIR$\" /proc/$p/environ && kill $p; done; exit\n".to_vec());
+    let start = Instant::now();
+    screen.wait("the end of the attachment", |s| s.ended.lock().unwrap().is_some()).await;
+    while events.closed.lock().unwrap().is_none() {
+        assert!(start.elapsed() < Duration::from_secs(3), "the connection didn't notice");
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }

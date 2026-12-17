@@ -221,7 +221,15 @@ async fn bridge(ssh: &Handle<HostCheck>) -> Result<Client, ConnectError> {
     let stderr = Arc::new(Mutex::new(Vec::new()));
     let pump = tokio::spawn(pump(channel, theirs, stderr.clone()));
     match Client::handshake(rd, wr, "Swarm for iPad").await {
-        Ok(client) => Ok(client),
+        Ok(client) => {
+            // The client only notices a lost link when it next waits for an answer.
+            let lost = client.clone();
+            tokio::spawn(async move {
+                let _ = pump.await;
+                lost.close();
+            });
+            Ok(client)
+        }
         Err(e) => {
             // The command's own words come first, and may arrive just after its output ended.
             let _ = tokio::time::timeout(Duration::from_secs(1), pump).await;
