@@ -65,6 +65,33 @@ struct Cli {
     cmd: Option<Cmd>,
 }
 
+#[cfg(feature = "lua")]
+#[derive(Subcommand, Debug)]
+enum QueueCmd {
+    /// List the tasks, in order (the default).
+    Ls,
+    /// Add the tasks in a file, one per line (- for standard input). Lines with # are left out.
+    Add {
+        file: String,
+        /// Which agent works on them, or several as claude,codex.
+        #[arg(short, long)]
+        agent: Option<String>,
+        /// The repository to work in (the current folder by default).
+        #[arg(long)]
+        cwd: Option<String>,
+    },
+    /// Remove a task by its number.
+    Rm { id: u64 },
+    /// Start a task now, however many agents are working.
+    Start { id: u64 },
+    /// Start no tasks on their own until it's resumed; start still does.
+    Pause,
+    /// Start tasks on their own again.
+    Resume,
+    /// Start the tasks as agents finish, without the agent board, until none is left.
+    Run,
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// List sessions.
@@ -391,9 +418,13 @@ enum Cmd {
         /// A name for its tab, worktree and branch (made from the task by default).
         #[arg(short, long)]
         name: Option<String>,
-        /// claude (the default), codex, or another agent's command.
+        /// claude (the default), codex, or another agent's command. Several, as claude,codex,
+        /// work on the task at once, each in its own worktree: keep the best one's work.
         #[arg(short, long)]
         agent: Option<String>,
+        /// Start it when fewer than agents.limit (3) agents are working.
+        #[arg(long)]
+        queue: bool,
         /// The repository, or folder, to work in (the current one by default).
         #[arg(long)]
         cwd: Option<String>,
@@ -403,6 +434,13 @@ enum Cmd {
         /// Show its tab right away.
         #[arg(long)]
         focus: bool,
+    },
+    /// Tasks waiting for a coding agent. The agent board starts them in order while fewer than
+    /// agents.limit (3) agents are working.
+    #[cfg(feature = "lua")]
+    Queue {
+        #[command(subcommand)]
+        cmd: Option<QueueCmd>,
     },
     /// Show the coding agents in a panel in the app, with buttons to approve and stop them,
     /// until Ctrl-C.
@@ -762,16 +800,48 @@ async fn run(cli: Cli) -> Result<i32> {
         Cmd::Test { failed, format, command } => return tools::test_cmd(*failed, format.as_deref(), command, cli.json).await,
         Cmd::Secrets { cmd } => return tools::secrets_cmd(cmd, cli.json).await,
         Cmd::Ask { session, lines, model, question } => return tools::ask_cmd(&cli.host, session.clone(), *lines, model.clone(), question).await,
-        Cmd::Agent { task, name, agent, cwd, here, focus } => {
+        Cmd::Agent { task, name, agent, cwd, here, focus, queue } => {
             // Where it was run, which the session's own folder needn't be.
             let cwd = cwd.clone().or_else(|| std::env::current_dir().ok().map(|d| d.display().to_string()));
             let o = serde_json::json!({
-                "task": task.join(" "), "name": name, "agent": agent, "cwd": cwd, "here": here, "focus": focus, "json": cli.json,
+                "task": task.join(" "), "name": name, "agent": agent, "cwd": cwd, "here": here, "focus": focus, "queue": queue, "json": cli.json,
             });
             let req = DoRequest {
                 script: None,
                 args: vec![o.to_string()],
                 eval: Some(tools::AGENT_SCRIPT.into()),
+                json_args: None,
+                origin: "api".into(),
+                keybinding: None,
+                session: None,
+                all: true,
+                run_for: None,
+                fail_fast: false,
+                json: cli.json,
+            };
+            return do_cmd(&cli.host, req).await;
+        }
+        Cmd::Queue { cmd } => {
+            let args = match cmd.as_ref().unwrap_or(&QueueCmd::Ls) {
+                QueueCmd::Ls => vec!["ls".to_string(), if cli.json { "json" } else { "" }.into()],
+                QueueCmd::Add { file, agent, cwd } => {
+                    let tasks = match file.as_str() {
+                        "-" => std::io::read_to_string(std::io::stdin())?,
+                        f => std::fs::read_to_string(f).with_context(|| format!("read {f}"))?,
+                    };
+                    let cwd = cwd.clone().or_else(|| std::env::current_dir().ok().map(|d| d.display().to_string()));
+                    vec!["add".into(), tasks, serde_json::json!({ "agent": agent, "cwd": cwd }).to_string()]
+                }
+                QueueCmd::Rm { id } => vec!["rm".into(), id.to_string()],
+                QueueCmd::Start { id } => vec!["start".into(), id.to_string()],
+                QueueCmd::Pause => vec!["pause".into()],
+                QueueCmd::Resume => vec!["resume".into()],
+                QueueCmd::Run => vec!["run".into()],
+            };
+            let req = DoRequest {
+                script: None,
+                args,
+                eval: Some(tools::QUEUE_SCRIPT.into()),
                 json_args: None,
                 origin: "api".into(),
                 keybinding: None,
@@ -1242,7 +1312,7 @@ async fn run(cli: Cli) -> Result<i32> {
         // Handled before connecting.
         Cmd::Agents { .. } | Cmd::AgentHook { .. } | Cmd::AgentSetup { .. } | Cmd::ResumeProgram | Cmd::Up { .. } | Cmd::Do { .. } | Cmd::Config { .. } | Cmd::Actions | Cmd::Service { .. } | Cmd::Project { .. } | Cmd::Guard { .. } | Cmd::Pkg { .. } | Cmd::Mcp => Ok(0),
         #[cfg(feature = "lua")]
-        Cmd::Test { .. } | Cmd::Secrets { .. } | Cmd::Ask { .. } | Cmd::Workspace { .. } | Cmd::Agent { .. } | Cmd::Board { .. } | Cmd::Repl { .. } => Ok(0),
+        Cmd::Test { .. } | Cmd::Secrets { .. } | Cmd::Ask { .. } | Cmd::Workspace { .. } | Cmd::Agent { .. } | Cmd::Queue { .. } | Cmd::Board { .. } | Cmd::Repl { .. } => Ok(0),
         Cmd::Daemon { cmd } => match cmd {
             DaemonCmd::Status | DaemonCmd::Start => {
                 client.ping().await?;
