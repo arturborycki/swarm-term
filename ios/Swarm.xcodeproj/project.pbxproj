@@ -1,0 +1,502 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+		A10000000000000000000001 /* SwarmMobile.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = A10000000000000000000011 /* SwarmMobile.xcframework */; };
+		A10000000000000000000002 /* SwiftTerm in Frameworks */ = {isa = PBXBuildFile; productRef = A10000000000000000000051 /* SwiftTerm */; };
+		A10000000000000000000003 /* SwarmMobile.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000012 /* SwarmMobile.swift */; };
+
+		A10000000000000000000010 /* Swarm.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Swarm.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A10000000000000000000011 /* SwarmMobile.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = SwarmMobile.xcframework; path = build/SwarmMobile.xcframework; sourceTree = "<group>"; };
+		A10000000000000000000012 /* SwarmMobile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = SwarmMobile.swift; path = build/SwarmMobile.swift; sourceTree = "<group>"; };
+
+		A10000000000000000000110 /* SwarmWidgets.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = SwarmWidgets.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		A10000000000000000000111 /* SwarmWidgets.appex in Embed */ = {isa = PBXBuildFile; fileRef = A10000000000000000000110 /* SwarmWidgets.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		A10000000000000000000210 /* SwarmNotify.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = SwarmNotify.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		A10000000000000000000211 /* SwarmNotify.appex in Embed */ = {isa = PBXBuildFile; fileRef = A10000000000000000000210 /* SwarmNotify.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+
+		A10000000000000000000090 /* Shared */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = Shared;
+			sourceTree = "<group>";
+		};
+		A10000000000000000000120 /* Widgets */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				A10000000000000000000121,
+			);
+			path = Widgets;
+			sourceTree = "<group>";
+		};
+		A10000000000000000000121 = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Info.plist,
+			);
+			target = A10000000000000000000140 /* SwarmWidgets */;
+		};
+		A10000000000000000000220 /* Notify */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				A10000000000000000000221,
+			);
+			path = Notify;
+			sourceTree = "<group>";
+		};
+		A10000000000000000000221 = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Info.plist,
+			);
+			target = A10000000000000000000240 /* SwarmNotify */;
+		};
+		A10000000000000000000020 /* Swarm */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				A10000000000000000000021,
+			);
+			path = Swarm;
+			sourceTree = "<group>";
+		};
+		A10000000000000000000021 = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				Info.plist,
+			);
+			target = A10000000000000000000040 /* Swarm */;
+		};
+
+		A10000000000000000000030 = {
+			isa = PBXGroup;
+			children = (
+				A10000000000000000000020 /* Swarm */,
+				A10000000000000000000090 /* Shared */,
+				A10000000000000000000120 /* Widgets */,
+				A10000000000000000000220 /* Notify */,
+				A10000000000000000000031 /* Built by scripts/build-rust.sh */,
+				A10000000000000000000032 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		A10000000000000000000031 /* Built by scripts/build-rust.sh */ = {
+			isa = PBXGroup;
+			children = (
+				A10000000000000000000011 /* SwarmMobile.xcframework */,
+				A10000000000000000000012 /* SwarmMobile.swift */,
+			);
+			name = "Built by scripts/build-rust.sh";
+			sourceTree = "<group>";
+		};
+		A10000000000000000000032 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				A10000000000000000000010 /* Swarm.app */,
+				A10000000000000000000110 /* SwarmWidgets.appex */,
+				A10000000000000000000210 /* SwarmNotify.appex */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+
+		A10000000000000000000040 /* Swarm */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A10000000000000000000060;
+			buildPhases = (
+				A10000000000000000000041 /* Sources */,
+				A10000000000000000000042 /* Frameworks */,
+				A10000000000000000000043 /* Resources */,
+				A10000000000000000000044 /* Embed extensions */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				A10000000000000000000131,
+				A10000000000000000000231,
+			);
+			fileSystemSynchronizedGroups = (
+				A10000000000000000000020 /* Swarm */,
+				A10000000000000000000090 /* Shared */,
+			);
+			name = Swarm;
+			packageProductDependencies = (
+				A10000000000000000000051 /* SwiftTerm */,
+			);
+			productName = Swarm;
+			productReference = A10000000000000000000010 /* Swarm.app */;
+			productType = "com.apple.product-type.application";
+		};
+		A10000000000000000000041 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000000000000000000003 /* SwarmMobile.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A10000000000000000000042 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000000000000000000001 /* SwarmMobile.xcframework in Frameworks */,
+				A10000000000000000000002 /* SwiftTerm in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A10000000000000000000043 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+
+		A10000000000000000000044 /* Embed extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				A10000000000000000000111 /* SwarmWidgets.appex in Embed */,
+				A10000000000000000000211 /* SwarmNotify.appex in Embed */,
+			);
+			name = "Embed extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A10000000000000000000140 /* SwarmWidgets */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A10000000000000000000160;
+			buildPhases = (
+				A10000000000000000000141 /* Sources */,
+				A10000000000000000000142 /* Frameworks */,
+				A10000000000000000000143 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				A10000000000000000000120 /* Widgets */,
+				A10000000000000000000090 /* Shared */,
+			);
+			name = SwarmWidgets;
+			productName = SwarmWidgets;
+			productReference = A10000000000000000000110 /* SwarmWidgets.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+		A10000000000000000000141 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A10000000000000000000142 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A10000000000000000000143 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A10000000000000000000130 = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A10000000000000000000045 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = A10000000000000000000140;
+			remoteInfo = SwarmWidgets;
+		};
+		A10000000000000000000131 = {
+			isa = PBXTargetDependency;
+			target = A10000000000000000000140 /* SwarmWidgets */;
+			targetProxy = A10000000000000000000130;
+		};
+		A10000000000000000000240 /* SwarmNotify */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A10000000000000000000260;
+			buildPhases = (
+				A10000000000000000000241 /* Sources */,
+				A10000000000000000000242 /* Frameworks */,
+				A10000000000000000000243 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				A10000000000000000000220 /* Notify */,
+				A10000000000000000000090 /* Shared */,
+			);
+			name = SwarmNotify;
+			productName = SwarmNotify;
+			productReference = A10000000000000000000210 /* SwarmNotify.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+		A10000000000000000000241 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A10000000000000000000242 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A10000000000000000000243 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A10000000000000000000230 = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A10000000000000000000045 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = A10000000000000000000240;
+			remoteInfo = SwarmNotify;
+		};
+		A10000000000000000000231 = {
+			isa = PBXTargetDependency;
+			target = A10000000000000000000240 /* SwarmNotify */;
+			targetProxy = A10000000000000000000230;
+		};
+
+		A10000000000000000000045 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastUpgradeCheck = 2730;
+			};
+			buildConfigurationList = A10000000000000000000061;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = A10000000000000000000030;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				A10000000000000000000050 /* XCRemoteSwiftPackageReference "SwiftTerm" */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = A10000000000000000000032 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				A10000000000000000000040 /* Swarm */,
+				A10000000000000000000140 /* SwarmWidgets */,
+				A10000000000000000000240 /* SwarmNotify */,
+			);
+		};
+
+		A10000000000000000000050 /* XCRemoteSwiftPackageReference "SwiftTerm" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/migueldeicaza/SwiftTerm";
+			requirement = {
+				kind = exactVersion;
+				version = 1.99.6;
+			};
+		};
+		A10000000000000000000051 /* SwiftTerm */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A10000000000000000000050 /* XCRemoteSwiftPackageReference "SwiftTerm" */;
+			productName = SwiftTerm;
+		};
+
+		A10000000000000000000060 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A10000000000000000000062 /* Debug */,
+				A10000000000000000000063 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A10000000000000000000061 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A10000000000000000000064 /* Debug */,
+				A10000000000000000000065 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A10000000000000000000160 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A10000000000000000000162 /* Debug */,
+				A10000000000000000000163 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A10000000000000000000162 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = Widgets/Widgets.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Widgets/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = Swarm;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(SWARM_APP_ID).widgets";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = 2;
+			};
+			name = Debug;
+		};
+		A10000000000000000000163 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = Widgets/Widgets.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Widgets/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = Swarm;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(SWARM_APP_ID).widgets";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = 2;
+			};
+			name = Release;
+		};
+		A10000000000000000000260 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A10000000000000000000262 /* Debug */,
+				A10000000000000000000263 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A10000000000000000000262 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = Notify/Notify.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Notify/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = Swarm;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(SWARM_APP_ID).notify";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = 2;
+			};
+			name = Debug;
+		};
+		A10000000000000000000263 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = Notify/Notify.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Notify/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = Swarm;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(SWARM_APP_ID).notify";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = 2;
+			};
+			name = Release;
+		};
+		A10000000000000000000062 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = Swarm/Swarm.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Swarm/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = Swarm;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(SWARM_APP_ID)";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				TARGETED_DEVICE_FAMILY = 2;
+			};
+			name = Debug;
+		};
+		A10000000000000000000063 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = Swarm/Swarm.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Swarm/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = Swarm;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(SWARM_APP_ID)";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				TARGETED_DEVICE_FAMILY = 2;
+			};
+			name = Release;
+		};
+		A10000000000000000000064 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = arm64;
+				CURRENT_PROJECT_VERSION = 1;
+				MARKETING_VERSION = 0.1.0;
+				SWARM_APP_ID = dev.swarm.mobile;
+				SWARM_GROUP = "group.$(SWARM_APP_ID)";
+				SWARM_RELAY = "";
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_TESTABILITY = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		A10000000000000000000065 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = arm64;
+				CURRENT_PROJECT_VERSION = 1;
+				MARKETING_VERSION = 0.1.0;
+				SWARM_APP_ID = dev.swarm.mobile;
+				SWARM_GROUP = "group.$(SWARM_APP_ID)";
+				SWARM_RELAY = "";
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_VERSION = 5.0;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+	};
+	rootObject = A10000000000000000000045 /* Project object */;
+}

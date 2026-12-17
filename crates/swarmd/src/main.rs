@@ -2,6 +2,7 @@
 
 mod memory;
 mod ports;
+mod push;
 mod registry;
 mod restore;
 mod share;
@@ -62,6 +63,24 @@ enum Cmd {
         #[command(subcommand)]
         cmd: SpillCmd,
     },
+    /// iPads that get a notification when a session waits for you. The Swarm app on the iPad
+    /// registers itself; names and output are never sent.
+    Push {
+        #[command(subcommand)]
+        cmd: PushCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum PushCmd {
+    /// Register a device, given as JSON on standard input.
+    Add,
+    /// List the devices.
+    Ls,
+    /// Forget a device.
+    Rm { id: String },
+    /// Send a device a notification now.
+    Test { id: String },
 }
 
 #[derive(Subcommand)]
@@ -125,6 +144,15 @@ fn main() {
                 println!("{}", spill::status_line());
                 Ok(())
             }
+        },
+        Cmd::Push { cmd } => match cmd {
+            PushCmd::Add => push::add(),
+            PushCmd::Ls => {
+                push::list();
+                Ok(())
+            }
+            PushCmd::Rm { id } => push::remove(&id),
+            PushCmd::Test { id } => block_on(push::test(&id)),
         },
         Cmd::Restore { cmd } => match cmd {
             RestoreCmd::On => restore::set_enabled(true),
@@ -223,6 +251,7 @@ fn run(if_not_running: bool) -> Result<()> {
             });
         });
         tokio::spawn(memory::run(registry.clone()));
+        tokio::spawn(push::run(registry.clone()));
         let shutdown = Arc::new(Notify::new());
         let server = Arc::new(server::Server { registry, shutdown: shutdown.clone(), shares: share::Shares::new(), app: server::AppBus::new() });
         tracing::info!(socket = %sock.display(), "swarmd {} listening", swarm_proto::VERSION);

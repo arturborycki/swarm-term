@@ -1406,6 +1406,8 @@ dependencies = [
  "clap",
  "libc",
  "postcard",
+ "serde",
+ "serde_json",
  "swarm-client",
  "swarm-proto",
  "swarm-shim",

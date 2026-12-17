@@ -1,0 +1,5 @@
+build/
+rust/target/
+xcuserdata/
+DerivedData/
+relay/target/

@@ -1634,3 +1634,92 @@ async fn a_shared_session_can_only_be_watched() {
     assert!(!Path::new(&share.path).exists());
     assert!(Client::connect_shared(Path::new(&share.path), "viewer").await.is_err());
 }
+
+/// A relay on this machine that says yes: what's posted to it, as (path, body).
+fn fake_relay() -> (u16, std::sync::mpsc::Receiver<(String, serde_json::Value)>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut read = BufReader::new(stream.try_clone().unwrap());
+            let (mut line, mut path, mut length) = (String::new(), String::new(), 0);
+            while read.read_line(&mut line).unwrap() > 2 {
+                if path.is_empty() {
+                    path = line.split(' ').nth(1).unwrap().into();
+                }
+                if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+                line.clear();
+            }
+            let mut body = vec![0; length];
+            read.read_exact(&mut body).unwrap();
+            let gone = body.windows(4).any(|w| w == b"gone");
+            let _ = tx.send((path, serde_json::from_slice(&body).unwrap()));
+            let code = if gone { "410 Gone" } else { "204 No Content" };
+            let _ = write!(stream, "HTTP/1.1 {code}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        }
+    });
+    (port, rx)
+}
+
+#[tokio::test]
+async fn an_ipad_is_told_that_a_session_waits() {
+    use std::io::Write;
+    let env = Env::new().await;
+    let (port, relay) = fake_relay();
+    let push = |args: &[&str], input: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_swarmd"))
+            .arg("push")
+            .args(args)
+            .env("SWARM_RUNTIME_DIR", env.runtime())
+            .env("SWARM_STATE_DIR", env.dir.path().join("state"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let device = |id: &str, ticket: &str, more: &str| {
+        format!(r#"{{"id":"{id}","relay":"http://127.0.0.1:{port}","ticket":"{ticket}","host":"H1","wait_s":1{more}}}"#)
+    };
+    assert!(push(&["add"], &device("ipad", "t1", r#","activity":"a1""#)).status.success());
+    assert!(push(&["add"], &device("old", "gone", "")).status.success());
+    assert!(!push(&["add"], r#"{"id":"x","relay":"ftp://x","ticket":"t","host":"h"}"#).status.success());
+    assert!(push(&["test", "ipad"], "").status.success());
+    assert_eq!(relay.recv().unwrap().1["kind"], "test");
+
+    let c = env.client().await;
+    let info = c.create(sh_opts("agent")).await.unwrap();
+    c.write(&info.id, b"printf '\\033]7501;state=blocked:kind=permission:app=claude-code:msg=SGk/\\007'; cat\r".to_vec()).await.unwrap();
+    let (mut alerts, mut counts) = (Vec::new(), None);
+    while alerts.len() < 2 || counts.is_none() {
+        let (path, said) = relay.recv_timeout(Duration::from_secs(20)).expect("a message");
+        assert_eq!(path, "/v1/push");
+        if said.get("kind").is_some() { alerts.push(said) } else { counts = Some(said) }
+    }
+    for a in &alerts {
+        assert_eq!((a["host"].as_str(), a["session"].as_str(), a["kind"].as_str()), (Some("H1"), Some(info.id.as_str()), Some("permission")));
+        // Nothing else leaves the host: not the message, not a name.
+        assert_eq!(a.as_object().unwrap().len(), 4, "{a}");
+    }
+    let counts = counts.unwrap();
+    assert_eq!((counts["ticket"].as_str(), counts["waiting"].as_u64()), (Some("a1"), Some(1)));
+    // The one whose ticket is gone was forgotten.
+    let mut listed = String::new();
+    for _ in 0..50 {
+        listed = String::from_utf8(push(&["ls"], "").stdout).unwrap();
+        if !listed.contains("old") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(listed.contains("ipad") && !listed.contains("old"), "{listed}");
+    assert!(push(&["rm", "ipad"], "").status.success());
+    assert!(push(&["ls"], "").stdout.is_empty());
+}
