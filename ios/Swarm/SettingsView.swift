@@ -34,6 +34,7 @@ struct SettingsView: View {
                 }
                 Section("About") {
                     LabeledContent("Version", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")
+                    NavigationLink("Privacy Policy") { PrivacyPolicy() }
                     NavigationLink("Licenses") { Licenses() }
                 }
             }
@@ -77,6 +78,44 @@ private struct NotificationSettings: View {
         .onChange(of: settings.notifiesDone) { _, _ in notifier.settingsChanged() }
         .onChange(of: settings.showsActivity) { _, _ in notifier.settingsChanged() }
         .onChange(of: settings.useLock) { _, _ in notifier.settingsChanged() }
+    }
+}
+
+/// The text of ios/Privacy.txt, which is also on the website: parts are two empty lines apart and
+/// begin with their title.
+private struct PrivacyPolicy: View {
+    private let parts: [(title: String, text: AttributedString)] = {
+        let file = Bundle.main.url(forResource: "Privacy", withExtension: "txt").flatMap { try? String(contentsOf: $0, encoding: .utf8) }
+        return (file ?? "Privacy\n\nhttps://swarm-term.com/privacy/ipad/").components(separatedBy: "\n\n\n").map { part in
+            let lines = part.trimmingCharacters(in: .newlines).split(separator: "\n", maxSplits: 1)
+            let text = lines.count > 1 ? lines[1].trimmingCharacters(in: .newlines).replacingOccurrences(of: "  - ", with: "• ") : ""
+            return (lines.first.map(String.init) ?? "", linked(text))
+        }
+    }()
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(parts, id: \.title) { part in
+                    Text(part.title).font(.headline).padding(.top, 10).accessibilityAddTraits(.isHeader)
+                    Text(part.text).font(.subheadline).foregroundStyle(.secondary).textSelection(.enabled)
+                }
+            }
+            .padding()
+            .frame(maxWidth: 700, alignment: .leading)
+            .frame(maxWidth: .infinity)
+        }
+        .navigationTitle("Privacy Policy")
+    }
+
+    /// Addresses in it can be opened.
+    private static func linked(_ text: String) -> AttributedString {
+        var out = AttributedString(text)
+        let found = (try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue))?.matches(in: text, range: NSRange(text.startIndex..., in: text))
+        for match in found ?? [] {
+            if let range = Range(match.range, in: text), let at = Range(range, in: out), let url = match.url { out[at].link = url }
+        }
+        return out
     }
 }
 
