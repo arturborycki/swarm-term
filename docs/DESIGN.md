@@ -138,7 +138,7 @@ With restore on, a session is recreated after a reboot as a fresh shell. What wa
 
 ### Scrollback beyond 16 MB (built 2026-11-02)
 
-Off by default. `swarmd spill on [--limit-mb N]` (or Settings → Daemon → "Keep scrollback beyond 16 MB on disk") keeps output that leaves a session's 16 MB in-memory buffer on disk, up to 256 MB per session by default. Then `swarmctl dump <session>` prints everything kept, oldest first (`--raw` for the bytes with their escape sequences; otherwise as plain text). The Warp tab itself doesn't show more than before, since Warp keeps its last 50,000 rows per block.
+Off by default. `swarmd spill on [--limit-mb N]` (or Settings → Daemon → "Keep scrollback beyond 16 MB on disk") keeps output that leaves a session's 16 MB in-memory buffer on disk, up to 256 MB per session by default. Then `swarmctl dump <session>` prints everything kept, oldest first (`--raw` for the bytes with their escape sequences; otherwise as plain text, each line as it ended up, so a redrawn prompt or progress bar shows once). The Warp tab itself doesn't show more than before, since Warp keeps its last 50,000 rows per block.
 
 - **Where:** `$STATE_DIR/spill/<session id>/`, private (`0700`/`0600`), one file per 1 MiB of output, named by its start offset.
 - **Encryption:** ChaCha20-Poly1305 with a random 256-bit key made by the session's shim when spilling starts. The key exists only in that shim's memory (and goes to its next program in an in-place update), never in a file or the Keychain. The chunk's start offset is the nonce (offsets never repeat in a session) and its associated data, so chunks can't be swapped around. Without the shim the files can't be read, so nothing outlives the session in a readable form.
