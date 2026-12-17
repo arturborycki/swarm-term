@@ -1,10 +1,10 @@
 {
-  "01-splits.png": {
-    "label": "a local and a remote session, side by side",
-    "alt": "The Swarm window split in two: a local zsh session on the left and, on the right, a session on a Linux server running the btm system monitor."
+  "01-review.png": {
+    "label": "what an agent did, beside its session",
+    "alt": "The Swarm window: an agent's session on the left, the agent board in the middle with Review, Keep, Create PR, Discard and Reply buttons for two agents, and the first agent's diff of src/lib.rs on the right."
   },
-  "02-agents.png": {
-    "label": "two claude code agents, one window",
-    "alt": "The Swarm window split between two Claude Code sessions in the same project, each in its own persistent session."
+  "02-queue.png": {
+    "label": "a queue of tasks, three at a time",
+    "alt": "The agent board with three agents working in their own tabs, a Pause Queue button, and two tasks waiting with Start Now and Remove buttons."
   }
 }

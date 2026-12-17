@@ -8,10 +8,11 @@ over SSH. Close the window, quit the app, lose Wi-Fi or update Swarm: your
 agents, shells, builds and servers keep running, and the tabs reattach with
 their output.
 
-![Swarm: a local zsh session beside a session on a Linux server running btm, in one split window](site/src/assets/shots/01-splits.png)
+![Swarm: an agent's session, the agent board with its Review, Keep, Create PR, Discard and Reply buttons, and the agent's diff, in one window](site/src/assets/shots/01-review.png)
 
-**See it:** [a one-minute demo](https://swarm-term.com/blog/why-lua/), with the
-story of why Swarm is scripted in Lua.
+**See it:** [a demo and how to run several agents at
+once](https://swarm-term.com/blog/coding-agents/). There's also [why Swarm is
+scripted in Lua](https://swarm-term.com/blog/why-lua/).
 
 **Download:** [swarm-term.com](https://swarm-term.com) or
 [Releases](https://github.com/arturborycki/swarm-term/releases). macOS 13
@@ -30,8 +31,11 @@ brew install --cask arturborycki/swarm/swarm
   server they also keep going while your Mac sleeps.
 - **A branch and a tab per task:** File → New Agent… (⌃⌘A), or `swarmctl agent
   fix the login test`, starts an agent in a new git worktree. The agent board
-  shows what each one did: review the diff, merge it into your branch, or
-  discard it.
+  runs your tests on what each one did and shows how it went: send failures or
+  review comments back, then merge it, open a pull request, or discard it.
+- **Many at once:** give Claude Code and Codex the same task and keep the better
+  result, or queue ten tasks and have three run at a time. The board warns when
+  two agents change the same files and shows how full their context is.
 - **Local or remote:** sessions run on this Mac or on Linux and macOS hosts
   through your own ssh setup. The app installs `swarmd` on a host itself and
   reconnects after sleep or network drops.

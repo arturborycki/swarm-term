@@ -4,6 +4,22 @@ import { REPO, REPO_PUBLIC } from '../site';
 
 const releases = [
   {
+    version: '0.2.0',
+    date: '2026-12-16',
+    href: `${REPO}/releases/tag/v0.2.0`,
+    items: [
+      'New Agent (⌃⌘A) and swarmctl agent start Claude Code, Codex or another agent on a task, in its own git worktree, branch and tab. Choose several agents for the same task, and Keep the better result.',
+      'The agent board (View → Agent Board) goes from task to merge: run your tests on what an agent did and send it the failures, review its changes, send it your line comments or a reply, then merge them, open a pull request or discard them. It also warns when two agents change the same files, and shows token usage.',
+      'A queue: add tasks from New Agent or with swarmctl queue add, and three run at a time while the board is open (agents.limit changes that). Pause Queue holds the rest.',
+      'After a reboot, programs that support the Program Resume Protocol (OSC 7577) come back where they were, like Claude Code and Codex do. resume.trust decides which may.',
+      'Open or Copy by Key (⇧⌘H) puts letters on every link, path and commit on screen: type them to open one, or with Shift to copy it.',
+      'Any agent: swarm.agent.define adds others than Claude Code and Codex, worktrees copy your .env and run a setup command, and swarmctl config types gives editors completion for init.lua. Swarm → Open Configuration opens init.lua.',
+      'Changed: agents that scripts start with swarm.agent.run or parallel no longer notify when they finish, only when they need you. quiet = false brings that back.',
+      'Security: SQLite, libgit2, zlib and other libraries are updated after published security advisories.',
+      'Fixes: the output of tests and checks is clean text, without leftover control characters or progress bars.',
+    ],
+  },
+  {
     version: '0.1.19',
     date: '2026-12-16',
     href: `${REPO}/releases/tag/v0.1.19`,

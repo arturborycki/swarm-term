@@ -1,0 +1,267 @@
+---
+import { Image } from 'astro:assets';
+import { Code } from 'astro:components';
+import Guide from '../../layouts/Guide.astro';
+import DemoVideo from '../../components/DemoVideo.astro';
+import board from '../../assets/blog/board.png';
+import review from '../../assets/shots/01-review.png';
+import queue from '../../assets/shots/02-queue.png';
+import { POSTS, longDate } from '../../posts';
+
+const post = POSTS.find((p) => p.href === '/blog/coding-agents/')!;
+const article = {
+  '@type': 'BlogPosting',
+  headline: post.title,
+  description: post.summary,
+  datePublished: post.date,
+  url: 'https://swarm-term.com/blog/coding-agents/',
+  image: 'https://swarm-term.com/video/swarm-agents.jpg',
+  author: { '@type': 'Organization', name: 'Swarm', url: 'https://swarm-term.com/' },
+};
+const video = {
+  '@type': 'VideoObject',
+  name: 'Coding agents in Swarm',
+  description: 'One task for two agents in git worktrees: approve, run the tests, send back a failure, review, keep one, queue more, and quit the app while they work.',
+  thumbnailUrl: 'https://swarm-term.com/video/swarm-agents.jpg',
+  contentUrl: 'https://swarm-term.com/video/swarm-agents.mp4',
+  uploadDate: `${post.date}T12:00:00Z`,
+  duration: 'PT1M10S',
+};
+
+const project = `-- .swarm.lua, at the top of the repository
+swarm.agent.worktrees{
+  copy  = { ".env" },     -- files git leaves out
+  setup = "npm ci",       -- before the agent starts
+  port  = true,           -- a free PORT for each worktree
+  check = "npm test",     -- says whether the work is good
+}`;
+
+const chain = `-- chores.lua, run with: swarmctl do chores.lua
+local tasks = {
+  "Remove the unused exports in src/utils",
+  "Document the error codes of the API",
+}
+for _, task in ipairs(tasks) do
+  local r = swarm.agent.run{ cwd = "~/src/shop", worktree = true, prompt = task .. ". Commit when you're done." }
+  local c = swarm.agent.check(r)
+  if c and c.ok then
+    local pr, why = swarm.agent.pr(r, { draft = true })
+    swarm.notify{ title = task, body = pr and pr.url or why }
+  else
+    swarm.notify{ title = task, body = "needs a look: " .. (c and c.summary or r.state) }
+  end
+end`;
+const theme = 'github-dark-default';
+const sizes = '(max-width: 800px) 100vw, 720px';
+---
+
+<Guide
+  kind={`# blog · ${longDate(post.date)}`}
+  title="Running several coding agents at once, and keeping up | Swarm blog"
+  description={post.summary}
+  jsonLd={[article, video]}
+>
+  <h1>{post.title}</h1>
+  <p class="lede">
+    One coding agent is easy to follow. With four, you lose track: one has been waiting for a yes for ten minutes, two
+    edited the same file, and something you just merged broke the tests. Swarm 0.2.0 is about that part. Here is how it
+    works, from giving out a task to merging it.
+  </p>
+
+  <DemoVideo fig="video" />
+
+  <h2 id="setup">Set up once</h2>
+  <p>
+    Swarm doesn't come with an agent. It runs the ones you have installed, with your own account, and only needs them to
+    say what they're doing. For Claude Code and Codex, choose <strong>Swarm → Set Up Coding Agents…</strong>, or run:
+  </p>
+  <pre class="term"><span class="p">$</span> swarmctl agents install</pre>
+  <p>
+    That adds hooks to their settings, after backing the files up. From then on a tab can show "working", "needs you:
+    run npm install?" or "done" instead of a blinking cursor. Then turn on <strong>View → Agent Board</strong>.
+  </p>
+
+  <h2 id="start">One task, one worktree</h2>
+  <p>
+    Press ⌃⌘A, type what you want done and choose an agent. Or stay in the shell:
+  </p>
+  <pre class="term"><span class="p">$</span> cd ~/src/shop
+<span class="p">$</span> swarmctl agent fix the login test
+<span class="d">fix-login-test works in ~/src/shop-fix-login-test on swarm/fix-login-test</span></pre>
+  <p>
+    The agent starts in a new <strong>git worktree</strong>: a second checkout of the same repository, in a folder of its
+    own, on a new branch. You keep working in yours. A second agent gets a third folder. Nobody's half-finished edit
+    breaks anybody else's tests.
+  </p>
+  <p>
+    A fresh worktree holds only what's in git, so it has no <code>.env</code> and no installed packages. A{' '}
+    <code>.swarm.lua</code> in the repository says what each one needs:
+  </p>
+  <Code code={project} lang="lua" theme={theme} />
+  <p>
+    Swarm runs that file only after you've read it and said <code>swarmctl project trust</code>, and asks again when it
+    changes.
+  </p>
+
+  <h2 id="board">See who needs you</h2>
+  <p>
+    The agent board sits beside your sessions and lists every agent with its state and last message. When Claude Code
+    asks for permission, <strong>Approve</strong> answers it from the board. <strong>Stop</strong> interrupts an agent, and{' '}
+    <strong>Reply…</strong> sends it a message, all without opening its tab.
+  </p>
+  <figure class="fig">
+    <Image src={board} alt="The agent board beside an agent's session: one agent is done and its check has one failed test, with a Send Failures button; the other is done and its check passed." widths={[720, 1440]} sizes={sizes} />
+    <figcaption>Two agents are done. One passed the tests, and one didn't.</figcaption>
+  </figure>
+  <p>
+    If you're in another app, you get a notification, with <strong>Allow Once</strong> when Claude Code wants a
+    permission. The menu bar icon lists every session that's waiting, on this Mac and on your servers.
+  </p>
+
+  <h2 id="check">Let the tests go first</h2>
+  <p>
+    An agent that says "done" may be wrong. So when one finishes, the board runs the <code>check</code> from your{' '}
+    <code>.swarm.lua</code> in its worktree and shows the result: <em>check passed</em>, or <em>2 failed</em>.{' '}
+    <strong>Send Failures</strong> hands the agent the end of the output, and the check runs again after the fix.
+  </p>
+  <p>
+    The result belongs to the exact files it ran on. If anything changes afterwards, yours or the agent's, the old
+    "passed" no longer counts. A script that merges is refused until the check passes; on the board, the question before
+    merging says so and the choice is yours.
+  </p>
+
+  <h2 id="review">Read it, and talk back</h2>
+  <p>
+    <strong>Review</strong> opens the diff beside the session, against the branch it started from. Comment on any line and
+    choose <strong>Send to Agent</strong>: your comments go, as one message, to the agent that did that work.
+  </p>
+  <figure class="fig">
+    <Image src={review} alt="An agent's session, the agent board, and the diff of src/lib.rs with a changed line and a new test." widths={[720, 1440]} sizes={sizes} />
+    <figcaption>The session, the board and the changes, in one window.</figcaption>
+  </figure>
+
+  <h2 id="merge">Take the work, or don't</h2>
+  <ul>
+    <li>
+      <strong>Merge…</strong> merges the branch into the one it came from, ends the session and removes the worktree. It
+      stays on your Mac; nothing is pushed. If there's a conflict, your branch is left as it was.
+    </li>
+    <li>
+      <strong>Create PR…</strong> pushes the branch and opens a pull request with GitHub's <code>gh</code>. If the agent
+      does more afterwards, <strong>Update PR</strong> pushes that too.
+    </li>
+    <li>
+      <strong>Discard…</strong> deletes the worktree and the branch.
+    </li>
+  </ul>
+  <p>Each one tells you what it's about to do and waits for a second click.</p>
+
+  <h2 id="race">Same task, two agents</h2>
+  <p>For a problem with more than one good answer, ask twice:</p>
+  <pre class="term"><span class="p">$</span> swarmctl agent -a claude,codex "Round discounts to the nearest cent"</pre>
+  <p>
+    Both work at the same time, apart from each other. Compare the two diffs and the two check results, then press{' '}
+    <strong>Keep…</strong> on the one you prefer. It's merged, and the other is deleted. It costs twice the tokens, so
+    it's for the tasks where that's worth it.
+  </p>
+
+  <h2 id="queue">A list for the afternoon</h2>
+  <p>Put your small chores in a file, one per line:</p>
+  <pre class="term"><span class="p">$</span> swarmctl queue add tasks.txt
+<span class="d">queued 5 tasks</span></pre>
+  <figure class="fig">
+    <Image src={queue} alt="The agent board with three agents working, the queue with a Pause Queue button, and two tasks waiting." widths={[720, 1440]} sizes={sizes} />
+    <figcaption>Three work, two wait.</figcaption>
+  </figure>
+  <p>
+    While the board is open, three agents work at a time and the next task starts when one finishes.{' '}
+    <code>swarm.set("agents.limit", 5)</code> changes the number. <strong>Pause Queue</strong> keeps new ones from starting,
+    and <strong>Start Now</strong> starts one anyway.
+  </p>
+  <p>
+    The board also watches for two things that are easy to miss: two agents changing the same file, which you'd rather
+    know before you merge both, and how many tokens each agent has in its context.
+  </p>
+
+  <h2 id="going">They don't stop when you do</h2>
+  <p>
+    Swarm's sessions belong to a small daemon, not to the window. Close the tab, quit the app or install an update, and
+    the agents carry on. After a reboot, Claude Code and Codex can come back in the conversation they were in. Swarm
+    offers that once <code>swarmctl daemon restore on</code> is set.
+  </p>
+  <p>
+    A sleeping Mac pauses everything on it, though. For long jobs, connect to a server and start the agent there. It
+    works on while your laptop is closed, and appears on a board of its own with Approve, Stop and Reply.
+  </p>
+
+  <h2 id="script">Script the routine parts</h2>
+  <p>
+    Everything on the board is also a function in <a href="/docs/lua/#coding-agents">Lua</a>. This script works through a
+    list, one task at a time, and opens a draft pull request for each one that passes its check:
+  </p>
+  <Code code={chain} lang="lua" theme={theme} />
+
+  <h2 id="limits">What it doesn't do</h2>
+  <ul>
+    <li>
+      <strong>It isn't a sandbox.</strong> A worktree keeps agents out of each other's files. It doesn't limit what an
+      agent can do on your Mac. That's up to the agent's own permissions.
+    </li>
+    <li>
+      <strong>Worktrees share everything else.</strong> Two agents that migrate the same development database will still
+      collide. <code>port = true</code> helps with ports, and <code>setup</code> can start a database for each.
+    </li>
+    <li>
+      <strong>The check runs on the agent's branch,</strong> not on the result of merging it. If your branch has moved on,
+      run your tests again after merging.
+    </li>
+    <li>
+      <strong>Codex says less.</strong> It reports when a turn is finished, but not when it wants permission, so for
+      that you still look at its tab.
+    </li>
+    <li>
+      <strong>Review, merge and the queue are for agents on your Mac.</strong> Agents on a server have the board, but you
+      merge their work there with git.
+    </li>
+  </ul>
+
+  <h2 id="try">Try it on something small</h2>
+  <p>
+    Pick a repository with tests and a chore you've been putting off. Run <code>swarmctl agent</code> with that chore, and
+    keep working while it does. The <a href="/docs/#agents">docs</a> have every button and option, and if something gets
+    in your way, <a href="/report/">tell us</a>.
+  </p>
+</Guide>
+
+<style>
+  :global(.prose pre.astro-code) {
+    margin: 16px 0;
+    padding: 18px 20px;
+    border-radius: 10px;
+    overflow-x: auto;
+    font-size: 13px;
+    line-height: 1.6;
+    background: var(--code-bg) !important;
+  }
+
+  :global(.prose .demo) {
+    margin: 32px 0;
+  }
+
+  .fig {
+    margin: 28px 0;
+  }
+
+  .fig :global(img) {
+    display: block;
+    width: 100%;
+    height: auto;
+  }
+
+  .fig > figcaption {
+    padding: 10px 14px;
+    border-top: 1px solid var(--line);
+    font-size: 14px;
+    color: var(--ink-2);
+  }
+</style>

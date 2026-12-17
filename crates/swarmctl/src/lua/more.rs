@@ -726,7 +726,7 @@ swarm.panel = wrap("swarm.panel", function(o, off)
     local buttons = {}
     for j, b in ipairs(it.buttons or {}) do
       if type(b) == "string" then b = { label = b } end
-      buttons[j] = { label = tostring(b.label or b.id), id = tostring(b.id or b.label) }
+      buttons[j] = { label = tostring(b.label or b.id), id = tostring(b.id or b.label), input = b.input and tostring(b.input) }
     end
     items[i] = { id = tostring(it.id or i), text = tostring(it.text or ""), detail = it.detail and tostring(it.detail),
                  color = it.color, session = it.session, buttons = #buttons > 0 and buttons or nil }
@@ -748,7 +748,8 @@ swarm.panel = wrap("swarm.panel", function(o, off)
   return send(o.name)
 end)
 
--- A panel of the agents on this machine, with buttons to answer and stop them.
+-- A panel of the agents on this machine, with buttons to answer and stop them, and to check,
+-- merge or discard what they did; and of the tasks waiting for one.
 swarm.agent.board = wrap("swarm.agent.board", function(o)
   o = o or {}
   raw.hear_all() -- the agents are in other sessions, with or without --all
@@ -758,61 +759,176 @@ swarm.agent.board = wrap("swarm.agent.board", function(o)
   local by_id, last = {}, nil
   local asking, notes, gone = {}, {}, {}
   local program = {} -- what runs in a session while its agent works: the agent
+  local checking, tried = {}, {} -- checks that run now; agents whose last work was checked
+  local busy = {} -- what is being done for an agent: a push, say
+  local hosted = {} -- repositories that pull requests can be opened for
   local show
-  -- Buttons and details for an agent that stopped and has a worktree: what to do with its work.
-  local function work(a)
+
+  local function button(id, label, input) return { id = id, label = label, input = input } end
+
+  -- Whether the agent is there to read what's typed. It isn't once its shell is back.
+  local function listening(a, s)
+    return s and s.foreground and s.foreground == (program[a.session_id] or s.meta["agent.program"])
+  end
+
+  local function can_host(c)
+    if hosted[c.repo] == nil then
+      local r = swarm.exec({ "git", "remote", "get-url", "origin" }, { cwd = c.repo })
+      hosted[c.repo] = r and r.ok and (r.stdout:gsub("%s+$", "")) or false
+    end
+    return hosted[c.repo]
+  end
+
+  -- Runs something that takes a while without holding up the panel.
+  local function apart(id, what, fn)
+    busy[id] = what
+    show()
+    swarm.after(0, function()
+      local ok, why = pcall(fn)
+      busy[id] = nil
+      if not ok then notes[id] = raw.clean(why) end
+      show()
+    end)
+  end
+
+  local function run_check(id)
+    checking[id] = true
+    tried[id] = true
+    swarm.after(0, function()
+      local ok, c, why = pcall(swarm.agent.check, id)
+      checking[id] = nil
+      if not ok then notes[id] = raw.clean(c) elseif not c then notes[id] = why end
+      show()
+    end)
+  end
+
+  local function commits(c) return c.commits .. (c.commits == 1 and " commit" or " commits") end
+
+  -- Details and buttons for an agent that stopped and has a worktree: what to do with its work.
+  local function work(a, s)
     if not a.worktree or swarm.host or a.state == "working" or a.state == "waiting" then return nil end
-    local c = swarm.agent.changes(a.session_id)
+    local id = a.session_id
+    local c = swarm.agent.changes(id)
     if not c then return nil end
-    local ask = asking[a.session_id]
-    if ask == "merge" then
-      return "Merge " .. c.commits .. (c.commits == 1 and " commit" or " commits") .. " into " .. c.base .. ", then end the session and remove its worktree?",
-        { { id = "merge!", label = "Merge" }, { id = "cancel", label = "Cancel" } }
+    local rivals = swarm.agent.rivals(id)
+    local check = s.meta["agent.check"]
+    local checked = check and not checking[id] and swarm.agent.checked(id) or nil
+    local fine = not check or (checked and checked.ok and checked.current)
+    local ask = asking[id]
+    if ask == "merge" or ask == "keep" then
+      local text = "Merge " .. commits(c) .. " into " .. c.base .. ", then end the session and remove its worktree?"
+      if ask == "keep" then
+        local names = {}
+        for i, r in ipairs(rivals) do names[i] = r.name end
+        text = text .. " This also deletes the work of " .. table.concat(names, " and ") .. " for good."
+      end
+      if not fine then text = text .. (checked and not checked.ok and " Its check didn't pass." or " Its check hasn't run on this.") end
+      return text, { button(ask .. "!", ask == "keep" and "Keep This One" or "Merge"), button("cancel", "Cancel") }
+    elseif ask == "pr" then
+      local where = tostring(can_host(c)):gsub("^https?://", ""):gsub("^[^@/]*@", ""):gsub("%.git$", "")
+      return "Push " .. c.branch .. " to " .. where .. " and open a pull request into " .. c.base .. "?", { button("pr!", "Create PR"), button("cancel", "Cancel") }
     elseif ask == "discard" then
       return "End the session and delete its worktree and branch for good? " .. (c.summary == "no changes" and "It changed nothing." or "Lost: " .. c.summary .. "."),
-        { { id = "discard!", label = "Discard" }, { id = "cancel", label = "Cancel" } }
+        { button("discard!", "Discard"), button("cancel", "Cancel") }
     end
     if c.summary == "no changes" then
-      return c.summary, a.state ~= "idle" and { { id = "discard", label = "Discard…" } } or {}
+      return c.summary, a.state ~= "idle" and { button("discard", "Discard…") } or {}
     end
-    local buttons = { { id = "review", label = "Review" } }
+    local here = a.state ~= "error" and listening(a, s)
+    local detail, buttons = c.summary, {}
+    if check then
+      if not checked and not checking[id] and not tried[id] then run_check(id) end
+      if checking[id] then detail = detail .. " · checking: " .. check
+      elseif checked and checked.current then
+        detail = detail .. " · check " .. checked.summary
+        if not checked.ok and here then buttons[1] = button("failures", "Send Failures") end
+      elseif checked then
+        -- It changed since: by the agent, which is checked when it's done, or the user.
+        if not tried[id] then run_check(id) detail = detail .. " · checking: " .. check
+        else buttons[1] = button("check", "Check Again") end
+      end
+    end
+    buttons[#buttons + 1] = button("review", "Review")
     if #c.uncommitted > 0 then
       -- Typed to the agent, so only while it's there to read it.
-      local s = swarm.session(a.session_id)
-      if a.state ~= "error" and s and s.foreground and s.foreground == program[a.session_id] then buttons[2] = { id = "commit", label = "Ask to Commit" } end
-    else
-      buttons[2] = { id = "merge", label = "Merge…" }
+      if here then buttons[#buttons + 1] = button("commit", "Ask to Commit") end
+    elseif not checking[id] then
+      buttons[#buttons + 1] = #rivals > 0 and button("keep", "Keep…") or button("merge", "Merge…")
+      local pr = s.meta["agent.pr"]
+      if pr then
+        buttons[#buttons + 1] = button("open", "Open PR")
+        local ahead = swarm.exec({ "git", "rev-list", "--count", "@{upstream}..HEAD" }, { cwd = c.worktree })
+        if ahead and ahead.ok and tonumber(ahead.stdout) > 0 then buttons[#buttons + 1] = button("pr!", "Update PR") end
+      elseif can_host(c) then
+        buttons[#buttons + 1] = button("pr", "Create PR…")
+      end
     end
-    buttons[#buttons + 1] = { id = "discard", label = "Discard…" }
-    return c.summary, buttons, c
+    if #buttons < 6 then buttons[#buttons + 1] = button("discard", "Discard…") end
+    return detail, buttons
   end
-  show = function()
-    local items = {}
-    by_id = {}
+
+  local function draw()
+    local items, seen = {}, {}
+    local overlaps = not swarm.host and swarm.agent.overlaps() or {}
     for _, a in ipairs(swarm.agent.list()) do
-      by_id[a.session_id] = a
-      local buttons = {}
-      -- Approve only where it's known which keys approve.
-      if a.state == "waiting" and a.kind == "permission" and raw.agent_keys(a.agent) then buttons = { { id = "approve", label = "Approve" }, { id = "stop", label = "Stop" } }
-      elseif a.state == "working" or a.state == "waiting" then buttons = { { id = "stop", label = "Stop" } } end
-      if a.state == "working" or a.state == "done" then
-        local s = swarm.session(a.session_id)
-        program[a.session_id] = s and s.foreground
+      local id = a.session_id
+      seen[id] = a
+      local s = swarm.session(id)
+      if s then
+        local buttons = {}
+        -- Approve only where it's known which keys approve.
+        if a.state == "waiting" and a.kind == "permission" and raw.agent_keys(a.agent) then buttons = { button("approve", "Approve"), button("stop", "Stop") }
+        elseif a.state == "working" or a.state == "waiting" then buttons = { button("stop", "Stop") } end
+        if a.state == "working" or a.state == "done" then
+          program[id] = s.foreground
+          -- Kept with the session, for a board that starts later.
+          if s.foreground and s.meta["agent.program"] ~= s.foreground then swarm.meta{ session = id, set = { ["agent.program"] = s.foreground } } end
+        end
+        if a.state == "working" then tried[id] = nil end
+        local detail = (words[a.state] or a.state) .. (a.msg and (": " .. a.msg) or "")
+        local did, offers = work(a, s)
+        -- Its result was seen, so it's idle: what it did is still there to take.
+        if did and a.state == "idle" and did ~= "no changes" then detail = "finished" end
+        if did then
+          buttons = offers
+          detail = asking[id] and did or detail .. " · " .. did
+        else
+          asking[id] = nil
+        end
+        if not asking[id] then
+          -- Not while it asks for a permission: what's typed there can pick an answer.
+          if #buttons < 6 and a.kind ~= "permission" and (a.state == "waiting" or a.state == "working" or listening(a, s)) then
+            buttons[#buttons + 1] = button("reply", "Reply…", "Message to " .. a.name)
+          end
+          local with = overlaps[id]
+          if with then
+            local more = #with[1].files - 1
+            detail = detail .. " · " .. with[1].name .. " changed " .. with[1].files[1] .. (more > 0 and " and " .. more .. " more" or "") .. " too"
+          end
+          local u = swarm.agent.usage(id)
+          if u and u.summary ~= "" then detail = detail .. " · " .. u.summary end
+        end
+        if busy[id] then detail, buttons = busy[id], {} end
+        if notes[id] then detail = notes[id] .. " · " .. detail end
+        items[#items + 1] = { id = id, text = a.name, detail = detail, color = colors[a.state], session = id, buttons = buttons }
       end
-      local detail = (words[a.state] or a.state) .. (a.msg and (": " .. a.msg) or "")
-      local did, offers = work(a)
-      -- Its result was seen, so it's idle: what it did is still there to take.
-      if did and a.state == "idle" and did ~= "no changes" then detail = "finished" end
-      if did then
-        buttons = offers
-        detail = asking[a.session_id] and did or detail .. " · " .. did
-      else
-        asking[a.session_id] = nil
-      end
-      if notes[a.session_id] then detail = notes[a.session_id] .. " · " .. detail end
-      items[#items + 1] = { id = a.session_id, text = a.name, detail = detail, color = colors[a.state], session = a.session_id, buttons = buttons }
     end
     for _, g in ipairs(gone) do items[#items + 1] = { id = g.id, text = g.name, detail = g.what, color = "green" } end
+    if not swarm.host then
+      local tasks, paused = swarm.agent.queued(), swarm.agent.queue_paused()
+      -- Also with nothing waiting, so that it can be paused before tasks are added.
+      if #tasks > 0 or #items > 0 or not o.hide_empty then
+        if #items == 0 then items[1] = { text = "No agents running" } end
+        local waiting = #tasks == 0 and "no tasks waiting" or #tasks .. (#tasks == 1 and " task" or " tasks") .. " waiting"
+        items[#items + 1] = { id = "queue", text = "Queue", detail = (paused and "paused · " or "") .. waiting, color = paused and "yellow" or nil,
+                              buttons = { paused and button("resume", "Resume Queue") or button("pause", "Pause Queue") } }
+      end
+      for _, t in ipairs(tasks) do
+        local detail = t.error and "not started: " .. t.error or paused and "queued: starts when you start it or resume the queue" or "queued: starts when fewer than " .. raw.queue_limit() .. " agents are working"
+        items[#items + 1] = { id = "queued-" .. t.id, text = t.name or t.prompt, detail = detail, color = t.error and "red" or nil,
+                              buttons = { button("start", "Start Now"), button("unqueue", "Remove") } }
+      end
+    end
     if #items == 0 then
       if o.hide_empty then
         if last then swarm.panel(name, false) end
@@ -821,53 +937,104 @@ swarm.agent.board = wrap("swarm.agent.board", function(o)
       end
       items = { { text = "No agents running" } }
     end
+    by_id = seen
     local now = swarm.json.encode(items)
     if now == last then return end
     last = now
     swarm.panel{ name = name, title = o.title or "Agents", items = items, on_click = function(ev)
+      if ev.item == "queue" then
+        if ev.button then swarm.agent.pause_queue(ev.button == "pause") end
+        return show()
+      end
+      local task = math.tointeger(tonumber((ev.item or ""):match("^queued%-(%d+)$")))
+      if task then
+        if ev.button == "start" then swarm.agent.start_queued(task)
+        elseif ev.button == "unqueue" then swarm.agent.unqueue(task) end
+        return show()
+      end
       local a = by_id[ev.item]
       if not a then return end
+      local id = a.session_id
       if ev.button == "approve" then
         -- It may have moved on since the panel was drawn.
-        local s = swarm.agent.state(a.session_id)
+        local s = swarm.agent.state(id)
         if s and s.state == "waiting" and s.kind == "permission" and s.msg == a.msg then
-          swarm.send_key{ session = a.session_id, keys = (raw.agent_keys(a.agent)) }
+          swarm.send_key{ session = id, keys = (raw.agent_keys(a.agent)) }
         end
       elseif ev.button == "stop" then
         local _, stop = raw.agent_keys(a.agent)
-        swarm.send_key{ session = a.session_id, keys = stop }
+        swarm.send_key{ session = id, keys = stop }
       elseif ev.button then
-        notes[a.session_id] = nil
-        asking[a.session_id] = nil
-        if ev.button == "merge" or ev.button == "discard" then
-          asking[a.session_id] = ev.button
-        elseif ev.button == "review" then
-          local c = swarm.agent.changes(a.session_id)
-          if c then swarm.app.perform("review.open", { session = a.session_id, path = c.worktree, base = c.base }) end
-        elseif ev.button == "commit" then
-          swarm.agent.send(a.session_id, "Commit your changes.")
-        elseif ev.button == "merge!" or ev.button == "discard!" then
-          local merge = ev.button == "merge!"
-          local done, why = (merge and swarm.agent.merge or swarm.agent.discard)(a.session_id)
+        notes[id] = nil
+        asking[id] = nil
+        local b = ev.button
+        if b == "merge" or b == "discard" or b == "keep" or b == "pr" then
+          asking[id] = b
+        elseif b == "review" then
+          local c = swarm.agent.changes(id)
+          if c then swarm.app.perform("review.open", { session = id, path = c.worktree, base = c.base }) end
+        elseif b == "commit" or b == "reply" or b == "failures" then
+          -- Again: what it says now, and that it's still the agent that reads it.
+          local now, s = swarm.agent.state(id), swarm.session(id)
+          local text = b == "commit" and "Commit your changes." or ev.input
+          if b == "failures" then
+            local c = swarm.agent.checked(id)
+            text = c and "The check `" .. c.command .. "` didn't pass (" .. c.summary .. "). Fix it, then commit. The end of its output:\n\n" .. (c.output or "")
+          end
+          if not (now and now.kind ~= "permission" and (listening(a, s) or now.state == "waiting")) then notes[id] = "Not sent: " .. a.name .. " isn't there to read it"
+          elseif text and text:find("%S") then swarm.agent.send(id, text) end
+        elseif b == "check" then
+          run_check(id)
+        elseif b == "open" then
+          local s = swarm.session(id)
+          if s and s.meta["agent.pr"] then swarm.open(s.meta["agent.pr"]) end
+        elseif b == "pr!" then
+          apart(id, "opening a pull request…", function()
+            local pr, why = swarm.agent.pr(id)
+            notes[id] = pr and (pr.updated and "pull request updated" or "pull request opened") or "No pull request: " .. why
+          end)
+        elseif b == "merge!" or b == "keep!" or b == "discard!" then
+          local merge = b ~= "discard!"
+          local fn = b == "merge!" and swarm.agent.merge or b == "keep!" and swarm.agent.keep or swarm.agent.discard
+          -- The question said so if its check didn't pass.
+          local done, why = fn(id, { unchecked = true })
           if done then
             local said = merge and ("merged into " .. done.into .. (done.left and "; " .. done.left or "")) or "discarded"
-            local entry = { id = "gone-" .. a.session_id, name = a.name, what = said }
+            local entry = { id = "gone-" .. id, name = a.name, what = said }
             table.insert(gone, entry)
             swarm.after(done.left and 60 or 8, function()
               for i, g in ipairs(gone) do if g == entry then table.remove(gone, i) break end end
               show()
             end)
           else
-            notes[a.session_id] = (merge and "Not merged: " or "Not discarded: ") .. why
+            notes[id] = (merge and "Not merged: " or "Not discarded: ") .. why
           end
         end
         show()
       end
     end }
   end
+  -- Drawing asks git and the daemon, and so waits: one at a time, and once more if something
+  -- changed meanwhile.
+  local drawing, again = false, false
+  show = function()
+    if drawing then again = true return end
+    drawing = true
+    repeat
+      again = false
+      local ok, why = pcall(draw)
+      if not ok then swarm.log("warn", "the agent board: " .. raw.clean(why)) end
+    until not again
+    drawing = false
+  end
   show()
   for _, k in ipairs({ "agent", "created", "removed", "exited", "renamed" }) do swarm.on(k, show) end
   -- What an agent changed, or the user in its worktree, makes no event.
   swarm.every(10, show)
+  if not swarm.host then
+    local function queue() if swarm.agent.run_queue() > 0 then show() end end
+    swarm.every(3, queue)
+    queue()
+  end
 end)
 "#;

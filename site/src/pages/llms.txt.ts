@@ -9,13 +9,17 @@ export const GET: APIRoute = () =>
   new Response(
     `# Swarm
 
-> Swarm is a free macOS terminal with persistent sessions. Every tab is a session owned by a background daemon (swarmd), on your Mac or on a Linux or macOS server over SSH, so shells, builds and servers keep running when you close the window, quit the app, lose the network or update Swarm. It is built on Warp's open-source terminal engine and needs no account.
+> Swarm is a free macOS terminal for coding agents such as Claude Code and Codex: start each on a task in its own git worktree, see on one board which needs you, then test, review and merge its work. Every tab is a session owned by a background daemon (swarmd), on your Mac or on a Linux or macOS server over SSH, so shells, builds and servers keep running when you close the window, quit the app, lose the network or update Swarm. It is built on Warp's open-source terminal engine and needs no account.
 
 - Current version: ${VERSION}, for macOS 13 Ventura or later, Apple silicon and Intel; signed and notarized by Apple, and it installs its own updates.
 - Download: ${DMG}
 - Homebrew: brew install --cask arturborycki/swarm/swarm
 - Compared with tmux or GNU screen: same goal (sessions that outlive the terminal and the connection), but sessions belong to a daemon and appear as native tabs with scrollback, command blocks and completions, instead of a multiplexer inside a terminal.
-- AI coding agents: Claude Code, Codex and similar agents started in a Swarm tab keep running when the tab closes or the app quits; on a server they also keep running while the Mac sleeps.
+- AI coding agents: Claude Code, Codex and similar agents started in a Swarm tab keep running when the tab closes or the app quits; on a server they also keep running while the Mac sleeps. Swarm runs the agents you have installed and has no model of its own.
+- Starting agents: File → New Agent… (⌃⌘A) or swarmctl agent <task> starts one in a new git worktree, branch and tab; -a claude,codex gives the same task to both, and Keep merges the better result. swarmctl queue add tasks.txt queues tasks, three at a time by default (agents.limit), and the queue can be paused.
+- Agent board (View → Agent Board): each agent's state and last message, with Approve, Stop and Reply; for agents on this Mac also a check (the project's tests, set in .swarm.lua) with Send Failures, Review with line comments sent to the agent, Merge, Create PR (through gh) and Discard. It warns when two agents change the same files and shows token usage.
+- After a reboot: with swarmctl daemon restore on, Claude Code and Codex come back in their conversation, and other programs can with the Program Resume Protocol (OSC 7577).
+- Open or Copy by Key (⇧⌘H): letters on every link, path and commit on screen; type them to open or, with Shift, copy.
 - Splits and groups: sessions sit in sidebar groups (This Mac, one per host, your own); any session, local or remote, can be shown beside others in split panes.
 - Finding sessions: Go to Anything (⌘P) jumps to tabs, detached sessions and hosts, and to sessions by state ("needs you"); the Activity view (⌘.) lists sessions that need you, finished or failed; notifications and a Dock badge flag them. A Scratch Terminal (⌥⌘T) floats over every window.
 - Search: Find in All Sessions (⇧⌘F) searches every session's output (this Mac and connected hosts, detached sessions, output kept on disk) and opens the session you pick with Find on the text; swarmctl grep <text> does it from the command line.

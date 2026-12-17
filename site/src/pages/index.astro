@@ -1,9 +1,9 @@
 ---
 import { Image } from 'astro:assets';
 import Base from '../layouts/Base.astro';
-import hero from '../assets/hero.png';
+import splits from '../assets/splits.png';
 import type { ImageMetadata } from 'astro';
-// Extra screenshots: each image in src/assets/shots/ is shown under the hero,
+// Screenshots: each image in src/assets/shots/ is shown under the video,
 // in file-name order, with its alt text from shots/captions.json.
 import captions from '../assets/shots/captions.json';
 const shots = Object.entries(
@@ -23,6 +23,39 @@ const tarballName = `swarmd-${VERSION}-linux-x86_64.tar.gz`;
 const installCmd =
   `mkdir -p ~/.local/share/swarm/bin && cd ~/.local/share/swarm/bin && curl -fsSLO ${linuxTarball('x86_64')}` +
   ` && echo "${LINUX_SHA256_X86_64}  ${tarballName}" | sha256sum -c - && tar -xzf ${tarballName} && rm ${tarballName}`;
+
+const agentLoop = [
+  {
+    icon: 'start',
+    title: 'Start one per task',
+    body: 'New Agent (⌃⌘A), or swarmctl agent fix the login test. Each agent gets its own git worktree, branch and tab, so they never edit the same checkout.',
+  },
+  {
+    icon: 'needs',
+    title: 'See who needs you',
+    body: 'The agent board shows who is working, waiting or done, on this Mac and your servers. Approve, stop or reply without opening the tab.',
+  },
+  {
+    icon: 'check',
+    title: 'Let your tests go first',
+    body: 'Swarm runs your check when an agent finishes and shows how it went. One click sends the failures back to be fixed.',
+  },
+  {
+    icon: 'blocks',
+    title: 'Review beside the session',
+    body: 'Read the diff next to the terminal, comment on lines, and the agent that wrote them gets your comments.',
+  },
+  {
+    icon: 'merge',
+    title: 'Merge, or open a PR',
+    body: 'Merge into your branch and clear the worktree away, open a pull request with gh, or discard it all. Each asks first.',
+  },
+  {
+    icon: 'queue',
+    title: 'Race them, queue them',
+    body: 'Give Claude Code and Codex the same task and keep the better result. Or queue a file of tasks and have three run at a time.',
+  },
+];
 
 const features = [
   {
@@ -77,6 +110,14 @@ swarm.agent.board()`;
 
 const faq = [
   {
+    q: 'Which coding agents does Swarm work with?',
+    a: 'Claude Code and Codex, once Swarm → Set Up Coding Agents… has added its hooks, so they report what they are doing. Other agents run in tabs like any program, and appear on the board too if they report their state with the open Program Status Protocol (OSC 7501). Swarm starts the agents you have installed, with your own accounts. It has no model of its own and needs no Swarm account.',
+  },
+  {
+    q: 'Do several agents get in each other’s way?',
+    a: 'Not in your files: each task gets its own git worktree, a folder beside the repository on a new branch. A .swarm.lua in the repository can copy your .env, install dependencies and pick a free port for each one. The board tells you when two agents changed the same files, before you merge both.',
+  },
+  {
     q: 'Is Swarm a tmux alternative?',
     a: 'It solves the same problem, sessions that survive closing the terminal or losing the connection, without a multiplexer inside your terminal. Each session belongs to a background daemon, swarmd, and Swarm shows it as a native tab with its own scrollback, command blocks and completions. You can still run tmux inside a Swarm session if you like.',
   },
@@ -115,7 +156,7 @@ const software = {
   name: 'Swarm',
   alternateName: 'swarm-term',
   description:
-    'A macOS terminal where every tab is a persistent session owned by a background daemon, on your Mac or on a remote server over SSH.',
+    'A macOS terminal for coding agents like Claude Code and Codex: start them on tasks in git worktrees, see which needs you, then test, review and merge their work. Every tab is a persistent session, on your Mac or on a server over SSH.',
   url: 'https://swarm-term.com/',
   applicationCategory: 'DeveloperApplication',
   applicationSubCategory: 'Terminal emulator',
@@ -124,7 +165,7 @@ const software = {
   downloadUrl: DMG,
   image: 'https://swarm-term.com/og.png',
   offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' },
-  featureList: features.map((f) => f.title),
+  featureList: [...agentLoop, ...features].map((f) => f.title),
   sameAs: [REPO, APP_REPO],
 };
 
@@ -136,17 +177,17 @@ const faqPage = {
 ---
 
 <Base
-  title="Swarm terminal — persistent sessions for macOS, SSH and AI agents"
-  description="Swarm is a free macOS terminal with persistent sessions. Quit the app or lose Wi-Fi and your shells, builds, SSH sessions and AI coding agents like Claude Code keep running, like tmux, in native tabs."
+  title="Swarm — the macOS terminal for coding agents like Claude Code and Codex"
+  description="Run several coding agents at once: start Claude Code or Codex on tasks in git worktrees, see who needs you, then test, review and merge their work. Sessions keep running when you quit. Free for macOS."
   jsonLd={[software, faqPage]}
 >
   <section class="hero frame">
     <p class="label"><span class="live">●</span> v{VERSION} <span class="dim">·</span> macOS 13+ <span class="dim">·</span> apple silicon + intel</p>
-    <h1>Close the window.<br />The work keeps <span class="accent">running<span class="cursor" aria-hidden="true"></span></span></h1>
+    <h1>The macOS terminal for <span class="accent">coding agents<span class="cursor" aria-hidden="true"></span></span></h1>
     <p class="lede">
-      Swarm is a macOS terminal with persistent sessions: every tab is owned by a small background daemon, on your Mac
-      or on a server over SSH. Quit the app, lose Wi-Fi, update it: your shells, builds, servers and coding agents
-      like Claude Code are still there when you come back.
+      Start Claude Code, Codex or another agent on each task, in its own git worktree. See on one board who needs you,
+      let your tests check the work, then review and merge it. Quit the app or lose Wi-Fi: every tab is a persistent
+      session, on your Mac or on a server, so the agents keep going.
     </p>
     <div class="actions">
       <a class="btn primary" href={DMG}>
@@ -158,23 +199,43 @@ const faqPage = {
     </div>
     <div class="cmd" aria-label="Command line client">
       <span class="prompt">$</span>
-      <code>swarmctl ls --host my-server</code>
-      <button class="copy" data-copy="swarmctl ls --host my-server">copy</button>
+      <code>swarmctl agent -a claude,codex fix the login test</code>
+      <button class="copy" data-copy="swarmctl agent -a claude,codex fix the login test">copy</button>
     </div>
   </section>
 
   <section class="frame shot">
     <DemoVideo fig="fig. 1" />
-    <figure class="fig">
-      <div class="fig-bar"><span>[ fig. 2 · four sessions, one window ]</span><span>swarm {VERSION}</span></div>
-      <Image src={hero} alt="The Swarm app: a sidebar of four sessions (swarm-term, release, web, notes) beside a terminal showing git log, a passing cargo test and swarmctl ls." widths={[800, 1280, 1920, 2560]} sizes="(max-width: 1200px) 100vw, 1120px" />
-    </figure>
     {shots.map((shot, n) => (
       <figure class="fig">
-        <div class="fig-bar"><span>[ fig. {n + 3} · {shot.label} ]</span><span>swarm {VERSION}</span></div>
+        <div class="fig-bar"><span>[ fig. {n + 2} · {shot.label} ]</span><span>swarm {VERSION}</span></div>
         <Image src={shot.src} alt={shot.alt} widths={[800, 1280, 1920, 2560]} sizes="(max-width: 1200px) 100vw, 1120px" />
       </figure>
     ))}
+  </section>
+
+  <section class="section">
+    <div class="frame">
+      <p class="label"># agents <span class="dim">[ from task to merge ]</span></p>
+      <h2>Several agents, one place to look</h2>
+      <p class="lede">
+        One agent is easy to follow. With four, you need to know which is waiting, whose work passes the tests, and what
+        is safe to merge. Swarm works with the agents you already have installed.
+      </p>
+      <div class="grid">
+        {agentLoop.map((f) => (
+          <article class="cell">
+            <span class={`glyph ${f.icon}`} aria-hidden="true"></span>
+            <h3>{f.title}</h3>
+            <p>{f.body}</p>
+          </article>
+        ))}
+      </div>
+      <div class="actions more-agents">
+        <a class="btn" href="/blog/coding-agents/">How to run several agents</a>
+        <a class="btn" href="/docs/#agents">Agent docs</a>
+      </div>
+    </div>
   </section>
 
   <section class="section">
@@ -183,7 +244,8 @@ const faqPage = {
       <h2>The window is just a view</h2>
       <p class="lede">
         Shells don't belong to the app. Each one lives in its own small process under <code class="mono">swarmd</code>,
-        which keeps its output. The app, or <code class="mono">swarmctl</code>, attaches and detaches as it likes.
+        which keeps its output. The app, or <code class="mono">swarmctl</code>, attaches and detaches as it likes. Close
+        the window, and the work keeps running.
       </p>
       <div class="diagram" role="img" aria-label="Swarm.app and swarmctl connect to swarmd on this Mac directly and to swarmd on a server over ssh; each swarmd owns one process per session, which owns the shell.">
         <div class="tier">
@@ -204,6 +266,15 @@ const faqPage = {
           </div>
         </div>
       </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="frame">
+      <figure class="fig">
+        <div class="fig-bar"><span>[ fig. {shots.length + 2} · a local and a remote session, side by side ]</span><span>swarm</span></div>
+        <Image src={splits} alt="The Swarm window split in two: a local zsh session on the left and, on the right, a session on a Linux server running the btm system monitor." widths={[800, 1280, 2000]} sizes="(max-width: 1200px) 100vw, 1120px" />
+      </figure>
     </div>
   </section>
 
@@ -337,6 +408,7 @@ const faqPage = {
     padding-top: 88px;
     padding-bottom: 48px;
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 24px;
   }
 
@@ -554,6 +626,51 @@ const faqPage = {
     inset: 6px 6px auto auto;
     width: 6px;
     height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+
+  .more-agents {
+    margin-top: 32px;
+  }
+
+  .glyph.start::after,
+  .glyph.check::after,
+  .glyph.merge::after,
+  .glyph.queue::after {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    color: var(--accent);
+    font-family: var(--mono);
+    font-size: 15px;
+  }
+
+  .glyph.start::after {
+    content: '+';
+  }
+
+  .glyph.check::after {
+    content: '✓';
+  }
+
+  .glyph.merge::after {
+    content: '⇥';
+  }
+
+  .glyph.queue::after {
+    content: '≡';
+  }
+
+  .glyph.needs {
+    border-radius: 50%;
+  }
+
+  .glyph.needs::after {
+    content: '';
+    position: absolute;
+    inset: 8px;
     border-radius: 50%;
     background: var(--accent);
   }

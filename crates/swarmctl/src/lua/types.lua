@@ -55,6 +55,7 @@
 ---@field cwd string?
 ---@field worktree string?
 ---@field branch string?
+---@field task string? What it was asked to do.
 
 ---@class swarm.ExecResult
 ---@field ok boolean
@@ -111,6 +112,7 @@
 ---@class swarm.WorktreeOptions
 ---@field copy string|string[]? Files git leaves out, copied from the repository (".env").
 ---@field setup string|false? A shell command run before the agent starts.
+---@field check string|false? A shell command that says whether an agent's work is good: the tests, say.
 ---@field teardown string|false? A shell command run before the worktree is removed.
 ---@field port boolean|integer? Sets PORT: a free one, or this one.
 ---@field base string? What the branch starts from.
@@ -169,7 +171,7 @@
 ---@field detail string?
 ---@field color swarm.Color?
 ---@field session swarm.SessionRef?
----@field buttons (string|{ id: string, label: string })[]?
+---@field buttons (string|{ id: string, label: string, input: string? })[]? With `input`, a placeholder, the button asks for a line of text first.
 
 ---@class swarm.Request
 ---@field method string
@@ -523,7 +525,7 @@ function swarm.focus(session) end
 ---@param session swarm.SessionRef?
 function swarm.zoom(session) end
 
----@param panel string|{ name: string, title: string?, items: (string|swarm.PanelItem)[], on_click?: fun(ev: { item: string, button: string? }) }
+---@param panel string|{ name: string, title: string?, items: (string|swarm.PanelItem)[], on_click?: fun(ev: { item: string, button: string?, input: string? }) }
 ---@param show false?
 function swarm.panel(panel, show) end
 
@@ -581,6 +583,7 @@ function swarm.agent.start(options) end
 ---@field files integer
 ---@field added integer
 ---@field removed integer
+---@field paths string[] Every file it touched.
 ---@field uncommitted string[] Files with changes that aren't committed.
 ---@field worktree string
 ---@field branch string
@@ -595,7 +598,7 @@ function swarm.agent.changes(session) end
 
 ---Merges an agent's branch into the one it started from, on this machine, and finishes the agent.
 ---@param session swarm.SessionRef|swarm.Session|swarm.AgentResult
----@param options { teardown: string|false? }?
+---@param options { teardown: string|false?, unchecked: boolean? }? `unchecked` merges even if its check didn't pass.
 ---@return { session: string?, merged: integer, into: string, worktree: string, branch: string, branch_deleted: boolean?, left: string? }? result
 ---@return string? why
 function swarm.agent.merge(session, options) end
@@ -606,6 +609,90 @@ function swarm.agent.merge(session, options) end
 ---@return { session: string?, worktree: string?, branch: string?, branch_deleted: boolean? }? result
 ---@return string? why
 function swarm.agent.discard(session, options) end
+
+---@class swarm.AgentCheck
+---@field ok boolean
+---@field summary string "passed" or "3 failed", say.
+---@field command string
+---@field output string?
+---@field current boolean Whether the files are still as they were checked.
+---@field at integer
+
+---Runs the check of an agent's worktree (`check` in swarm.agent.worktrees) and keeps the result.
+---@param session swarm.SessionRef|swarm.Session|swarm.AgentResult
+---@param options { command: string?, timeout: number? }?
+---@return swarm.AgentCheck? check
+---@return string? why
+function swarm.agent.check(session, options) end
+
+---How the last check went; nil when none has run.
+---@param session swarm.SessionRef|swarm.Session|swarm.AgentResult
+---@return swarm.AgentCheck?
+function swarm.agent.checked(session) end
+
+---Pushes an agent's branch and opens a pull request for it with `gh`, or updates the one it has.
+---@param session swarm.SessionRef|swarm.Session|swarm.AgentResult
+---@param options { title: string?, body: string?, base: string?, draft: boolean?, remote: string? }?
+---@return { url: string?, branch: string, base: string, updated: boolean }? pr
+---@return string? why
+function swarm.agent.pr(session, options) end
+
+---Starts several agents on the same task, each in a worktree of its own.
+---@param options swarm.AgentOptions|{ agents: string[] }
+---@return swarm.Session[]
+function swarm.agent.race(options) end
+
+---The other agents on the same task.
+---@param session swarm.SessionRef|swarm.Session|swarm.AgentResult
+---@return swarm.Session[]
+function swarm.agent.rivals(session) end
+
+---Merges one agent's work and deletes that of the others on the same task.
+---@param session swarm.SessionRef|swarm.Session|swarm.AgentResult
+---@param options { teardown: string|false?, unchecked: boolean? }?
+---@return table? result As swarm.agent.merge, with `discarded`: the others' names.
+---@return string? why
+function swarm.agent.keep(session, options) end
+
+---Files that several agents changed in the same repository, by session id.
+---@return table<string, { name: string, session: string, files: string[] }[]>
+function swarm.agent.overlaps() end
+
+---The tokens an agent used as of its last turn; nil when it doesn't say.
+---@param session swarm.SessionRef?
+---@return { context: integer, window: integer?, input: integer, cached: integer, output: integer, model: string?, summary: string }?
+function swarm.agent.usage(session) end
+
+---Adds a task for an agent to start on when fewer than `agents.limit` are working.
+---@param options string|{ prompt: string, agent: string|string[]|nil, cwd: string?, name: string?, here: boolean? }
+---@return integer id
+function swarm.agent.queue(options) end
+
+---@return { id: integer, prompt: string, agent: string, cwd: string, name: string?, error: string? }[]
+function swarm.agent.queued() end
+
+---Takes a task out of the queue.
+---@param id integer
+---@return table? task
+function swarm.agent.unqueue(id) end
+
+---Starts a queued task now, whatever the limit.
+---@param id integer
+---@return table? started
+---@return string? why
+function swarm.agent.start_queued(id) end
+
+---While it's paused, queued tasks don't start on their own, only with `start_queued`; `false` resumes it.
+---@param paused boolean?
+function swarm.agent.pause_queue(paused) end
+
+---@return boolean
+function swarm.agent.queue_paused() end
+
+---Starts queued tasks while fewer than the limit are working and the queue isn't paused.
+---@param options { limit: integer? }?
+---@return integer started
+function swarm.agent.run_queue(options) end
 
 ---A short name for a task, such as "fix-login-test"; with `cwd`, one not taken in the repository there (`true`: the current folder).
 ---@param task string

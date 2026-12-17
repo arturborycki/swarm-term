@@ -5,6 +5,7 @@ import { DMG, LINUX_SHA256_AARCH64, LINUX_SHA256_X86_64, VERSION, linuxTarball }
 const toc = [
   ['install', 'Install'],
   ['sessions', 'Sessions and tabs'],
+  ['agents', 'Coding agents'],
   ['navigate', 'Get around'],
   ['remote', 'Remote hosts'],
   ['server-install', 'Install on a server yourself'],
@@ -16,7 +17,7 @@ const toc = [
 ];
 ---
 
-<Base title="Swarm docs: install, persistent sessions, SSH hosts and swarmctl" description="How to install Swarm on macOS, keep terminal sessions running after you close the app, attach to sessions on remote servers over SSH, and script them with swarmctl.">
+<Base title="Swarm docs: coding agents, persistent sessions, SSH hosts and swarmctl" description="How to install Swarm on macOS, run coding agents like Claude Code and Codex on tasks in git worktrees, keep sessions running after you close the app, and use remote servers over SSH.">
   <div class="frame docs">
     <aside>
       <p class="label"># docs <span class="dim">[ {VERSION} ]</span></p>
@@ -86,34 +87,6 @@ const toc = [
         To type into several panes at once, choose <strong>Edit → Synchronize Inputs</strong>: every pane in this tab
         (⌥⌘I) or in all tabs gets what you type, until you turn it off there. A link icon on the tab shows that it's on.
       </p>
-      <h3 id="new-agent">Start an agent on a task</h3>
-      <p>
-        <strong>File → New Agent…</strong> (⌃⌘A) asks for a task and starts Claude Code, Codex or another agent on it,
-        in a tab named after the task. In a git repository the agent works in a worktree of its own, a folder beside the
-        repository on a new branch, so several can work at once without touching your files or each other's. From a
-        shell in the repository:
-      </p>
-      <pre class="term"><span class="p">$</span> swarmctl agent fix the login test</pre>
-      <p>
-        <code>--agent codex</code> starts another agent and <code>--here</code> works in the folder itself. A new
-        worktree has only what's in git: a <code>.swarm.lua</code> in the repository can copy your <code>.env</code>,
-        install dependencies and pick a free port first (see <a href="/docs/lua/#worktrees">Worktrees</a>).
-      </p>
-      <h3 id="agent-board">Agent board</h3>
-      <p>
-        <strong>View → Agent Board</strong> lists the coding agents beside your sessions: who is working, who needs you
-        and who is done. Agents on a connected host have a board of their own below it. Click one to go to it, or use{' '}
-        <strong>Approve</strong> and <strong>Stop</strong> from where you are. It stays on, the next time you open Swarm
-        too, until you turn it off. Agents appear once they report their state: see{' '}
-        <a href="#program-status">Program status</a>.
-      </p>
-      <p>
-        An agent on this Mac that worked in its own worktree also has <strong>Review</strong>, which shows its changes
-        beside your sessions, <strong>Merge…</strong>, which merges its branch into the one it started from and clears
-        the worktree away, and <strong>Discard…</strong>, which deletes its work. Merge and Discard ask again before
-        they do it. Merging stays on this Mac (nothing is pushed), waits for the agent to commit its files, and leaves
-        your branch as it was if there's a conflict.
-      </p>
       <h3 id="code-review">Code review</h3>
       <p>
         <strong>Toggle Code Review</strong> (⇧⌘+, or in the command palette) opens the changes in the git repository of
@@ -182,6 +155,85 @@ run = "tail -f /var/log/app.log"</pre>
       <p>
         <strong>View → Import Theme…</strong> turns an iTerm2 color preset (<code>.itermcolors</code>) or a Ghostty theme
         file into a Swarm theme and switches to it.
+      </p>
+
+      <h2 id="agents">Coding agents</h2>
+      <p>
+        Swarm runs the coding agents you have installed, such as Claude Code and Codex, and helps you keep up with
+        several: start each on a task in its own git worktree, see who needs you, test and review what they did, then
+        merge it. <a href="/blog/coding-agents/">This post</a> goes through it step by step, with a video.
+      </p>
+      <h3 id="agent-setup">Set up Claude Code and Codex</h3>
+      <p>
+        Choose <strong>Swarm → Set Up Coding Agents…</strong>, or run <code>swarmctl agents install</code>, once. The agents
+        then report to Swarm when they're working, waiting for you or done; <a href="#program-status">Program status</a>{' '}
+        says what it changes and how other agents can do the same. Codex reports only the end of each turn.
+      </p>
+      <h3 id="new-agent">Start an agent on a task</h3>
+      <p>
+        <strong>File → New Agent…</strong> (⌃⌘A) asks for a task and starts Claude Code, Codex or another agent on it,
+        in a tab named after the task. In a git repository the agent works in a worktree of its own, a folder beside the
+        repository on a new branch, so several can work at once without touching your files or each other's. From a
+        shell in the repository:
+      </p>
+      <pre class="term"><span class="p">$</span> swarmctl agent fix the login test</pre>
+      <p>
+        <code>--agent codex</code> starts another agent and <code>--here</code> works in the folder itself. A new
+        worktree has only what's in git: a <code>.swarm.lua</code> in the repository can copy your <code>.env</code>,
+        install dependencies and pick a free port first (see <a href="/docs/lua/#worktrees">Worktrees</a>).
+      </p>
+      <p>
+        <strong>The same task, two agents:</strong> choose both in New Agent, or{' '}
+        <code>swarmctl agent -a claude,codex …</code>. Each works in its own worktree. <strong>Keep…</strong> on the board
+        merges the one you prefer and deletes the other's work, after asking.
+      </p>
+      <p>
+        <strong>A queue:</strong> <strong>Add to Queue</strong>, or <code>swarmctl agent --queue …</code>, keeps a task
+        until fewer than three agents are working (<code>swarm.set("agents.limit", 5)</code> changes that).{' '}
+        <code>swarmctl queue add tasks.txt</code> adds a file of them, one per line. The agent board starts them, so leave
+        it on. <strong>Pause Queue</strong> on the board makes tasks wait until you press <strong>Start Now</strong> on one
+        or resume the queue. Pressing <strong>Start Now</strong> while three are working starts one more.
+      </p>
+      <h3 id="agent-board">Agent board</h3>
+      <p>
+        <strong>View → Agent Board</strong> lists the coding agents beside your sessions: who is working, who needs you
+        and who is done. Agents on a connected host have a board of their own below it. Click one to go to it, or use{' '}
+        <strong>Approve</strong> and <strong>Stop</strong> from where you are. It stays on, the next time you open Swarm
+        too, until you turn it off. Agents appear once they <a href="#agent-setup">report their state</a>.
+      </p>
+      <p>
+        An agent on this Mac that worked in its own worktree also has <strong>Review</strong>, which shows its changes
+        beside your sessions, <strong>Merge…</strong>, which merges its branch into the one it started from and clears
+        the worktree away, and <strong>Discard…</strong>, which deletes its work. Merge and Discard ask again before
+        they do it. Merging stays on this Mac (nothing is pushed), waits for the agent to commit its files, and leaves
+        your branch as it was if there's a conflict.
+      </p>
+      <ul>
+        <li>
+          <strong>Reply…</strong> sends the agent a message without opening its tab.
+        </li>
+        <li>
+          <strong>Review comments:</strong> in the review, comment on lines and choose <strong>Send to Agent</strong>: the
+          agent that did the work gets them as one message.
+        </li>
+        <li>
+          <strong>Checks:</strong> say how to test the project with <code>check = "npm test"</code> in its{' '}
+          <a href="/docs/lua/#checks-and-pull-requests"><code>.swarm.lua</code></a>. The board runs it when an agent is
+          done, shows whether it passed, and <strong>Send Failures</strong> has the agent fix them. The result counts only
+          for the files it ran on; after a change, choose <strong>Check Again</strong>.
+        </li>
+        <li>
+          <strong>Create PR…</strong> pushes the branch to <code>origin</code> and opens a pull request with the GitHub CLI,{' '}
+          <code>gh</code>, after asking. When the agent has done more, <strong>Update PR</strong> pushes it.
+        </li>
+        <li>
+          The board also says when two agents changed the same files, and how many tokens an agent has in its context and
+          has written, as of its last turn.
+        </li>
+      </ul>
+      <p>
+        Agents on a connected host have Approve, Stop and Reply on their board. Reviewing, merging and the queue are for
+        agents on this Mac. In scripts, all of it is under <a href="/docs/lua/#coding-agents"><code>swarm.agent</code></a>.
       </p>
 
       <h2 id="navigate">Get around</h2>
@@ -399,6 +451,7 @@ tar -xzf swarmd-{VERSION}-linux-x86_64.tar.gz && rm swarmd-{VERSION}-linux-x86_6
           <tr><td><code>swarmctl workspace save api</code></td><td>Keep the app's open tabs with their panes, folders and running commands; <code>workspace restore api</code> starts them again.</td></tr>
           <tr><td><code>swarmctl ports --free 3000</code></td><td>Stop the program of yours that holds a port.</td></tr>
           <tr><td><code>swarmctl agent fix the login test</code></td><td>Start a coding agent on a task, in a git worktree and tab of its own (see <a href="#new-agent">Start an agent on a task</a>).</td></tr>
+          <tr><td><code>swarmctl queue</code></td><td>Tasks waiting for an agent; <code>add FILE</code>, <code>start</code>, <code>rm</code>, <code>pause</code>, <code>resume</code> and <code>run</code> too.</td></tr>
           <tr><td><code>swarmctl board</code></td><td>Show the <a href="#agent-board">agent board</a> in the app until Ctrl-C.</td></tr>
           <tr><td><code>swarmctl ask why did this fail</code></td><td>Ask Claude about this session's output. Uses Claude Code, and sends it that text.</td></tr>
           <tr><td><code>swarmctl do watch.lua</code></td><td>Run a Lua script that drives sessions and reacts to their events, or a custom action from <code>init.lua</code> (see <a href="#lua">Lua</a>).</td></tr>
@@ -608,6 +661,12 @@ rsync -a ~/Photos backup:/photos &amp;&amp; status done "Photos synced" || statu
   .files span {
     color: var(--ink-3);
     font-size: 13px;
+  }
+
+  @media (max-width: 599px) {
+    td code {
+      overflow-wrap: anywhere;
+    }
   }
 
   .files code {

@@ -5,6 +5,7 @@
 //! The API is the `swarm` table. See `docs/LUA.md` for the reference.
 
 pub mod config;
+mod crew;
 mod events;
 mod exec;
 mod extras;
@@ -1387,7 +1388,9 @@ impl Runtime {
         lua.load(PRELUDE).set_name("=swarm").call::<()>(raw.clone())?;
         lua.load(extras::PRELUDE).set_name("=swarm").call::<()>(raw.clone())?;
         more::install(lua, &raw, &self.state)?;
-        lua.load(more::PRELUDE).set_name("=swarm").call::<()>(raw)?;
+        lua.load(more::PRELUDE).set_name("=swarm").call::<()>(raw.clone())?;
+        crew::install(lua, &raw, &self.state)?;
+        lua.load(crew::PRELUDE).set_name("=swarm").call::<()>(raw)?;
         Ok(())
     }
 }
@@ -1728,7 +1731,8 @@ async fn exec_session(lua: &Lua, st: &Shared, cmd: Value, opts: Option<Table>) -
         Ok(i) => i,
         Err(e) => return fail(format!("{what}: {e:#}")),
     };
-    let deadline = Instant::now() + timeout;
+    let started = Instant::now();
+    let deadline = started + timeout;
     let mut timed_out = false;
     let mut code = -1;
     loop {
@@ -1747,7 +1751,9 @@ async fn exec_session(lua: &Lua, st: &Shared, cmd: Value, opts: Option<Table>) -
             tokio::time::sleep(Duration::from_millis(200)).await;
             break;
         }
-        idle_until(st, tokio::time::sleep(Duration::from_millis(40)), None).await;
+        // Often at first, for short commands; a long one doesn't need it.
+        let pause = (started.elapsed() / 20).clamp(Duration::from_millis(40), Duration::from_secs(1));
+        idle_until(st, tokio::time::sleep(pause), None).await;
     }
     let text = crate::history_text(&client, &info.id).await.unwrap_or_default();
     let _ = client.remove(&info.id).await;

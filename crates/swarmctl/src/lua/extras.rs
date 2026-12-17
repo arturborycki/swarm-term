@@ -830,6 +830,7 @@ function agent.list()
       a.cwd = s.cwd
       a.worktree = s.meta and s.meta["agent.worktree"]
       a.branch = s.meta and s.meta["agent.branch"]
+      a.task = s.meta and s.meta["agent.task"]
       table.insert(out, a)
     end
   end
@@ -838,14 +839,14 @@ end
 
 -- Options for worktrees from init.lua and project files: the last one that covers a repository counts.
 local worktrees = {}
-local worktree_options = { copy = true, setup = true, teardown = true, port = true, base = true }
+local worktree_options = { copy = true, setup = true, check = true, teardown = true, port = true, base = true }
 
 function agent.worktrees(o)
   if type(o) ~= "table" then return raw.mistake("swarm.agent.worktrees: expected a table of options") end
   local def = {}
   for k, v in pairs(o) do
     if worktree_options[k] then def[k] = v
-    elseif k ~= "dir" then return raw.mistake("swarm.agent.worktrees: no option " .. tostring(k) .. " (dir, copy, setup, teardown, port, base)") end
+    elseif k ~= "dir" then return raw.mistake("swarm.agent.worktrees: no option " .. tostring(k) .. " (dir, copy, setup, check, teardown, port, base)") end
   end
   -- A repository's file speaks for that repository only.
   def.dir = raw.project_dir() or (o.dir and raw.real_path(o.dir))
@@ -949,6 +950,7 @@ function agent.start(o)
     from = from or trim(swarm.exec({ "git", "branch", "--show-current" }, { cwd = root }).stdout)
     if from ~= "" then meta["agent.base"] = from end
     if opt("copy") then copy_files(opt("copy"), root, path) end
+    if opt("check") then meta["agent.check"] = opt("check") end
     if opt("teardown") then meta["agent.teardown"] = opt("teardown") end
     setup = opt("setup")
     local env = { SWARM_REPO = root }
@@ -960,9 +962,20 @@ function agent.start(o)
     o = setmetatable({ env = env }, { __index = o })
   end
   if o.quiet then meta.quiet = "1" end
+  if o.prompt then
+    local task = trim(o.prompt)
+    meta["agent.task"] = #task > 1000 and task:sub(1, utf8.offset(task, 0, 1001) - 1) or task
+  end
   local words = { program }
   for _, a in ipairs(o.args or {}) do table.insert(words, q(a)) end
-  if o.prompt then table.insert(words, q(o.prompt)) end
+  if o.prompt then
+    local prompt = trim(o.prompt)
+    -- A command line is one line: printf puts the others back.
+    if prompt:find("\n", 1, true) then
+      prompt = prompt:gsub("\r", ""):gsub("\\", "\\\\"):gsub("\n", "\\n")
+      table.insert(words, '"$(printf %b ' .. q(prompt) .. ')"')
+    else table.insert(words, q(prompt)) end
+  end
   local line = table.concat(words, " ")
   -- The setup runs in the session, where its output can be seen; the agent starts if it worked.
   if setup then line = q(raw.swarmctl) .. " agent-setup " .. q(kind) .. " " .. q(setup) .. " && " .. line end
@@ -973,6 +986,11 @@ end
 
 function agent.send(session, text)
   if type(session) == "table" then text = session.text; session = session.session end
+  text = trim(text):gsub("[%c]", function(c) return (c == "\n" or c == "\t") and c or "" end)
+  if text:find("\n", 1, true) then
+    -- As a paste, so that the first line isn't sent on its own.
+    text = "\27[200~" .. text .. "\27[201~"
+  end
   swarm.send{ session = session, text = text }
   swarm.sleep(0.15)
   swarm.send{ session = session, text = "", enter = true }
@@ -1029,6 +1047,7 @@ local function work_of(session, o)
 end
 
 local function count(n, what) return n .. " " .. what .. (n == 1 and "" or "s") end
+raw.agent_work = { of = work_of, git_error = git_error, trim = trim, count = count }
 
 -- What an agent did in its worktree, against the branch it started from.
 function agent.changes(session)
@@ -1038,12 +1057,18 @@ function agent.changes(session)
   if not w.base then return nil, w.root .. " has no branch checked out" end
   local left = swarm.exec({ "git", "status", "--porcelain" }, { cwd = w.path })
   if not (left and left.ok) then return nil, "git status in " .. w.path .. ": " .. git_error(left) end
-  local c = { worktree = w.path, branch = w.branch, base = w.base, repo = w.root, commits = 0, files = 0, added = 0, removed = 0, uncommitted = {} }
-  for line in left.stdout:gmatch("[^\n]+") do table.insert(c.uncommitted, line:sub(4)) end
+  local c = { worktree = w.path, branch = w.branch, base = w.base, repo = w.root, commits = 0, files = 0, added = 0, removed = 0, uncommitted = {}, paths = {} }
+  local seen = {}
+  local function touched(f) if not seen[f] then seen[f] = true table.insert(c.paths, f) end end
+  for line in left.stdout:gmatch("[^\n]+") do
+    table.insert(c.uncommitted, line:sub(4))
+    touched(line:sub(4))
+  end
   local ahead = swarm.exec({ "git", "rev-list", "--count", w.base .. "..HEAD" }, { cwd = w.path })
   if not ahead.ok then return nil, "git rev-list: " .. git_error(ahead) end
   c.commits = math.tointeger(tonumber(trim(ahead.stdout))) or 0
-  for added, removed in swarm.exec({ "git", "diff", "--numstat", w.base .. "...HEAD" }, { cwd = w.path }).stdout:gmatch("([%d-]+)\t([%d-]+)\t[^\n]+") do
+  for added, removed, file in swarm.exec({ "git", "diff", "--no-renames", "--numstat", w.base .. "...HEAD" }, { cwd = w.path }).stdout:gmatch("([%d-]+)\t([%d-]+)\t([^\n]+)") do
+    touched(file)
     c.files = c.files + 1
     c.added = c.added + (math.tointeger(tonumber(added)) or 0)
     c.removed = c.removed + (math.tointeger(tonumber(removed)) or 0)
@@ -1068,6 +1093,12 @@ function agent.merge(session, o)
   if #c.uncommitted > 0 then return nil, count(#c.uncommitted, "file") .. " not committed in " .. w.path end
   if c.commits == 0 then return nil, "nothing to merge" end
   local on = trim(swarm.exec({ "git", "branch", "--show-current" }, { cwd = w.root }).stdout)
+  if w.session.meta["agent.check"] and not w.options.unchecked then
+    local checked = agent.checked(w.session.id)
+    if not checked then return nil, "its check hasn't run (swarm.agent.check, or unchecked = true)" end
+    if not checked.current then return nil, "its files changed since its check ran" end
+    if not checked.ok then return nil, "its check " .. checked.summary end
+  end
   if on ~= w.base then return nil, w.root .. " is on " .. (on ~= "" and on or "no branch") .. ", not " .. w.base end
   local quiet = { GIT_TERMINAL_PROMPT = "0", GIT_EDITOR = "true" }
   local r = swarm.exec({ "git", "merge", "--no-edit", w.branch }, { cwd = w.root, env = quiet })
