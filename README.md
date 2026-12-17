@@ -30,8 +30,11 @@ brew install --cask arturborycki/swarm/swarm
   server they also keep going while your Mac sleeps.
 - **A branch and a tab per task:** File → New Agent… (⌃⌘A), or `swarmctl agent
   fix the login test`, starts an agent in a new git worktree. The agent board
-  shows what each one did: review the diff, merge it into your branch, or
-  discard it.
+  runs your tests on what each one did and shows how it went: send failures or
+  review comments back, then merge it, open a pull request, or discard it.
+- **Many at once:** give Claude Code and Codex the same task and keep the better
+  result, or queue ten tasks and have three run at a time. The board warns when
+  two agents change the same files and shows how full their context is.
 - **Local or remote:** sessions run on this Mac or on Linux and macOS hosts
   through your own ssh setup. The app installs `swarmd` on a host itself and
   reconnects after sleep or network drops.

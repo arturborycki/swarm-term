@@ -222,6 +222,7 @@ warnings, so one file works with older and newer versions.
 |---|---|
 | `keys.prefix` | `"off"`, `"ctrl-b"`, `"ctrl-a"`: tmux-style prefix keys |
 | `keys.defaults` | `false` drops every default shortcut of the app |
+| `agents.limit` | how many agents work at once (3) before tasks in the queue wait |
 | `resume.defaults` | `false` turns off the built-in resume rules |
 | `resume.trust.<agent>` | `false` never resumes that agent, or any other program by its name; `true` turns its rule back on |
 | `resume.trust.<agent>.dir` | a folder (or list): resume only there and below |
@@ -605,6 +606,12 @@ themselves.
 | `swarm.agent.changes(s)` | what it did in its worktree: the branch, its base, commits and uncommitted files |
 | `swarm.agent.merge(s[, opts])` | merge its branch into the one it started from and finish it (see [Worktrees](#worktrees)) |
 | `swarm.agent.discard(s[, opts])` | end it and delete its worktree and branch, whatever is in them |
+| `swarm.agent.check(s)`, `swarm.agent.checked(s)` | run the check of its worktree, or read how the last one went (see [Checks](#checks-and-pull-requests)) |
+| `swarm.agent.pr(s[, { title, body, base, draft }])` | push its branch and open a pull request with `gh`, or update the one it has |
+| `swarm.agent.race{ agents = { "claude", "codex" }, prompt, … }` | several agents on one task, each in its own worktree; `rivals(s)` are the others, and `keep(s)` merges one and deletes the others' work |
+| `swarm.agent.overlaps()` | by session id, the other agents that changed the same files: `{ name, session, files }` |
+| `swarm.agent.usage(s)` | tokens as of its last turn: `context`, `window` (Codex), `output`, `input`, `cached`, `model`, and a `summary` |
+| `swarm.agent.queue{ prompt, agent, cwd, name, here }` | add a task to the [queue](#the-queue); `queued()`, `unqueue(id)`, `start_queued(id)` and `run_queue()` work on it |
 | `swarm.agent.name_for(task[, cwd])` | a short name for a task, such as `fix-login-test`; with a folder (or `true`, this one), one not taken in that repository |
 | `swarm.agent.state([s])` | `agent`, `state`, `kind`, `msg`, or nil when no agent is there |
 | `swarm.agent.list()` | every session with an agent, with `cwd`, `worktree`, `branch` |
@@ -627,6 +634,7 @@ swarm.agent.worktrees{
   copy     = { ".env", "config/local.json" },   -- files git leaves out, from the repository
   setup    = "npm ci",                           -- runs in the agent's session before it starts
   port     = true,                               -- sets PORT to a free one
+  check    = "npm test",                         -- says whether the work is good
   teardown = "docker compose down -v",           -- runs before the worktree is removed
 }
 ```
@@ -659,8 +667,51 @@ and commits that were never merged. It doesn't ask, so ask first.
 
 From a shell, `swarmctl agent fix the login test` starts Claude Code on a task
 in a worktree and tab named after it (`--agent codex` for another agent,
-`--here` to work in the folder itself). **File → New Agent…** (⌃⌘A) does the
-same in the app.
+`--agent claude,codex` for both on the same task, `--here` to work in the folder
+itself). **File → New Agent…** (⌃⌘A) does the same in the app.
+
+### Checks and pull requests
+
+`check` is a shell command that passes when an agent's work is good, such as the
+tests. The agent board runs it in the worktree when the agent is done, with
+your shell's setup, `SWARM_REPO` and `PORT`, and shows how it went:
+"check passed" or, for test runners it knows, "3 failed". **Send Failures**
+gives the agent the end of the output to fix. `swarm.agent.check(s)` runs it
+from a script and returns `ok`, `summary` and `output`;
+`swarm.agent.checked(s)` is the last result, and its `current` is false once
+the files changed.
+
+`swarm.agent.merge(s)` refuses an agent whose check hasn't passed on the files
+as they are, unless `unchecked = true`. It checks the agent's branch, not the
+result of merging it.
+
+`swarm.agent.pr(s)` pushes the branch to `origin` and opens a pull request with
+the [GitHub CLI](https://cli.github.com), titled after the commit or the task.
+Called again, it pushes the new commits.
+
+```lua
+local r = swarm.agent.run{ worktree = "fix-login", prompt = "fix the login test, then commit" }
+local c = swarm.agent.check(r)
+if c and not c.ok then swarm.agent.send(r.session.id, "The tests fail:\n" .. c.output) end
+```
+
+### The queue
+
+Tasks can wait until there's an agent's place for them: `swarmctl agent
+--queue fix the login test`, **Add to Queue** in New Agent, or
+`swarm.agent.queue`. The agent board starts them in order while fewer than
+`agents.limit` (3) agents on this machine are working or waiting for you.
+
+```
+swarmctl queue                     # what's waiting
+swarmctl queue add tasks.txt       # one task per line; -a codex, --cwd DIR
+swarmctl queue start 3             # now, whatever the limit
+swarmctl queue rm 3
+swarmctl queue run                 # without the board, until all have started
+```
+
+A task that couldn't start stays, with the reason. The queue is kept across
+restarts.
 
 ### Other agents
 
@@ -924,14 +975,15 @@ swarm.panel{ name = "deploys", title = "Deploys",
 Call it again with the same `name` to change it; `swarm.panel(name, false)`
 takes it away, and so does the end of the script. An item has `text`, `detail`,
 `color` (`red`, `green`, `yellow`, `blue`, `magenta`, `cyan`), `session` (a
-click shows it) and up to four `buttons`: labels, or `{ id, label }`.
-`on_click(ev)` gets `ev.item` and `ev.button` (nil for the item itself).
+click shows it) and up to six `buttons`: labels, or `{ id, label, input }`.
+`on_click(ev)` gets `ev.item` and `ev.button` (nil for the item itself). A
+button with an `input`, a placeholder, asks for text first, which is `ev.input`.
 "Show or hide script panels" is in the palette, and `panel.toggle` is its name
 for a key.
 
 `swarm.agent.board()` is a panel of the coding agents on this machine, with
-buttons to approve and stop them, and to review, merge or discard what one did
-in its worktree. **View → Agent Board** shows it without a script, with one for
+buttons to approve, stop and reply to them, and to review, merge or discard what
+one did in its worktree. It also runs the [queue](#the-queue). **View → Agent Board** shows it without a script, with one for
 each connected host that has agents, and keeps it on until you turn it off;
 `swarmctl board` shows it until Ctrl-C (`--hide-empty`: no panel while there are
 no agents). A script can also draw it, with a title of its own, say:

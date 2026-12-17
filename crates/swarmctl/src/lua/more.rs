@@ -960,7 +960,7 @@ swarm.agent.board = wrap("swarm.agent.board", function(o)
           asking[id] = b
         elseif b == "review" then
           local c = swarm.agent.changes(id)
-          if c then swarm.app.perform("review.open", { session = id, path = c.worktree, base = c.base, agent = a.agent, name = a.name }) end
+          if c then swarm.app.perform("review.open", { session = id, path = c.worktree, base = c.base }) end
         elseif b == "commit" or b == "reply" or b == "failures" then
           -- Again: what it says now, and that it's still the agent that reads it.
           local now, s = swarm.agent.state(id), swarm.session(id)
