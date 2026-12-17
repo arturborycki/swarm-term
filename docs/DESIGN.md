@@ -720,6 +720,7 @@ How the reattach budget is met: not by tail-first rendering (Warp's block list c
 
 - Local socket in `$XDG_RUNTIME_DIR/swarm/` (macOS: `$TMPDIR/swarm-$UID/`), dir `0700`, socket `0600`; verify peer uid via `SO_PEERCRED` / `getpeereid` and reject mismatches.
 - No network listener by default. Remote access is only through ssh as the same user.
+- The daemon calls out only if an iPad was registered (`swarmd push`, off by default): ids and a word such as `permission`, never names or output (IPAD.md §9).
 - Ring buffers live in memory only; no scrollback on disk by default (secrets). Spill-to-disk is opt-in and encrypted with a key that never leaves the session's shim (see "Scrollback beyond 16 MB").
 - Env passed to new sessions is filtered (don't forward GUI-specific vars like `SSH_AUTH_SOCK` of the laptop to a remote host unless asked).
 - **Dependency audit (2026-11-01, before 0.1):** Dependabot alerts are on for both repos, and `cargo audit` was run on both lockfiles.
