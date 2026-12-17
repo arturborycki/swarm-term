@@ -1,0 +1,298 @@
+import SwiftUI
+
+struct MainView: View {
+    @Environment(AppModel.self) private var model
+    @State private var host: Host.ID?
+    @State private var session: String?
+    @State private var editing: Host?
+    @State private var showKey = false
+    @State private var columns = NavigationSplitViewVisibility.all
+
+    var body: some View {
+        NavigationSplitView(columnVisibility: $columns) {
+            HostList(selection: $host, editing: $editing, showKey: $showKey)
+        } content: {
+            if let open = model.open {
+                SessionList(connection: open, selection: $session)
+            } else {
+                ContentUnavailableView("No host open", systemImage: "server.rack", description: Text("Choose a host, or add one."))
+            }
+        } detail: {
+            if let open = model.open, let session {
+                TerminalScreen(connection: open, id: session)
+                    .id(session)
+            } else {
+                ContentUnavailableView("No session open", systemImage: "terminal")
+            }
+        }
+        .onChange(of: host) { _, id in
+            session = nil
+            model.select(model.store.hosts.first { $0.id == id })
+        }
+        .onChange(of: session) { _, id in
+            if id != nil { columns = .detailOnly }
+        }
+        .sheet(item: $editing) { HostEditor(host: $0, saved: { saved in
+            if saved.id == host { model.select(saved) }
+        }) }
+        .sheet(isPresented: $showKey) { KeyView() }
+    }
+}
+
+struct HostList: View {
+    @Environment(AppModel.self) private var model
+    @Binding var selection: Host.ID?
+    @Binding var editing: Host?
+    @Binding var showKey: Bool
+
+    var body: some View {
+        List(selection: $selection) {
+            ForEach(model.store.hosts) { host in
+                VStack(alignment: .leading) {
+                    Text(host.title)
+                    Text(host.detail).font(.caption).foregroundStyle(.secondary)
+                }
+                .contextMenu { Button("Edit", systemImage: "pencil") { editing = host } }
+                .swipeActions {
+                    Button("Delete", role: .destructive) {
+                        if selection == host.id { selection = nil }
+                        model.store.remove(host)
+                    }
+                    Button("Edit") { editing = host }
+                }
+            }
+        }
+        .navigationTitle("Hosts")
+        .toolbar {
+            Button("Add Host", systemImage: "plus") { editing = Host() }
+            Button("This iPad’s Key", systemImage: "key") { showKey = true }
+        }
+    }
+}
+
+struct HostEditor: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @State var host: Host
+    @State private var port = ""
+    let saved: (Host) -> Void
+
+    private var valid: Bool {
+        !host.address.isEmpty && !host.user.isEmpty && UInt16(port) ?? 0 > 0
+            && !(host.address + host.user).contains { $0.isWhitespace }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                TextField("Name (optional)", text: $host.name)
+                Group {
+                    TextField("Address", text: $host.address).keyboardType(.URL)
+                    TextField("Port", text: $port).keyboardType(.numberPad)
+                    TextField("User", text: $host.user)
+                }
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                if host.trustedKey != nil {
+                    Section {
+                        Button("Forget Host Key", role: .destructive) { host.trustedKey = nil }
+                    } footer: {
+                        Text("The next connection shows the host’s key again. Do this only if you know why it changed.")
+                    }
+                }
+            }
+            .navigationTitle("Host")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        let moved = model.store.hosts.first { $0.id == host.id }.map { ($0.address, $0.port) != (host.address, UInt16(port) ?? 22) }
+                        host.port = UInt16(port) ?? 22
+                        // A key belongs to an address.
+                        if moved == true { host.trustedKey = nil }
+                        model.store.save(host)
+                        saved(host)
+                        dismiss()
+                    }
+                    .disabled(!valid)
+                }
+            }
+        }
+        .onAppear { port = String(host.port) }
+    }
+}
+
+/// The public key, to put on a host.
+struct KeyView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if let key = model.key, let line = try? authorizedKey(x963: key.x963, comment: "Swarm on \(UIDevice.current.name)") {
+                    Section {
+                        Text(line).font(.footnote.monospaced()).textSelection(.enabled)
+                        Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = line }
+                        ShareLink(item: line)
+                    } header: {
+                        Text("Add this line to ~/.ssh/authorized_keys on each host")
+                    } footer: {
+                        Text(key.inSecureEnclave
+                            ? "The private key was made in this iPad’s Secure Enclave and can’t leave it."
+                            : "No Secure Enclave here: the private key is in this device’s Keychain.")
+                    }
+                } else {
+                    Text(model.keyError ?? "No key")
+                }
+            }
+            .navigationTitle("This iPad’s Key")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("Done") { dismiss() } }
+        }
+    }
+}
+
+struct SessionList: View {
+    let connection: HostConnection
+    @Binding var selection: String?
+
+    var body: some View {
+        List(selection: $selection) {
+            let waiting = connection.sessions.filter(\.waits)
+            if !waiting.isEmpty {
+                Section("Waiting for you") { rows(waiting) }
+            }
+            Section(waiting.isEmpty ? "" : "Sessions") { rows(connection.sessions.filter { !$0.waits }) }
+        }
+        .overlay { ConnectionStatus(connection: connection) }
+        .navigationTitle(connection.host.title)
+        .toolbar {
+            Button("New Session", systemImage: "plus") {
+                Task { if let id = await connection.newSession() { selection = id } }
+            }
+            .disabled(connection.state != .connected)
+        }
+        .refreshable { await connection.refresh() }
+    }
+
+    private func rows(_ sessions: [Session]) -> some View {
+        ForEach(sessions, id: \.id) { SessionRow(session: $0).tag($0.id) }
+    }
+}
+
+extension Session {
+    var waits: Bool { program?.state == .blocked }
+}
+
+struct SessionRow: View {
+    let session: Session
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline) {
+            // A shape and a color, never color alone.
+            Image(systemName: mark.0).foregroundStyle(mark.1).accessibilityLabel(mark.2)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(session.name).lineLimit(1)
+                Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            }
+        }
+    }
+
+    private var mark: (String, Color, String) {
+        if !session.running { return ("circle", .secondary, "Exited") }
+        switch session.program?.state {
+        case .blocked: return ("exclamationmark.circle.fill", .orange, "Waiting for you")
+        case .working: return ("circle.lefthalf.filled", .blue, "Working")
+        case .done: return ("checkmark.circle.fill", .green, "Done")
+        case .error: return ("xmark.octagon.fill", .red, "Failed")
+        case .idle, nil: return ("circle.fill", .secondary, "Running")
+        }
+    }
+
+    private var detail: String {
+        if !session.running { return session.exitCode.map { "exited \($0)" } ?? "ended" }
+        if let program = session.program {
+            let said = program.message ?? program.waitsFor ?? ""
+            return [program.app, said].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ": ")
+        }
+        return [session.foreground, session.cwd].compactMap { $0 }.joined(separator: " · ")
+    }
+}
+
+/// Covers the list with what's wrong, or the question to answer, when not connected.
+struct ConnectionStatus: View {
+    let connection: HostConnection
+
+    var body: some View {
+        switch connection.state {
+        case .connected:
+            if connection.sessions.isEmpty { ContentUnavailableView("No sessions", systemImage: "terminal") }
+        case .connecting, .suspended:
+            if connection.sessions.isEmpty { ProgressView("Connecting…") }
+        case .waiting(let reason):
+            message("Can’t reach the host", "wifi.exclamationmark", reason) {
+                Button("Try Now") { connection.connect() }
+            }
+        case .failed(let reason):
+            message("Can’t connect", "exclamationmark.triangle", reason) {
+                Button("Try Again") { connection.connect() }
+            }
+        case .askTrust(let key, let fingerprint):
+            message("New host", "lock.shield", "This host’s key is\n\(fingerprint)\nTrust it only if that’s what the host itself shows.") {
+                Button("Trust This Host") { connection.trust(key) }.buttonStyle(.borderedProminent)
+            }
+        }
+    }
+
+    private func message(_ title: String, _ image: String, _ text: String, @ViewBuilder action: () -> some View) -> some View {
+        ContentUnavailableView {
+            Label(title, systemImage: image)
+        } description: {
+            Text(text).textSelection(.enabled)
+        } actions: {
+            action()
+        }
+        .background(.background)
+    }
+}
+
+struct TerminalScreen: View {
+    let connection: HostConnection
+    let id: String
+
+    var body: some View {
+        let terminal = connection.terminal(for: id)
+        TerminalHost(view: terminal.view)
+            .background(.black)
+            .overlay(alignment: .top) {
+                if let note = note(terminal) {
+                    Text(note).font(.callout).padding(8).background(.thinMaterial, in: .capsule).padding()
+                }
+            }
+            .navigationTitle(connection.sessions.first { $0.id == id }?.name ?? "Session")
+            .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func note(_ terminal: TerminalController) -> String? {
+        if case .ended(let why) = terminal.state { return why }
+        switch connection.state {
+        case .connected: return terminal.state == .attaching ? "Opening…" : nil
+        case .connecting, .suspended: return "Reconnecting…"
+        case .waiting(let reason): return "Reconnecting… (\(reason))"
+        case .failed, .askTrust: return "Not connected"
+        }
+    }
+}
+
+struct TerminalHost: UIViewRepresentable {
+    let view: SessionTerminalView
+
+    func makeUIView(context: Context) -> SessionTerminalView {
+        Task { @MainActor in _ = view.becomeFirstResponder() }
+        return view
+    }
+
+    func updateUIView(_ view: SessionTerminalView, context: Context) {}
+}

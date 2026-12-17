@@ -1,0 +1,48 @@
+import Foundation
+import Observation
+
+struct Host: Codable, Identifiable, Hashable {
+    var id = UUID()
+    var name = ""
+    var address = ""
+    var port: UInt16 = 22
+    var user = ""
+    /// The key the user trusted, as an OpenSSH public key line.
+    var trustedKey: String?
+
+    var title: String { name.isEmpty ? address : name }
+    var detail: String { "\(user)@\(address)" + (port == 22 ? "" : ":\(port)") }
+}
+
+/// The hosts, in a file in the app's own folder. No secrets: the device key is in the Keychain.
+@MainActor @Observable
+final class HostStore {
+    private(set) var hosts: [Host] = []
+
+    private let file = URL.applicationSupportDirectory.appending(path: "hosts.json")
+
+    init() {
+        if let data = try? Data(contentsOf: file), let saved = try? JSONDecoder().decode([Host].self, from: data) {
+            hosts = saved
+        }
+    }
+
+    func save(_ host: Host) {
+        if let i = hosts.firstIndex(where: { $0.id == host.id }) {
+            hosts[i] = host
+        } else {
+            hosts.append(host)
+        }
+        write()
+    }
+
+    func remove(_ host: Host) {
+        hosts.removeAll { $0.id == host.id }
+        write()
+    }
+
+    private func write() {
+        try? FileManager.default.createDirectory(at: .applicationSupportDirectory, withIntermediateDirectories: true)
+        try? JSONEncoder().encode(hosts).write(to: file, options: [.atomic, .completeFileProtection])
+    }
+}
