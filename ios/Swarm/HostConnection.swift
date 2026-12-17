@@ -35,7 +35,7 @@ final class HostConnection: Identifiable {
     private(set) var daemon: Daemon?
 
     /// What the app does when a terminal wants something.
-    @ObservationIgnored var ask: (Question) -> Void = { _ in }
+    @ObservationIgnored var ask: (SessionRef, Question) -> Void = { _, _ in }
     @ObservationIgnored var typed: (SessionRef, Data) -> Void = { _, _ in }
     @ObservationIgnored var openLocal: (SessionRef, URL) -> Void = { _, _ in }
 

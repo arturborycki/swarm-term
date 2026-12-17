@@ -1,6 +1,6 @@
 # The Mac app's features on iPad
 
-Status: phases 1 and 2 are built, 3 and 4 are design (2026-12-16). How the app itself works, its security and what is built: [IPAD.md](IPAD.md).
+Status: phases 1 to 3 are built, 4 is design (2026-12-17). How the app itself works, its security and what is built: [IPAD.md](IPAD.md).
 
 ## 1. The host is the shell
 
@@ -48,9 +48,9 @@ Phases are those of section 5. What was checked and how: IPAD.md section 11.
 | Find in All Sessions (⇧⌘F) | The same, on the hosts (`Request::Search`); opens the session at the match | A | Built |
 | Activity view | The "Waiting for you" section, then failed and done | A | Built |
 | Watch read-only | **Peek**, in a row's menu, shows the live screen without attaching, so nothing is resized (`Request::Screen`). "Only Watch" attaches read-only | A | Built |
-| Layouts, `swarmctl up` | Choose a layout saved on the host and start it there | B | 3 |
+| Layouts, `swarmctl up` | Choose a layout saved on the host and start it there (`swarmctl up`, also on Linux). Its first tab opens as panes; the others are in the list, in the layout's group | B | Built |
 | Sessions that return after a reboot | Happens on the host; a switch on its page | B | Built |
-| Export as a page, record | Export through the share sheet. Recording: no | B | 3 |
+| Export as a page, record | The whole output as a web page or text, through the share sheet (`swarmctl dump`). Recording: no | B | Built |
 
 ### The terminal
 
@@ -58,8 +58,8 @@ Phases are those of section 5. What was checked and how: IPAD.md section 11.
 |---|---|---|---|
 | Splits | Two to four panes in landscape; drag a session from the list onto an edge | A | Built |
 | Synchronize Inputs | "Type in All Panes" | A | Built |
-| Several windows | iPadOS windows, one session each or the whole app | A | 3 |
-| Copy, paste, links, commit and path hints (⇧⌘H) | Selection and paste first; then hints on a hardware keyboard, and a tap on a link with a question first | – | Built; hints: 3 |
+| Several windows | iPadOS windows, for one session or the whole app, each with its own panes, which return with it. A session's terminal is in one window at a time; the others offer to take it | A | Built |
+| Copy, paste, links, commit and path hints (⇧⌘H) | Selection and paste; a tap on a link, with a question first; and letters on every link, path and commit, to type or to tap. Links open, the rest is copied, since the files are on the host | – | Built |
 | Screenshot to a remote agent (⌘V) | **Better here**: paste, drop from Photos or Files, or take a photo. Uploaded to the host, its path typed in | B | Built |
 | Blocks, completions, input editor | Not a port (that code can't be used, IPAD.md §8). From the shell's own marks (OSC 133): jump from prompt to prompt, copy one command's output. And a **compose box**: write several lines with autocorrect or dictation, then send | – | Built |
 | tmux-style prefix keys | Not planned; Cmd shortcuts instead | – | – |
@@ -75,7 +75,7 @@ Phases are those of section 5. What was checked and how: IPAD.md section 11.
 | New Agent: worktree, branch, tab | Form: host, repository, agent, task by typing or dictation. Runs on the host | C | Built |
 | Review the diff | Files and changes, read with a finger or the keyboard. `git diff` in the agent's worktree, whose path, branch and base are in the session's metadata already | B | Built |
 | Merge, discard | Buttons under the diff. Merge is refused, as on the Mac, while there are uncommitted files or a conflict. Discard asks | C | Built |
-| Pipelines, approval rules, Lua actions | Started from the iPad, run on a host that has Lua (a Mac). Not edited here | B | 3 |
+| Pipelines, approval rules, Lua actions | Started from the iPad, run on a host that has Lua (a Mac), in a session of their own: there they can ask, take hours, and go on without the iPad. Not edited here | B | Built |
 
 ### Around it
 
@@ -91,7 +91,7 @@ Phases are those of section 5. What was checked and how: IPAD.md section 11.
 | A shell on this machine | None on iPadOS. A small always-on host is the substitute | D | – |
 | Self-updates, default terminal, window glass | The App Store, and no equivalent | D | – |
 
-**What the iPad can do that the Mac app can't:** photograph a whiteboard or an error on another screen and hand it to an agent; dictate a task; read diffs on the sofa; approve from a widget's link in seconds; use Shortcuts and Siri ("start an agent on…"), which call the same functions as the buttons.
+**What the iPad can do that the Mac app can't:** photograph a whiteboard or an error on another screen and hand it to an agent; dictate a task; read diffs on the sofa; approve from a widget's link in seconds; use Shortcuts and Siri (built: start an agent, start a layout, open a session, show who waits), which call the same functions as the buttons. They open the app and wait for its lock. None approves: that takes seeing what's asked.
 
 ## 3. Screens
 
@@ -147,10 +147,10 @@ Sizes are relative: S, M, L.
 |---|---|---|
 | **1. Daily use** (built) | Leave the Mac at home and keep agents moving | All hosts at once (M) · agent cards with reply and stop (M), approve (S) · rename, end, groups, peek (S) · copy, paste, text size, themes (M) · images to agents (S) · compose box with dictation (S) · plus the release items in IPAD.md §10 |
 | **2. The whole loop** (built) | Start a task, review it, merge it, all from the iPad | New Agent (S) · diff, merge, discard (L) · splits (M) · browser pane and ports (M) · search and Go to Anything (M) · prompt marks (S) · host page (S) |
-| **3. Comfort** | Match habits from the Mac | Windows · layouts · hints · synchronized input · Lua actions · export · Shortcuts |
+| **3. Comfort** (built) | Match habits from the Mac | Windows · layouts · hints · Lua actions · export · Shortcuts |
 | **4. Reach** | Be told, without looking | Push relay, notifications, widget, Live Activity |
 
-**Recommended next:** a real iPad, with a hardware keyboard and a real agent (IPAD.md §11 lists what that would settle). Then several windows and layouts from phase 3.
+**Recommended next:** a real iPad, with a hardware keyboard and a real agent (IPAD.md §11 lists what that would settle). Then phase 4, which starts with the decision about the push relay.
 
 ## 6. Decisions to make
 

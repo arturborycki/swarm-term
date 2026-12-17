@@ -296,3 +296,55 @@ async fn files_ports_and_the_host_page() {
     t.conn.change_host(HostChange::Restore { on: true }).await.unwrap();
     assert_eq!(t.conn.host_info().await.unwrap().restore, Some(true));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn layouts_start_in_their_places_and_output_can_be_kept() {
+    let host = Running::new(true).await;
+    assert!(host.conn.layouts().await.unwrap().is_empty());
+    let dir = host.home.join(".config/swarm/layouts");
+    std::fs::create_dir_all(&dir).unwrap();
+    let layout = "[[tab]]\nname = \"one\"\nrun = \"echo it-is-$((40 + 2))\"\n[[tab.pane]]\nname = \"two\"\nsplit = \"down\"\n[[tab]]\nname = \"three\"\n";
+    std::fs::write(dir.join("my web.toml"), layout).unwrap();
+    std::fs::write(dir.join("broken.toml"), "[[tab]]\nnmae = 1").unwrap();
+    assert_eq!(host.conn.layouts().await.unwrap(), ["broken", "my web"]);
+
+    let started = host.conn.start_layout("my web".into()).await.unwrap();
+    assert_eq!(started.panes.iter().map(|p| (p.tab, p.down)).collect::<Vec<_>>(), [(0, false), (0, true), (1, false)]);
+    assert_eq!(started.elsewhere, 0);
+    let one = host.session(&started.panes[0].session).await;
+    assert_eq!((one.name.as_str(), one.group.as_deref()), ("one", Some("my web")));
+    // A second run is another set of sessions.
+    let again = host.conn.start_layout("my web".into()).await.unwrap();
+    assert!(again.panes.len() == 3 && again.panes.iter().all(|p| !started.panes.contains(p)));
+    assert!(host.conn.start_layout("broken".into()).await.unwrap_err().to_string().contains("nmae"));
+
+    host.until(&one.id, "output", |_, look| look.rows.iter().any(|r| r.contains("it-is-42"))).await;
+    let page = String::from_utf8(host.conn.export_output(one.id.clone(), ExportKind::Page).await.unwrap()).unwrap();
+    assert!(page.starts_with("<!doctype html>") && page.contains("it-is-42"));
+    let text = String::from_utf8(host.conn.export_output(one.id, ExportKind::Text).await.unwrap()).unwrap();
+    assert!(text.contains("it-is-42") && !text.contains('\u{1b}'));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lua_actions_run_in_a_session_of_their_own() {
+    let host = Running::new(true).await;
+    let lua = r#"
+swarm.action{ name = "greet", title = "Greet", args = { who = "string", n = "integer?" }, run = function(ctx, args)
+    local more = swarm.ui.input{ title = "More?" }
+    print(string.format("%s-%s-%s-%s", args.who, tostring(args.n), ctx.session_id, more))
+end }"#;
+    std::fs::write(host.home.join("init.lua"), lua).unwrap();
+    let actions = host.conn.actions(None).await.unwrap();
+    let greet = actions.iter().find(|a| a.name == "greet").expect("the action").clone();
+    assert_eq!(greet.inputs.iter().map(|i| (i.name.as_str(), i.optional)).collect::<Vec<_>>(), [("n", true), ("who", false)]);
+
+    let on = host.conn.create_shell(80, 24, None, None).await.unwrap().id;
+    let typed = |who: &str, n: &str| [("who".to_string(), who.to_string()), ("n".into(), n.into())].into();
+    assert!(host.conn.run_action(greet.clone(), None, typed("x", "y"), String::new(), 80, 24).await.is_err());
+    let ran = host.conn.run_action(greet, Some(on.clone()), typed("it's $HOME", "3"), String::new(), 200, 24).await.unwrap();
+    // It asks in its own session, like in any terminal.
+    host.until(&ran, "question", |_, look| look.rows.iter().any(|r| r.contains("More?"))).await;
+    host.conn.press(ran.clone(), b"yes\r".to_vec()).await.unwrap();
+    let wanted = format!("it's $HOME-3-{on}-yes");
+    host.until(&ran, "answer", |s, look| !s.running && s.exit_code == Some(0) && look.rows.iter().any(|r| r.contains(&wanted))).await;
+}

@@ -93,6 +93,21 @@ final class Workspace {
         focus(ref)
     }
 
+    /// Shows these instead of what's there: each one beside or below the one before it.
+    func arrange(_ sessions: [(ref: SessionRef, down: Bool)]) {
+        guard let first = sessions.first else { return }
+        var new = [[first.ref]], last = 0
+        for (ref, down) in sessions.dropFirst().prefix(Self.most - 1) {
+            if down { new[last].append(ref) } else {
+                last += 1
+                new.insert([ref], at: last)
+            }
+        }
+        (widths, heights, side, synchronized) = ([:], [:], nil, false)
+        columns = new
+        focused = first.ref
+    }
+
     func close(_ ref: SessionRef) {
         guard let (c, r) = find(ref) else { return }
         let near = panes.firstIndex(of: ref) ?? 0

@@ -39,7 +39,7 @@ extension HostConnection {
 /// A host: how it's connected, and what can be changed there.
 struct HostPage: View {
     let connection: HostConnection
-    @Environment(AppModel.self) private var model
+    @Environment(WindowModel.self) private var model
     @State private var info: HostInfo?
     @State private var ports: [PortInfo] = []
     @State private var working: String?
@@ -156,7 +156,7 @@ struct HostPage: View {
 }
 
 struct HostEditor: View {
-    @Environment(AppModel.self) private var model
+    @Environment(WindowModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State var host: Host
     @State private var port = ""
@@ -198,7 +198,7 @@ struct HostEditor: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
-                        let moved = model.store.hosts.first { $0.id == host.id }.map { ($0.address, $0.port) != (host.address, UInt16(port) ?? 22) }
+                        let moved = model.app.store.hosts.first { $0.id == host.id }.map { ($0.address, $0.port) != (host.address, UInt16(port) ?? 22) }
                         host.port = UInt16(port) ?? 22
                         // A key belongs to an address.
                         if moved == true { host.trustedKey = nil }
@@ -221,7 +221,7 @@ extension String {
 
 /// The public key, to put on a host.
 struct KeyView: View {
-    @Environment(AppModel.self) private var model
+    @Environment(WindowModel.self) private var model
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {

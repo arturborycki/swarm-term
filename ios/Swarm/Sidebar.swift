@@ -1,8 +1,8 @@
 import SwiftUI
 
 struct MainView: View {
-    @Environment(AppModel.self) private var model
-    @State private var columns = NavigationSplitViewVisibility.automatic
+    @Environment(WindowModel.self) private var model
+    @State var columns = NavigationSplitViewVisibility.automatic
     @State private var preferred = NavigationSplitViewColumn.detail
     @State private var wide = false
 
@@ -35,6 +35,14 @@ struct MainView: View {
             case .key: KeyView()
             case .split(let edge): SplitChooser(edge: edge)
             case .peek(let ref): Peek(ref: ref)
+            case .start(let ref): StartView(ref: ref)
+            case .action(let action, let host, let ref): ActionView(action: action, host: host, ref: ref)
+            case .share(let file): ShareView(file: file)
+            }
+        }
+        .overlay(alignment: .top) {
+            if let busy = model.busy {
+                Label { Text(busy) } icon: { ProgressView() }.padding(12).background(.regularMaterial, in: .capsule).padding()
             }
         }
         .alert(model.question?.title ?? "", isPresented: .init(get: { model.question != nil }, set: { if !$0 { model.answered() } }),
@@ -59,9 +67,9 @@ struct MainView: View {
 private struct NamePrompt: ViewModifier {
     let title: String
     let field: String
-    @Binding var item: AppModel.Item?
-    let start: (AppModel.Item) -> String
-    let done: (AppModel.Item, String) -> Void
+    @Binding var item: WindowModel.Item?
+    let start: (WindowModel.Item) -> String
+    let done: (WindowModel.Item, String) -> Void
     @State private var text = ""
 
     func body(content: Content) -> some View {
@@ -76,11 +84,14 @@ private struct NamePrompt: ViewModifier {
 }
 
 struct Sidebar: View {
-    @Environment(AppModel.self) private var model
+    @Environment(WindowModel.self) private var model
 
     var body: some View {
         // Choosing the same row again has to show it, so this isn't a plain binding.
-        let selection = Binding<Place?>(get: { model.place }, set: { if let p = $0 { model.place = p } })
+        let selection = Binding<Place?>(get: { model.place }, set: {
+            // Chosen here, so shown here, also if another window has it.
+            if let ref = $0?.session { model.open(ref) } else if let p = $0 { model.place = p }
+        })
         List(selection: selection) {
             Label("Agents", systemImage: "square.grid.2x2")
                 .badge(model.waiting == 0 ? nil : Text("\(model.waiting) waiting"))
@@ -109,6 +120,8 @@ struct Sidebar: View {
                     }
                     Button("New Agent…", systemImage: "sparkles") { model.sheet = .newAgent(nil) }
                         .disabled(!model.hosts.contains { $0.state == .connected })
+                    Button("Layouts and Actions…", systemImage: "bolt") { model.sheet = .start(nil) }
+                        .disabled(!model.hosts.contains { $0.state == .connected })
                     Button("Add Host…", systemImage: "server.rack") { model.sheet = .host(Host()) }
                 }
                 Button("Settings", systemImage: "gearshape") { model.sheet = .settings }
@@ -120,7 +133,7 @@ struct Sidebar: View {
 
 private struct HostSection: View {
     let connection: HostConnection
-    @Environment(AppModel.self) private var model
+    @Environment(WindowModel.self) private var model
 
     var body: some View {
         Section {
@@ -187,8 +200,8 @@ extension Session {
 }
 
 struct SessionRow: View {
-    let item: AppModel.Item
-    @Environment(AppModel.self) private var model
+    let item: WindowModel.Item
+    @Environment(WindowModel.self) private var model
 
     var body: some View {
         let s = item.session
@@ -223,9 +236,11 @@ struct Badge: View {
 
 /// What can be done with a session, for its row and its title.
 struct SessionMenu: View {
-    let item: AppModel.Item
-    @Environment(AppModel.self) private var model
+    let item: WindowModel.Item
+    @Environment(WindowModel.self) private var model
     @Environment(Workspace.self) private var workspace
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.supportsMultipleWindows) private var manyWindows
 
     var body: some View {
         if !workspace.panes.contains(item.ref) || model.place.session == nil {
@@ -233,6 +248,9 @@ struct SessionMenu: View {
         }
         if model.place.session != nil, !workspace.panes.contains(item.ref), !workspace.isFull {
             Button("Open Beside", systemImage: "rectangle.split.2x1") { model.split(with: item.ref, .right) }
+        }
+        if manyWindows {
+            Button("Open in New Window", systemImage: "macwindow.badge.plus") { openWindow(value: WindowID(session: item.ref)) }
         }
         Button("Rename…", systemImage: "pencil") { model.renaming = item }
         Menu("Group", systemImage: "folder") {
@@ -242,6 +260,10 @@ struct SessionMenu: View {
             }
             Button("New Group…", systemImage: "folder.badge.plus") { model.grouping = item }
             if item.session.group != nil { Button("No Group") { set(nil) } }
+        }
+        Menu("Export Output", systemImage: "square.and.arrow.up") {
+            Button("As a Web Page…", systemImage: "doc.richtext") { model.export(item, as: .page) }
+            Button("As Text…", systemImage: "doc.plaintext") { model.export(item, as: .text) }
         }
         Button(item.session.running ? "End…" : "Remove…", systemImage: "xmark.circle", role: .destructive) { model.end(item) }
     }
@@ -254,7 +276,7 @@ struct SessionMenu: View {
 /// The session's screen as it is now. Nothing is attached, so nothing is resized.
 struct Peek: View {
     let ref: SessionRef
-    @Environment(AppModel.self) private var model
+    @Environment(WindowModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var look: Look?
 
@@ -315,7 +337,7 @@ struct SessionDrag: Codable, Transferable {
 /// Chooses what a new pane shows.
 struct SplitChooser: View {
     let edge: Workspace.Edge
-    @Environment(AppModel.self) private var model
+    @Environment(WindowModel.self) private var model
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {

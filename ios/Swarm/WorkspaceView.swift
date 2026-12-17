@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 
 /// The terminals on screen, with the changes or a browser beside them.
 struct WorkspaceView: View {
-    @Environment(AppModel.self) private var model
+    @Environment(WindowModel.self) private var model
     @Environment(Workspace.self) private var workspace
     @Environment(\.horizontalSizeClass) private var width
 
@@ -40,7 +40,7 @@ struct WorkspaceView: View {
 
     private var session: Session? { workspace.focused.flatMap(model.session) }
 
-    private var item: AppModel.Item? {
+    private var item: WindowModel.Item? {
         guard let ref = workspace.focused, let session, let host = model.host(ref.host) else { return nil }
         return .init(ref: ref, session: session, host: host)
     }
@@ -120,13 +120,17 @@ struct WorkspaceView: View {
                     @Bindable var terminal = terminal
                     Section {
                         Button("Find…", systemImage: "magnifyingglass") { terminal.finding = true }
+                        Button("Links, Paths and Commits", systemImage: "character.cursor.ibeam") { terminal.showHints() }
                         Button("Previous Prompt", systemImage: "chevron.up") { terminal.jump(up: true) }
                         Button("Next Prompt", systemImage: "chevron.down") { terminal.jump(up: false) }
                         Button("Copy Last Output", systemImage: "doc.on.doc") { terminal.copyLastOutput() }
                         Toggle("Only Watch", systemImage: "eye", isOn: $terminal.watching)
                     }
                 }
-                Section { SessionMenu(item: item) }
+                Section {
+                    Button("Layouts and Actions…", systemImage: "bolt") { model.sheet = .start(item.ref) }
+                    SessionMenu(item: item)
+                }
             }
         }
     }
@@ -170,7 +174,7 @@ private struct Splitter: View {
 struct PaneView: View {
     let ref: SessionRef
     let alone: Bool
-    @Environment(AppModel.self) private var model
+    @Environment(WindowModel.self) private var model
     @Environment(Workspace.self) private var workspace
 
     var body: some View {
@@ -189,11 +193,7 @@ struct PaneView: View {
                     ForEach(session?.segments ?? [], id: \.self) { Text($0).foregroundStyle(.secondary) }
                     if workspace.synchronized { Image(systemName: "keyboard").foregroundStyle(.orange).accessibilityLabel("Typing goes to all panes") }
                     if !alone {
-                        Button("Close Pane", systemImage: "xmark") {
-                            workspace.close(ref)
-                            if let next = workspace.focused { model.place = .session(next) }
-                        }
-                        .labelStyle(.iconOnly)
+                        Button("Close Pane", systemImage: "xmark") { model.closePane(ref) }.labelStyle(.iconOnly)
                     }
                 }
                 .font(.caption).lineLimit(1)
@@ -202,8 +202,17 @@ struct PaneView: View {
                 .contentShape(.rect)
                 .onTapGesture { model.place = .session(ref) }
             }
-            if let host = model.host(ref.host) {
-                TerminalScreen(connection: host, ref: ref)
+            if model.isElsewhere(ref) {
+                ContentUnavailableView {
+                    Label("Open in another window", systemImage: "macwindow.on.rectangle")
+                } actions: {
+                    Button("Show Here") { model.open(ref) }.buttonStyle(.borderedProminent)
+                }
+            } else if let host = model.host(ref.host) {
+                TerminalScreen(connection: host, ref: ref, focused: model.place.session == ref && model.sheet == nil) {
+                    if model.place != .session(ref) { model.place = .session(ref) }
+                }
+                .onAppear { model.claim(ref) }
             } else {
                 ContentUnavailableView("This session’s host was removed", systemImage: "server.rack")
             }
@@ -215,7 +224,7 @@ struct PaneView: View {
 /// A session dropped on an edge opens there; a picture or file goes to the host.
 private struct PaneDrop: DropDelegate {
     let ref: SessionRef
-    let model: AppModel
+    let model: WindowModel
 
     func dropUpdated(info: DropInfo) -> DropProposal? { DropProposal(operation: .copy) }
 
@@ -227,8 +236,7 @@ private struct PaneDrop: DropDelegate {
             _ = session.loadDataRepresentation(for: .json) { data, _ in
                 guard let data, let drag = try? JSONDecoder().decode(SessionDrag.self, from: data) else { return }
                 Task { @MainActor in
-                    model.workspace.split(with: drag.ref, edge, at: ref)
-                    model.place = .session(drag.ref)
+                    model.split(with: drag.ref, edge, at: ref)
                 }
             }
             return true
@@ -256,21 +264,27 @@ private struct PaneDrop: DropDelegate {
 struct TerminalScreen: View {
     let connection: HostConnection
     let ref: SessionRef
-    @Environment(AppModel.self) private var model
+    let focused: Bool
+    var touched: () -> Void = {}
+    @Environment(WindowModel.self) private var model
     @Environment(Settings.self) private var settings
 
     var body: some View {
         let terminal = connection.terminal(for: ref.id)
         VStack(spacing: 0) {
             if terminal.finding { FindBar(terminal: terminal) }
-            TerminalHost(terminal: terminal, theme: settings.theme, size: settings.fontSize, focused: model.place.session == ref && !terminal.composing && !terminal.finding && !model.lock.locked) {
-                if model.place != .session(ref) { model.place = .session(ref) }
-            }
+            TerminalHost(terminal: terminal, owner: terminal.window, window: model.id, theme: settings.theme, size: settings.fontSize,
+                         focused: focused && !terminal.composing && !terminal.finding && terminal.hints == nil && !model.lock.locked, touched: touched)
+                .overlay { if let hints = terminal.hints { HintLayer(terminal: terminal, hints: hints) } }
             .padding(.horizontal, 6)
             .overlay(alignment: .top) {
                 if let note = note(terminal) {
                     Text(note).font(.callout).padding(8).background(.thinMaterial, in: .capsule).padding()
                 }
+            }
+            if case .ended(let why) = terminal.state {
+                // Not over the output, whose end says the most.
+                Text(why).font(.callout).frame(maxWidth: .infinity).padding(6).background(.bar)
             }
             if terminal.composing {
                 ReplyBox(host: connection, id: ref.id) { terminal.composing = false }.padding(10).background(.bar)
@@ -280,7 +294,7 @@ struct TerminalScreen: View {
     }
 
     private func note(_ terminal: TerminalController) -> String? {
-        if case .ended(let why) = terminal.state { return why }
+        if case .ended = terminal.state { return nil }
         switch connection.state {
         case .connected: return terminal.state == .attaching ? "Opening…" : terminal.watching ? "Only watching" : nil
         case .connecting, .suspended: return "Reconnecting…"
@@ -331,6 +345,9 @@ struct FindBar: View {
 /// Puts the terminal's view on screen. The view moves between panes, so it's inside another one.
 struct TerminalHost: UIViewRepresentable {
     let terminal: TerminalController
+    /// Only to draw again when it changes; what counts is what it is by then.
+    let owner: UUID?
+    let window: UUID
     let theme: Theme
     let size: Double
     let focused: Bool
@@ -339,7 +356,27 @@ struct TerminalHost: UIViewRepresentable {
 
     final class Holder: UIView {
         var typing = false
+        /// The terminal is to get the keyboard, once it's in a window: before that it can't, and
+        /// typing would go on to the one that had it.
+        private var due = false
         var touched: () -> Void = {}
+
+        func takeKeyboard() {
+            due = true
+            // After the update that asked for it.
+            DispatchQueue.main.async { [self] in
+                guard due, window != nil, let view = subviews.first else { return }
+                due = false
+                view.becomeFirstResponder()
+            }
+        }
+
+        func leaveKeyboard() { due = false }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if due, window != nil { takeKeyboard() }
+        }
 
         override func layoutSubviews() {
             super.layoutSubviews()
@@ -357,6 +394,8 @@ struct TerminalHost: UIViewRepresentable {
     func makeUIView(context: Context) -> Holder { Holder() }
 
     func updateUIView(_ holder: Holder, context: Context) {
+        // A window that lost it may still draw once more, and would take it back.
+        guard terminal.window == nil || terminal.window == window else { return }
         let view = terminal.view
         if view.superview !== holder {
             holder.subviews.forEach { $0.removeFromSuperview() }
@@ -366,7 +405,8 @@ struct TerminalHost: UIViewRepresentable {
         }
         holder.touched = touched
         terminal.show(theme: theme, size: size)
-        if focused, !holder.typing, workspace.side == nil || GCKeyboard.coalesced != nil { Task { @MainActor in _ = view.becomeFirstResponder() } }
+        if focused, !holder.typing, workspace.side == nil || GCKeyboard.coalesced != nil { holder.takeKeyboard() }
+        if !focused { holder.leaveKeyboard() }
         holder.typing = focused
     }
 }

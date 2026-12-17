@@ -4,5 +4,5 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 out="$(mktemp -d)"
 trap 'rm -rf "$out"' EXIT
-xcrun swiftc -swift-version 5 -o "$out/tests" Swarm/Workspace.swift Swarm/HostStore.swift tests/main.swift
+xcrun swiftc -swift-version 5 -o "$out/tests" Swarm/Workspace.swift Swarm/HostStore.swift Swarm/Hints.swift tests/main.swift
 "$out/tests"

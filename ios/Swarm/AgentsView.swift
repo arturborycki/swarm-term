@@ -2,7 +2,7 @@ import SwiftUI
 
 /// Every agent on every host, those that need the user first.
 struct AgentsView: View {
-    @Environment(AppModel.self) private var model
+    @Environment(WindowModel.self) private var model
 
     var body: some View {
         let agents = model.agents
@@ -37,8 +37,8 @@ struct AgentsView: View {
 }
 
 struct AgentCard: View {
-    let item: AppModel.Item
-    @Environment(AppModel.self) private var model
+    let item: WindowModel.Item
+    @Environment(WindowModel.self) private var model
     @State private var look: Look?
     @State private var changes: Changes?
     @State private var replying = false
@@ -192,7 +192,7 @@ struct ReplyBox: View {
     let host: HostConnection
     let id: String
     let done: () -> Void
-    @Environment(AppModel.self) private var model
+    @Environment(WindowModel.self) private var model
     @State private var text = ""
     @State private var sending = false
     @FocusState private var focused: Bool
@@ -221,9 +221,12 @@ struct ReplyBox: View {
 
     private func send() {
         sending = true
+        // A shell needs what was typed, not what iPadOS makes of it.
+        let isAgent = host.sessions.first { $0.id == id }?.agent != nil
+        let message = isAgent ? text : text.asTyped
         Task {
             do {
-                try await host.call { try await $0.reply(id: id, text: text) }
+                try await host.call { try await $0.reply(id: id, text: message) }
                 done()
             } catch {
                 model.failed("Not sent", error)
@@ -251,7 +254,7 @@ struct ReplyBox: View {
 
 /// Starts an agent on a task, on any connected host.
 struct NewAgentView: View {
-    @Environment(AppModel.self) private var model
+    @Environment(WindowModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State var host: Host.ID?
     @State private var repositories: [Repository]?
@@ -364,6 +367,11 @@ struct NewAgentView: View {
 }
 
 extension String {
+    /// With the quotes, dashes and dots that were typed, where iPadOS put nicer ones.
+    var asTyped: String {
+        [("‘", "'"), ("’", "'"), ("“", "\""), ("”", "\""), ("—", "--"), ("…", "...")].reduce(self) { $0.replacingOccurrences(of: $1.0, with: $1.1) }
+    }
+
     /// The last two parts of a path, which say the most.
     var shortPath: String {
         let parts = split(separator: "/")

@@ -7,6 +7,7 @@
 
 mod agents;
 mod diff;
+mod extras;
 mod host;
 mod ssh;
 
@@ -19,6 +20,7 @@ use tokio::sync::mpsc;
 
 pub use agents::{Agent, Changes, Diff, Look, Merged, NewAgent, Repository};
 pub use diff::{DiffFile, DiffLine, FileChange, LineKind};
+pub use extras::{ActionInput, ExportKind, HostAction, LayoutPane, StartedLayout};
 pub use host::{Found, Forward, HostChange, HostInfo, PortInfo};
 
 uniffi::setup_scaffolding!();

@@ -23,6 +23,10 @@ final class TerminalController {
     /// The search bar, and the box for writing a message, are open.
     var finding = false
     var composing = false
+    /// What can be chosen on screen by its letters, while that's on.
+    private(set) var hints: [Hint]?
+    /// The window it's shown in. The view can be in one at a time.
+    var window: UUID?
     /// Files on their way to the host.
     private(set) var uploads = 0
 
@@ -65,6 +69,8 @@ final class TerminalController {
 
     // MARK: Doing things with it
 
+    private func ask(_ question: Question) { host?.ask(ref, question) }
+
     func type(_ data: Data) {
         if !watching { terminal?.input(data: data) }
     }
@@ -82,7 +88,7 @@ final class TerminalController {
 
     func copyLastOutput() {
         guard view.selectSemanticCommandOutput(), let text = view.getSelection() else {
-            host?.ask(Question(title: "Nothing to copy", text: "The shell hasn’t marked any command’s output here. Swarm’s shell integration does that."))
+            ask(Question(title: "Nothing to copy", text: "The shell hasn’t marked any command’s output here. Swarm’s shell integration does that."))
             return
         }
         UIPasteboard.general.string = text
@@ -99,11 +105,34 @@ final class TerminalController {
                     let path = try await host.call { try await $0.upload(data: file.data, ending: file.ending) }
                     view.pasteText(path.forShell + " ")
                 } catch {
-                    host.ask(Question(title: "The file wasn’t sent", text: explain(error)))
+                    ask(Question(title: "The file wasn’t sent", text: explain(error)))
                 }
                 uploads -= 1
             }
         }
+    }
+
+    // MARK: Hints
+
+    /// Finds what's on screen now: output goes on while the letters are shown.
+    func showHints() {
+        let rows = view.terminalContentSnapshot(region: .viewport)?.rows ?? []
+        let now = Hint.find(in: rows.map { Hint.Row(cells: $0.cells.map(\.text), wrapped: $0.isWrapped) })
+        if now != hints { hints = now }
+    }
+
+    func hideHints() { hints = nil }
+
+    /// The size of a character on screen.
+    var cell: CGSize {
+        let (all, grid) = (view.getOptimalFrameSize(), view.terminalDimensions)
+        return CGSize(width: all.width / Double(max(grid.cols, 1)), height: all.height / Double(max(grid.rows, 1)))
+    }
+
+    /// Opens a link, after asking. The files and commits are on the host, so those are copied.
+    func choose(_ hint: Hint, copy: Bool) {
+        hideHints()
+        if hint.kind == .link, !copy { open(link: hint.text) } else { UIPasteboard.general.string = hint.text }
     }
 
     // MARK: Attaching
@@ -192,8 +221,10 @@ extension TerminalController: TerminalViewDelegate {
     func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}
 
     /// A link's text can say one thing and lead to another, so its address is shown first.
-    func requestOpenLink(source: TerminalView, request: TerminalLinkRequest) {
-        var text = request.link
+    func requestOpenLink(source: TerminalView, request: TerminalLinkRequest) { open(link: request.link) }
+
+    private func open(link: String) {
+        var text = link
         if !text.contains("://"), text.hasPrefix("localhost:") || text.hasPrefix("127.0.0.1:") { text = "http://" + text }
         guard let url = URL(string: text), let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme), let name = url.host() else { return }
         if ["localhost", "127.0.0.1", "0.0.0.0", "::1"].contains(name), scheme == "http" {
@@ -201,14 +232,14 @@ extension TerminalController: TerminalViewDelegate {
             host?.openLocal(ref, url)
             return
         }
-        host?.ask(Question(title: "Open this link?", text: url.absoluteString, action: "Open") { UIApplication.shared.open(url) })
+        ask(Question(title: "Open this link?", text: url.absoluteString, action: "Open") { UIApplication.shared.open(url) })
     }
 
     /// A program on the host wants to put text on the clipboard (OSC 52).
     func clipboardCopy(source: TerminalView, content: Data) {
         guard !view.isReplaying, let text = String(data: content, encoding: .utf8), !text.isEmpty else { return }
         let start = text.count > 300 ? text.prefix(300) + "…" : text[...]
-        host?.ask(Question(title: "Copy this from the session?", text: String(start), action: "Copy") { UIPasteboard.general.string = text })
+        ask(Question(title: "Copy this from the session?", text: String(start), action: "Copy") { UIPasteboard.general.string = text })
     }
 
     /// Never given out: it may hold a password.

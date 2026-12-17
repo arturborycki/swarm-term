@@ -6,7 +6,7 @@ import WebKit
 struct BrowserPane: View {
     let ref: SessionRef
     let url: URL?
-    @Environment(AppModel.self) private var model
+    @Environment(WindowModel.self) private var model
     @State private var ports: [PortInfo]?
     @State private var forward: Forward?
     @State private var remote: UInt16 = 0

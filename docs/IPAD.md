@@ -1,6 +1,6 @@
 # Swarm for iPad — Design
 
-Status: working app in `ios/` (2026-12-16), not released. Section 11 says what was checked and what wasn't. How the Mac app's features map to the iPad: [IPAD-FEATURES.md](IPAD-FEATURES.md).
+Status: working app in `ios/` (2026-12-17), not released. Section 11 says what was checked and what wasn't. How the Mac app's features map to the iPad: [IPAD-FEATURES.md](IPAD-FEATURES.md).
 
 ## 1. Goal
 
@@ -164,13 +164,23 @@ A card has the agent's state, what it was asked to do, the end of its screen as 
 - **Merge** follows the rules of `swarm.agent.merge`: refused while the agent works, with uncommitted files, when the repository is on another branch, or with a conflict, which leaves everything as it was. One rule more: the app names the commit the user reviewed, and refuses if there are newer ones. An agent with a check (`agent.check`) is merged by the host's own `swarmctl`, which has the check's result. Nothing is pushed.
 - **Discard** asks, then deletes the session, worktree and branch.
 
+### Windows
+
+`AppModel` is what all windows share: hosts, connections, settings, the lock. `WindowModel` is one window: its panes, its sheets and its questions. A question from a session shows in the window that has it, and every window has its own cover.
+
+A session has one terminal, with one attachment, so two windows can't fight over its size. It belongs to the window where it was opened last; another one that has it among its panes says so and offers to take it. iPadOS gives a window back with its identity, and the panes come from a file of that name. The first window after the app was closed continues with the panes used last.
+
+### Layouts and actions
+
+Both run the host's own `swarmctl`, with names and arguments passed as arguments, never as part of a command. `swarmctl up` starts a layout, and the sessions' metadata says which pane goes where. An action runs as the command of a new session, so its questions appear in a terminal, and it goes on when the iPad leaves. When it has ended and its sheet is closed, that session is removed.
+
 ## 7. Keyboard
 
 **On-screen.** SwiftTerm's row above the keyboard has Esc, Ctrl, Tab, arrows and common symbols. Later: our own row, configurable, with Alt. The keyboard stays away when changes or a browser open beside the terminal.
 
 **Writing a message.** A box under the terminal takes several lines with autocorrection or dictation, and photos, and sends them at once.
 
-**Hardware.** Letters, Ctrl, Option as Meta, arrows and function keys go to the session. App shortcuts use Cmd only, which terminals don't use; holding Cmd lists them. Among them: Cmd+N new session, Shift+Cmd+N new agent, Cmd+P Go to Anything, Cmd+1…9 sessions, Cmd+D and Shift+Cmd+D split, Cmd+[ and Cmd+] panes, Cmd+W close the pane (detach), Cmd+F find, Cmd+E write a message, Shift+Cmd+G changes, Cmd+arrows from prompt to prompt, Cmd+plus/minus text size. iOS keeps some combinations for itself, such as Cmd+Tab, Cmd+Space and Cmd+H.
+**Hardware.** Letters, Ctrl, Option as Meta, arrows and function keys go to the session. App shortcuts use Cmd only, which terminals don't use; holding Cmd lists them. Among them: Cmd+N new session, Shift+Cmd+N new agent, Cmd+P Go to Anything, Cmd+1…9 sessions, Cmd+D and Shift+Cmd+D split, Cmd+[ and Cmd+] panes, Shift+Cmd+W close the pane (detach; Cmd+W is iPadOS's, for the window), Option+Cmd+N new window, Shift+Cmd+H letters on links, paths and commits, Shift+Cmd+R layouts and actions, Cmd+F find, Cmd+E write a message, Shift+Cmd+G changes, Cmd+arrows from prompt to prompt, Cmd+plus/minus text size. iOS keeps some combinations for itself, such as Cmd+Tab, Cmd+Space and Cmd+H.
 
 **Pointer and touch.** Scrolling moves through the scrollback; programs that ask for the mouse get it. Long press selects.
 
@@ -197,9 +207,9 @@ None is needed for the prototype. New requests go at the end of the enums, and o
 | Phase | Contains | Leaves out |
 |---|---|---|
 | **0. Prototype** (built) | Device key, host key checks, hosts, session list with status, new session, attach, type, resize, resume after suspension and lost links | |
-| **The Mac app's features** (built) | Phases 1 and 2 of IPAD-FEATURES.md; lock, privacy cover, themes, shortcuts, license screen, icon | |
-| **1. TestFlight** | Trying it on a real iPad with a hardware keyboard; VoiceOver pass; our own key row; more tests of the Swift side | Notifications, several windows |
-| **2. App Store** | Shorter replay; hosts by QR code; several windows; jump hosts; iPhone layout; demo host and export paperwork | Push |
+| **The Mac app's features** (built) | Phases 1 to 3 of IPAD-FEATURES.md; lock, privacy cover, themes, shortcuts, license screen, icon | |
+| **1. TestFlight** | Trying it on a real iPad with a hardware keyboard; VoiceOver pass; our own key row; more tests of the Swift side | Notifications |
+| **2. App Store** | Shorter replay; hosts by QR code; jump hosts; iPhone layout; demo host and export paperwork | Push |
 | **3. Push** | Relay, notifications, widgets or Live Activities for waiting agents | Local sessions: not possible on iPadOS |
 
 ## 11. What was checked
@@ -226,13 +236,21 @@ The features of IPAD-FEATURES.md, phases 1 and 2, in the iPad Pro 11-inch Simula
 - A server's page in the browser pane; search in output and by name; peek; the host page and restarting `swarmd` with a session that went on; a photo sent to Linux, without its place; OSC 52 asking, and not asking again on replay; copying a command's output; light and dark themes; the lock with the Simulator's Face ID.
 - `cargo test --test work` in `ios/rust` runs the same without a screen, against this repository's `swarmd`, with and without Lua on the host: starting, every reason to refuse a merge, conflicts, discarding, approving only what was seen, uploads, ports, search and the host page. `scripts/test-swift.sh` tests the panes.
 
+Phase 3, on 2026-12-17, in the same iPad Simulator against this Mac's `swarmd` 0.2.0 behind the test SSH server:
+- A layout of two tabs, its first one opened as three panes. A second window for one session, made smaller; the terminal taken from one window to the other, typing following it; both windows back after a restart; the lock over a window.
+- Letters on links, paths and commits in wide, narrow and split panes; a link to the host's server opening beside the terminal, another one asking first.
+- An action with arguments, asking its question, and removed when done. An output exported as a page to the share sheet. The session shortcut run from the Shortcuts app.
+- `cargo test --test work` covers layouts, export and actions without a screen, and `scripts/test-swift.sh` what counts as a link, path or commit. `swarmctl up` and `dump` were also run in the OrbStack machine.
+
 **Not checked yet:**
+- Choosing hints by their letters, which takes a hardware keyboard. Tapping them works.
+- Starting an agent or a layout, and listing who waits, from Shortcuts; Siri.
 - Starting, reviewing and merging on a real Linux host. The test machine has no git, so there the scripts were only checked for syntax with its `sh`; they ran on macOS.
 - A real coding agent. The stand-in reports its state as the real ones' hooks do.
 - Installing or updating `swarmd` from GitHub's real release (the hashes are those the site lists for 0.2.0).
 - Setup against OpenSSH's own password login; the test server is russh's.
 - The shortcuts and typing on a hardware keyboard, the camera, VoiceOver, and dropping pictures from other apps.
-- Split View and resized windows on the iPad, and other iPad sizes.
+- Two windows side by side, and other iPad sizes.
 - Building with `Swarm.xcodeproj`. Trusting the build plugin is the user's decision, so the app that ran was compiled from the same sources with `swiftc`, leaving the plugin out.
 - A real device: Secure Enclave hardware, real suspension, mobile networks.
 - Speed and memory with a full 16 MB replay.

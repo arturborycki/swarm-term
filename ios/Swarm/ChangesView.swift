@@ -3,7 +3,7 @@ import SwiftUI
 /// What an agent did, or what isn't committed in a session's folder, with what to do about it.
 struct ChangesView: View {
     let ref: SessionRef
-    @Environment(AppModel.self) private var model
+    @Environment(WindowModel.self) private var model
     @State private var changes: Changes?
     @State private var diff: Diff?
     @State private var problem: String?

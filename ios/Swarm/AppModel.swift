@@ -1,28 +1,5 @@
 import SwiftUI
 
-/// What the app shows beside the list.
-enum Place: Hashable, Codable {
-    case agents
-    case host(Host.ID)
-    case session(SessionRef)
-
-    var session: SessionRef? {
-        if case .session(let ref) = self { ref } else { nil }
-    }
-}
-
-enum Sheet: Identifiable, Hashable {
-    case host(Host)
-    case newAgent(Host.ID?)
-    case search
-    case settings
-    case key
-    case split(Workspace.Edge)
-    case peek(SessionRef)
-
-    var id: Self { self }
-}
-
 /// Something a program or a finished action wants the user to decide or know.
 struct Question: Identifiable {
     let id = UUID()
@@ -34,9 +11,11 @@ struct Question: Identifiable {
     var run: () -> Void = {}
 }
 
-/// The app's state: the device key, the hosts with their connections, and what's on screen.
+/// What all windows share: the device key, the hosts with their connections, and the settings.
 @MainActor @Observable
 final class AppModel {
+    static let shared = AppModel()
+
     struct Item: Identifiable {
         let ref: SessionRef
         let session: Session
@@ -46,42 +25,60 @@ final class AppModel {
 
     let store = HostStore()
     let settings = Settings()
-    let workspace = Workspace()
     let lock: Lock
-    @ObservationIgnored let cover: CoverWindow
     private(set) var key: DeviceKey?
     private(set) var keyError: String?
     /// One for each host, in their order.
     private(set) var hosts: [HostConnection] = []
-    var place: Place = .agents { didSet { placeChanged() } }
-    var sheet: Sheet?
-    /// The session whose name or new group is being typed.
-    var renaming: Item?
-    var grouping: Item?
-    private(set) var question: Question?
-    private var waitingQuestions: [Question] = []
+    /// The one used last comes first.
+    private(set) var windows: [WindowModel] = []
 
     /// How long connections are kept after the app leaves the screen, for quick switches. iOS
     /// gives about 30 seconds.
     private static let grace = Duration.seconds(15)
     private var leaving: Task<Void, Never>?
 
-    init() {
+    private init() {
         lock = Lock(settings: settings)
-        cover = CoverWindow(lock: lock)
         do {
             key = try DeviceKey.load()
         } catch {
             keyError = error.localizedDescription
         }
         for host in store.hosts { add(host) }
-        workspace.sendToOthers = { [weak self] ref, data in self?.send(data, toAllBut: ref) }
-        // Where the user was. The sessions may be gone; then their panes say so.
-        if let last = workspace.focused, hosts.contains(where: { $0.id == last.host }) {
-            place = .session(last)
-        } else if hosts.count == 1 {
-            place = .host(hosts[0].id)
+        let center = NotificationCenter.default
+        center.addObserver(forName: UIWindow.didBecomeKeyNotification, object: nil, queue: .main) { [weak self] note in
+            let window = note.object as? UIWindow
+            MainActor.assumeIsolated { self?.used(window?.windowScene) }
         }
+        center.addObserver(forName: UIScene.didDisconnectNotification, object: nil, queue: .main) { [weak self] note in
+            let scene = note.object as? UIScene
+            MainActor.assumeIsolated { self?.windows.removeAll { $0.scene === scene && scene != nil } }
+        }
+    }
+
+    // MARK: Windows
+
+    /// The window `id` stands for, made if it isn't there yet.
+    func window(_ id: WindowID) -> WindowModel {
+        if let open = windows.first(where: { $0.id == id.id }) { return open }
+        let file = WindowModel.file(for: id, first: windows.isEmpty)
+        let made = WindowModel(app: self, id: id.id, workspace: Workspace(file: file))
+        // Later it continues with what was in it last.
+        if let ref = id.session, made.workspace.panes.isEmpty { made.open(ref) }
+        windows.append(made)
+        return made
+    }
+
+    private func used(_ scene: UIWindowScene?) {
+        guard let scene, let i = windows.firstIndex(where: { $0.scene === scene }), i > 0 else { return }
+        windows.insert(windows.remove(at: i), at: 0)
+    }
+
+    /// The window a session is on screen in. Its terminal can be in one window at a time.
+    func window(showing ref: SessionRef) -> WindowModel? {
+        guard let owner = host(ref.host)?.terminal(for: ref.id).window else { return nil }
+        return windows.first { $0.id == owner && $0.workspace.panes.contains(ref) }
     }
 
     // MARK: Hosts
@@ -89,9 +86,9 @@ final class AppModel {
     private func add(_ host: Host) {
         guard let key else { return }
         let made = HostConnection(host: host, key: key, settings: settings) { [store] in store.save($0) }
-        made.ask = { [weak self] in self?.ask($0) }
-        made.typed = { [weak self] ref, data in self?.workspace.typed(in: ref, data) }
-        made.openLocal = { [weak self] ref, url in self?.workspace.side = .browser(ref, url) }
+        made.ask = { [weak self] ref, question in (self?.window(showing: ref) ?? self?.windows.first)?.ask(question) }
+        made.typed = { [weak self] ref, data in self?.window(showing: ref)?.workspace.typed(in: ref, data) }
+        made.openLocal = { [weak self] ref, url in self?.window(showing: ref)?.workspace.side = .browser(ref, url) }
         hosts.append(made)
     }
 
@@ -111,12 +108,11 @@ final class AppModel {
         } else {
             add(host)
         }
-        place = .host(host.id)
     }
 
     func remove(_ host: Host) {
-        workspace.closeAll { $0.host == host.id }
-        if place == .host(host.id) || place.session?.host == host.id { place = .agents }
+        for window in windows { window.forget { $0.host == host.id } }
+        for window in windows where window.place == .host(host.id) { window.place = .agents }
         hosts.first { $0.id == host.id }?.close()
         hosts.removeAll { $0.id == host.id }
         store.remove(host)
@@ -151,114 +147,6 @@ final class AppModel {
     }
 
     var waiting: Int { allSessions.count { $0.session.waits } }
-
-    func open(_ ref: SessionRef) {
-        workspace.open(ref)
-        place = .session(ref)
-    }
-
-    func split(with ref: SessionRef, _ edge: Workspace.Edge) {
-        workspace.split(with: ref, edge)
-        place = .session(ref)
-    }
-
-    func closePane() {
-        guard let ref = workspace.focused else { return }
-        workspace.close(ref)
-        if let next = workspace.focused { place = .session(next) } else { place = .agents }
-    }
-
-    private func placeChanged() {
-        guard case .session(let ref) = place else { return }
-        if workspace.focused != ref { workspace.open(ref) }
-        // It's been seen now.
-        if let s = session(ref), s.program?.state == .done || s.program?.state == .error, let h = host(ref.host) {
-            Task { try? await h.call { try await $0.seen(id: ref.id) } }
-        }
-    }
-
-    var focusedTerminal: TerminalController? {
-        guard let ref = place.session else { return nil }
-        return host(ref.host)?.terminal(for: ref.id)
-    }
-
-    /// In the folder of the session on screen, or on the host that is, or on the first one.
-    func newSession(on id: Host.ID? = nil, then use: ((SessionRef) -> Void)? = nil) {
-        let current = place.session.flatMap { r in id == nil || id == r.host ? session(r) : nil }
-        let shown: Host.ID? = switch place {
-        case .host(let id): id
-        case .session(let ref): ref.host
-        case .agents: nil
-        }
-        guard let h = (id ?? shown).flatMap(host) ?? hosts.first(where: { $0.state == .connected }) else { return }
-        Task {
-            do {
-                let made = try await h.call { try await $0.createShell(cols: 80, rows: 24, cwd: current?.cwd, group: current?.group) }
-                await h.refresh()
-                let ref = SessionRef(host: h.id, id: made.id)
-                if let use { use(ref) } else { open(ref) }
-            } catch {
-                failed("No new session", error)
-            }
-        }
-    }
-
-    /// Ends a session, after asking: its program and output are gone for good.
-    func end(_ item: Item) {
-        let does = item.session.running
-            ? "This ends \(item.session.foreground ?? "its program") on \(item.host.host.title) and deletes its output."
-            : "Its output is deleted."
-        ask(Question(title: item.session.running ? "End “\(item.session.name)”?" : "Remove “\(item.session.name)”?", text: does,
-                     action: item.session.running ? "End" : "Remove", role: .destructive) { [self] in
-            run("Not ended", on: item.host) { try await $0.remove(id: item.ref.id) }
-            workspace.close(item.ref)
-            if place == .session(item.ref) { place = workspace.focused.map(Place.session) ?? .agents }
-        })
-    }
-
-    /// Runs something on a host, and says so if it fails.
-    func run(_ title: String, on host: HostConnection, _ work: @escaping (Connection) async throws -> Void) {
-        Task {
-            do {
-                try await host.call(work)
-                await host.refresh()
-            } catch {
-                failed(title, error)
-            }
-        }
-    }
-
-    /// Typing goes to every pane while inputs are synchronized.
-    private func send(_ data: Data, toAllBut ref: SessionRef) {
-        for other in workspace.panes where other != ref {
-            host(other.host)?.terminal(for: other.id).type(data)
-        }
-    }
-
-    // MARK: Questions
-
-    /// Shows `q`, after those already there.
-    func ask(_ q: Question) {
-        // A program that asks over and over gets no pile of questions.
-        guard waitingQuestions.count < 3 else { return }
-        if question == nil { question = q } else { waitingQuestions.append(q) }
-    }
-
-    func failed(_ title: String, _ error: Error) {
-        if error is CancellationError { return }
-        ask(Question(title: title, text: explain(error)))
-    }
-
-    func answered() {
-        question = nil
-        guard !waitingQuestions.isEmpty else { return }
-        let next = waitingQuestions.removeFirst()
-        // An alert can't follow another at once.
-        Task {
-            try? await Task.sleep(for: .milliseconds(400))
-            question = next
-        }
-    }
 
     // MARK: Background
 

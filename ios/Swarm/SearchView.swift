@@ -3,11 +3,12 @@ import SwiftUI
 /// One field for everything: sessions, hosts, ports and actions by name, and text in every
 /// session's output.
 struct SearchView: View {
-    @Environment(AppModel.self) private var model
+    @Environment(WindowModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var text = ""
     @State private var found: [(host: HostConnection, hit: Found)] = []
     @State private var ports: [(host: HostConnection, port: PortInfo)] = []
+    @State private var ready: [(host: HostConnection, ready: Ready)] = []
     @State private var searching = false
     @FocusState private var focused: Bool
 
@@ -65,6 +66,9 @@ struct SearchView: View {
             for h in model.hosts where h.state == .connected {
                 ports += ((try? await h.call { try await $0.ports() }) ?? []).map { (h, $0) }
             }
+            for h in model.hosts where h.state == .connected {
+                ready.append((h, await Ready.load(from: h, for: model.place.session)))
+            }
         }
         .task(id: text) { await search() }
     }
@@ -73,7 +77,7 @@ struct SearchView: View {
         text.split(separator: " ").allSatisfy { name.localizedCaseInsensitiveContains($0) }
     }
 
-    private var sessions: [AppModel.Item] {
+    private var sessions: [WindowModel.Item] {
         model.allSessions.filter { matches("\($0.session.name) \($0.host.host.title) \($0.session.detail) \($0.session.group ?? "")") }
     }
 
@@ -90,6 +94,16 @@ struct SearchView: View {
             all.append(Action(title: "About \(h.host.title)", symbol: "server.rack") { model.place = .host(h.id) })
         }
         all.append(Action(title: "New Agent…", symbol: "sparkles") { model.sheet = .newAgent(nil) })
+        // Actions work on the session on screen, so only its host's.
+        let current = model.place.session
+        for (h, has) in ready {
+            for name in has.layouts {
+                all.append(Action(title: "Start Layout \(name) on \(h.host.title)", symbol: "rectangle.3.group") { Task { await model.startLayout(name, on: h) } })
+            }
+            for a in has.actions where current == nil || current?.host == h.id {
+                all.append(Action(title: "\(a.title) on \(h.host.title)", symbol: "bolt") { model.sheet = .action(a, h.id, current) })
+            }
+        }
         all.append(Action(title: "Settings", symbol: "gearshape") { model.sheet = .settings })
         return all.filter { matches($0.title) }
     }

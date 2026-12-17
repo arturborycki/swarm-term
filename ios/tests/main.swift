@@ -56,6 +56,36 @@ let (a, b, c, d, e) = (ref("a"), ref("b"), ref("c"), ref("d"), ref("e"))
     check("nothing is left", w.columns.isEmpty && w.focused == nil)
 }
 
+@MainActor func layouts() {
+    let w = Workspace(file: nil)
+    w.open(e)
+    w.arrange([(a, false), (b, true), (c, false), (d, true), (e, false)])
+    check("a layout's panes go beside or below the one before, as many as fit", w.columns == [[a, b], [c, d]] && w.focused == a)
+    w.arrange([])
+    check("an empty layout changes nothing", w.panes.count == 4)
+}
+
+@MainActor func hints() {
+    func row(_ text: String, wrapped: Bool = false) -> Hint.Row { .init(cells: text.map(String.init), wrapped: wrapped) }
+    func expect(_ what: String, _ lines: [String], _ wanted: [String], line: Int = #line) {
+        let found = Hint.find(in: lines.map { row($0) }).map(\.text)
+        check("\(what): \(found)", found == wanted, line: line)
+    }
+    expect("links lose what's around them", ["see (https://a.b/x_(y)?q=1), or <http://c.d>."], ["https://a.b/x_(y)?q=1", "http://c.d"])
+    expect("local servers", ["  Local: localhost:5173/app"], ["localhost:5173/app"])
+    expect("paths, with lines", ["--> src/main.rs:12:5", "at ~/x/y.txt, /etc/hosts or ./run", "lib.rs:7: oops"],
+           ["src/main.rs:12:5", "~/x/y.txt", "/etc/hosts", "./run", "lib.rs:7"])
+    expect("hidden folders", ["in /home/me/.config/swarm and .github/a.yml"], ["/home/me/.config/swarm", ".github/a.yml"])
+    expect("commits", ["commit 3f2a9bc4 by x", "1234567 deadbeef 12:30:45"], ["3f2a9bc4"])
+    expect("not words, dates or versions", ["and/or 12/17/2026 v1.2.3 example.com key: value 3.14 -rw-r--r--"], [])
+    let long = Hint.find(in: [row("x https://a.example/lo"), row("ng/path end", wrapped: true)])
+    check("a link over two rows is one", long.map(\.text) == ["https://a.example/long/path"] && long[0].row == 0 && long[0].column == 2)
+    let wide = Hint.find(in: [.init(cells: ["\u{65E5}", "", " ", "\0", "/", "e", "t", "c", "/", "a"], wrapped: false)])
+    check("wide characters keep their two cells", wide.first?.column == 4 && wide.first?.text == "/etc/a")
+    let many = Hint.find(in: (0..<40).map { row("/tmp/f\($0)") })
+    check("no label begins another", Set(many.map(\.label)).count == 40 && many.allSatisfy { $0.label.count == 2 })
+}
+
 @MainActor func reopening() {
     let file = FileManager.default.temporaryDirectory.appending(path: "swarm-\(UUID()).json")
     defer { try? FileManager.default.removeItem(at: file) }
@@ -79,6 +109,8 @@ MainActor.assumeIsolated {
     panes()
     closing()
     reopening()
+    layouts()
+    hints()
     hosts()
     print(failures == 0 ? "ok" : "\(failures) failed")
     exit(failures == 0 ? 0 : 1)
