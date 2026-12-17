@@ -940,7 +940,9 @@ opens the page in the browser when the server starts, while a script with
 `swarm.ports([session])` lists what sessions listen on (`port`, `pid`,
 `program`, `name`, `url`, `session_id`). `swarm.free_port(3000)`, or `swarmctl
 ports --free 3000`, stops whatever of yours holds a port, in a session or not;
-`{ force = true }` (`--force`) kills it if it doesn't end when asked.
+`{ force = true }` (`--force`) kills it if it doesn't end when asked. With
+nothing of yours there it returns `nil` and why, as it does when it can't look
+(on a Mac without `lsof`).
 `swarm.open(url)` opens a web address in the browser.
 
 ## Asking Claude
