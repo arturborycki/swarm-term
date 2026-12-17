@@ -12,11 +12,14 @@ use swarm_proto::{SearchOpts,
 };
 use tokio::sync::mpsc;
 
+use lines::Lines;
+
 mod agents;
 #[cfg_attr(not(feature = "lua"), allow(dead_code))]
 mod cron;
 mod export;
 mod layout;
+mod lines;
 mod mcp;
 mod program;
 mod resume;
@@ -274,7 +277,8 @@ enum Cmd {
     /// removed, clients attaching, program status, bells and notifications.
     Events,
     /// Print a session's output: everything still kept, including what was
-    /// spilled to disk (`swarmd spill on`), oldest first.
+    /// spilled to disk (`swarmd spill on`), oldest first, each line as it
+    /// ended up (a redrawn prompt or progress bar shows once).
     Dump {
         session: String,
         /// The bytes as written, escape sequences included.
@@ -1279,7 +1283,8 @@ async fn run(cli: Cli) -> Result<i32> {
             let s = find(&client, &session).await?;
             let mut att = client.attach(&s.id, AttachMode::History, None, true).await?;
             let end = att.live_from;
-            let mut text = TextFilter::default();
+            let cols = att.info.size.cols;
+            let mut text = Lines::text(cols);
             let mut out = std::io::stdout().lock();
             let mut at = att.replay_from;
             // A page needs all of it first; it's at most the kept output.
@@ -1293,7 +1298,8 @@ async fn run(cli: Cli) -> Result<i32> {
                         } else if raw {
                             out.write_all(keep)?;
                         } else {
-                            out.write_all(&text.feed(keep))?;
+                            text.feed(keep);
+                            out.write_all(text.take().as_bytes())?;
                         }
                         at = offset + data.len() as u64;
                     }
@@ -1302,7 +1308,9 @@ async fn run(cli: Cli) -> Result<i32> {
                 }
             }
             if html {
-                out.write_all(export::to_html(&page, &swarm_proto::clean_text(s.display_name())).as_bytes())?;
+                out.write_all(export::to_html(&page, &swarm_proto::clean_text(s.display_name()), cols).as_bytes())?;
+            } else if !raw {
+                out.write_all(text.finish().as_bytes())?;
             }
             out.flush()?;
             drop(out);
@@ -1507,19 +1515,18 @@ pub(crate) async fn type_when_ready(client: &Client, id: &str, cmd: &str, app_wa
     client.write(id, format!("{cmd}\r").into_bytes()).await
 }
 
-/// Everything a session's output still holds, as plain text (escapes taken out).
+/// Everything a session's output still holds, as plain text: each line as it ended up.
 #[cfg_attr(not(feature = "lua"), allow(dead_code))]
 pub(crate) async fn history_text(client: &Client, id: &str) -> Result<String> {
     let mut att = client.attach(id, AttachMode::History, None, true).await?;
     let end = att.live_from;
-    let mut text = TextFilter { marks: true, ..Default::default() };
-    let mut out = Vec::new();
+    let mut text = Lines::text(att.info.size.cols);
     let mut at = att.replay_from;
     while at < end {
         match att.recv().await {
             Some(StreamEvent::Output { offset, data, .. }) => {
                 let keep = &data[..data.len().min(end.saturating_sub(offset) as usize)];
-                out.extend(text.feed(keep));
+                text.feed(keep);
                 at = offset + data.len() as u64;
             }
             Some(StreamEvent::Exited { .. }) => {}
@@ -1527,7 +1534,7 @@ pub(crate) async fn history_text(client: &Client, id: &str) -> Result<String> {
         }
     }
     let _ = att.detach().await;
-    Ok(last_written(&String::from_utf8_lossy(&out)))
+    Ok(text.finish())
 }
 
 fn plural(n: usize) -> &'static str {
@@ -1643,110 +1650,6 @@ async fn record(client: &Client, s: &SessionInfo, output: Option<std::path::Path
         eprintln!("swarmctl: saved {}", path.display());
     }
     Ok(0)
-}
-
-/// Terminal output as plain text: escape sequences (colors, cursor moves,
-/// titles, Warp's shell hooks) and carriage returns removed. Keeps its state
-/// across chunks, which can split a sequence.
-#[derive(Default)]
-struct TextFilter {
-    state: FilterState,
-    /// The start of a UTF-8 character cut off at the end of the last chunk.
-    carry: Vec<u8>,
-    /// Mark where a line is written over (as progress bars do) with a `\r`, for `last_written`.
-    marks: bool,
-    /// After a `\r` that nothing followed yet.
-    returned: bool,
-}
-
-#[derive(Default, Clone, Copy, PartialEq)]
-enum FilterState {
-    #[default]
-    Text,
-    /// After ESC, and the intermediate bytes of a sequence such as `ESC ( B`.
-    Escape,
-    /// In a CSI sequence (`ESC [`), until its final byte.
-    Csi,
-    /// In a string (OSC, DCS, APC, PM, SOS) until BEL or `ESC \`.
-    Str,
-    /// ESC seen inside a string.
-    StrEscape,
-}
-
-impl TextFilter {
-    fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
-        use FilterState::*;
-        let mut out = std::mem::take(&mut self.carry);
-        out.reserve(bytes.len());
-        for &b in bytes {
-            self.state = match (self.state, b) {
-                (Text, 0x1b) => Escape,
-                (Text, b'\r') => {
-                    self.returned = self.marks;
-                    Text
-                }
-                (Text, b) if b >= 0x20 || b == b'\n' || b == b'\t' => {
-                    if std::mem::take(&mut self.returned) && b != b'\n' {
-                        out.push(b'\r');
-                    }
-                    out.push(b);
-                    Text
-                }
-                (Text, _) => Text,
-                (Escape, b'[') => Csi,
-                (Escape, b']' | b'P' | b'_' | b'^' | b'X') => Str,
-                (Escape, 0x20..=0x2f) => Escape,
-                (Escape, _) => Text,
-                (Csi, 0x40..=0x7e) => Text,
-                (Csi, _) => Csi,
-                (Str, 0x07) => Text,
-                (Str, 0x1b) => StrEscape,
-                (Str, _) => Str,
-                (StrEscape, b'\\') => Text,
-                (StrEscape, 0x1b) => StrEscape,
-                (StrEscape, _) => Str,
-            };
-        }
-        self.text_only(out)
-    }
-
-    /// Keeps whole UTF-8 characters that aren't control or invisible ones:
-    /// a byte that isn't part of one (an 8-bit C1 control such as 0x9b,
-    /// which some terminals read as CSI) and characters like U+009B or the
-    /// bidi overrides are dropped.
-    fn text_only(&mut self, bytes: Vec<u8>) -> Vec<u8> {
-        let mut out = String::with_capacity(bytes.len());
-        let mut rest = &bytes[..];
-        loop {
-            match std::str::from_utf8(rest) {
-                Ok(text) => {
-                    push_safe(&mut out, text);
-                    break;
-                }
-                Err(e) => {
-                    let (good, bad) = rest.split_at(e.valid_up_to());
-                    push_safe(&mut out, std::str::from_utf8(good).unwrap_or_default());
-                    match e.error_len() {
-                        Some(n) => rest = &bad[n..],
-                        None => {
-                            self.carry = bad.to_vec();
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        out.into_bytes()
-    }
-}
-
-/// Text with marks, as it stands in the end: of a line written over, what came last.
-fn last_written(text: &str) -> String {
-    text.split('\n').map(|l| l.rsplit('\r').next().unwrap_or(l)).collect::<Vec<_>>().join("\n")
-}
-
-fn push_safe(out: &mut String, text: &str) {
-    out.extend(text.chars().filter(|&c| c == '\n' || c == '\t' || c == '\r' || !swarm_proto::is_unsafe_char(c)));
 }
 
 async fn find(client: &Client, query: &str) -> Result<SessionInfo> {
@@ -2318,7 +2221,7 @@ async fn reattach(client: &Client, id: &str, from: u64, readonly: bool) -> Resul
 
 #[cfg(test)]
 mod tests {
-    use super::{last_written, parse_duration, screen_lines, TextFilter};
+    use super::{parse_duration, screen_lines};
     use std::time::Duration;
 
     #[test]
@@ -2344,33 +2247,6 @@ mod tests {
         };
         assert_eq!(screen_lines(&screen, false), ["$ echo", "hello", " world"]);
         assert_eq!(screen_lines(&screen, true), ["$ echo", "hello world"]);
-    }
-
-    #[test]
-    fn text_filter_drops_escapes_split_across_chunks() {
-        let mut f = TextFilter::default();
-        let mut out = f.feed(b"\x1b[1;32mgreen\x1b[0m\r\nhook:\x1bP$d7b2268");
-        out.extend(f.feed(b"6f6f6b\x1b"));
-        out.extend(f.feed(b"\\done \x1b]0;title\x07!\n"));
-        assert_eq!(String::from_utf8(out).unwrap(), "green\nhook:done !\n");
-    }
-
-    #[test]
-    fn text_filter_knows_character_sets_and_lines_written_over() {
-        let mut f = TextFilter { marks: true, ..Default::default() };
-        let mut out = f.feed(b"\x1b[31mFAILED\x1b(B\x1b[m. 1\r\nBuilding 1/3\rBuilding 2/3\r");
-        out.extend(f.feed(b"\x1b[K    Finished\r\n"));
-        assert_eq!(last_written(&String::from_utf8(out).unwrap()), "FAILED. 1\n    Finished\n");
-        assert_eq!(TextFilter::default().feed(b"a\rb\r\n"), b"ab\n");
-    }
-
-    #[test]
-    fn text_filter_drops_c1_and_invisible_characters() {
-        let mut f = TextFilter::default();
-        // A raw 0x9b (8-bit CSI), U+009B, a bidi override, and "é" cut in two.
-        let mut out = f.feed(b"a\x9b31mb\xc2\x9bc\xe2\x80\xaed\xc3");
-        out.extend(f.feed(b"\xa9\n"));
-        assert_eq!(String::from_utf8(out).unwrap(), "a31mbcd\u{e9}\n");
     }
 }
 
