@@ -1,4 +1,4 @@
-export const VERSION = '0.1.19';
+export const VERSION = '0.2.0';
 export const REPO = 'https://github.com/arturborycki/swarm-term';
 /** The app's source: the Warp fork (AGPL-3.0). */
 export const APP_REPO = 'https://github.com/arturborycki/swarm-app';
