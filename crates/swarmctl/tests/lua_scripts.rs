@@ -2714,6 +2714,13 @@ fn queued_tasks_start_as_agents_finish() {
     std::fs::write(&tasks, "# a comment\nsecond thing\n\n  third thing  \n").unwrap();
     assert_eq!(run(&["queue", "add", &tasks, "-a", &busy]).ok().out(), "queued 2 tasks\n");
     assert_eq!(run(&["--json", "queue"]).ok().json().as_array().unwrap().iter().map(|t| t["prompt"].as_str().unwrap().to_string()).collect::<Vec<_>>(), ["first thing", "second thing", "third thing"]);
+    // Paused, none starts, and adding one says why.
+    run(&["queue", "pause"]).ok();
+    assert!(run(&["queue"]).ok().out().starts_with("the queue is paused"));
+    assert!(run(&["queue", "run"]).err().contains("the queue is paused"));
+    assert_eq!(env.run(&["do", "-e", "print(swarm.agent.run_queue(), #swarm.agent.queued(), swarm.agent.queue_paused())"]).ok().out(), "0\t3\ttrue\n");
+    run(&["queue", "resume"]).ok();
+    assert!(!run(&["queue"]).ok().out().contains("paused"));
     // Two start; the third waits for one of them.
     let script = env.script(
         "queue.lua",
@@ -2732,9 +2739,12 @@ print(swarm.agent.run_queue(), #swarm.agent.queued(), swarm.session("third-thing
     assert!(run(&["queue"]).ok().out().contains("(not started: the branch swarm/third-thing exists already"));
     run(&["queue", "rm", "4"]).ok();
     assert!(run(&["queue", "rm", "4"]).err().contains("no task 4"));
-    assert!(run(&["agent", "--queue", "-a", &done, "more"]).ok().out().contains("task 5"));
+    // Started by the user, paused or not.
+    run(&["queue", "pause"]).ok();
+    assert!(run(&["agent", "--queue", "-a", &done, "more"]).ok().out().starts_with("queued as task 5 (the queue is paused"));
     run(&["queue", "start", "5"]).ok();
     assert!(run(&["queue"]).ok().out().starts_with("no tasks waiting"));
+    assert!(run(&["queue"]).ok().out().contains("the queue is paused"));
 }
 
 #[test]
@@ -2787,6 +2797,60 @@ fn the_board_checks_replies_and_says_what_failed() {
         assert!(start.elapsed() < Duration::from_secs(10), "not merged");
         std::thread::sleep(Duration::from_millis(50));
     }
+    let _ = board.kill();
+    let _ = board.wait();
+}
+
+#[test]
+fn the_board_pauses_the_queue() {
+    let env = Env::new();
+    let repo = git_repo(&env, "repo");
+    let busy = finished_agent(&env, "working");
+    let rt = runtime();
+    let app = env.client(&rt);
+    let mut msgs = rt.block_on(app.subscribe_app(true, false)).unwrap();
+    let mut board = env.spawn(&["board"], &[]);
+    // The button of the row "queue", once it's the one called `id`, and how many tasks are below it.
+    let mut shown = |id: &str, tasks: usize| {
+        rt.block_on(async {
+            loop {
+                let m = tokio::time::timeout(Duration::from_secs(20), msgs.recv()).await.unwrap_or_else(|_| panic!("no {id} with {tasks} tasks")).unwrap();
+                let a: Value = serde_json::from_str(&m.args).unwrap();
+                let items = a["items"].as_array().cloned().unwrap_or_default();
+                let waiting = items.iter().filter(|i| i["id"].as_str().is_some_and(|i| i.starts_with("queued-"))).count();
+                match items.iter().find(|i| i["id"] == "queue" && i["buttons"][0]["id"] == id) {
+                    Some(q) if waiting == tasks => return q["detail"].as_str().unwrap().to_string(),
+                    _ => {}
+                }
+            }
+        })
+    };
+    let click = |item: &str, button: &str| {
+        let args = serde_json::json!({ "panel": "agents", "item": item, "button": button }).to_string();
+        let msg = swarm_proto::AppMsg { kind: swarm_proto::AppMsgKind::Event, name: "panel".into(), session: None, app: None, args };
+        rt.block_on(app.send_app(msg)).unwrap();
+    };
+    let add = |task: &str| {
+        let mut cmd = env.swarmctl(&["agent", "--queue", "-a", &busy, task]);
+        Run(cmd.current_dir(&repo).output().unwrap()).ok();
+    };
+    let started = |name: &str| env.run(&["do", "--all", "-e", &format!("print(swarm.session('{name}') ~= nil)")]).ok().out() == "true\n";
+    // Before there's anything in it.
+    assert_eq!(shown("pause", 0), "no tasks waiting");
+    click("queue", "pause");
+    assert_eq!(shown("resume", 0), "paused · no tasks waiting");
+    add("first thing");
+    add("second thing");
+    assert_eq!(shown("resume", 2), "paused · 2 tasks waiting");
+    // Longer than the board takes to look for tasks to start.
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(!started("first-thing"));
+    click("queued-2", "start");
+    assert_eq!(shown("resume", 1), "paused · 1 task waiting");
+    assert!(started("second-thing") && !started("first-thing"));
+    click("queue", "resume");
+    shown("pause", 0);
+    assert!(started("first-thing"));
     let _ = board.kill();
     let _ = board.wait();
 }

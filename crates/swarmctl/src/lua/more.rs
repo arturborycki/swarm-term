@@ -915,8 +915,16 @@ swarm.agent.board = wrap("swarm.agent.board", function(o)
     end
     for _, g in ipairs(gone) do items[#items + 1] = { id = g.id, text = g.name, detail = g.what, color = "green" } end
     if not swarm.host then
-      for _, t in ipairs(swarm.agent.queued()) do
-        local detail = t.error and "not started: " .. t.error or "queued: starts when fewer than " .. raw.queue_limit() .. " agents are working"
+      local tasks, paused = swarm.agent.queued(), swarm.agent.queue_paused()
+      -- Also with nothing waiting, so that it can be paused before tasks are added.
+      if #tasks > 0 or #items > 0 or not o.hide_empty then
+        if #items == 0 then items[1] = { text = "No agents running" } end
+        local waiting = #tasks == 0 and "no tasks waiting" or #tasks .. (#tasks == 1 and " task" or " tasks") .. " waiting"
+        items[#items + 1] = { id = "queue", text = "Queue", detail = (paused and "paused · " or "") .. waiting, color = paused and "yellow" or nil,
+                              buttons = { paused and button("resume", "Resume Queue") or button("pause", "Pause Queue") } }
+      end
+      for _, t in ipairs(tasks) do
+        local detail = t.error and "not started: " .. t.error or paused and "queued: starts when you start it or resume the queue" or "queued: starts when fewer than " .. raw.queue_limit() .. " agents are working"
         items[#items + 1] = { id = "queued-" .. t.id, text = t.name or t.prompt, detail = detail, color = t.error and "red" or nil,
                               buttons = { button("start", "Start Now"), button("unqueue", "Remove") } }
       end
@@ -934,6 +942,10 @@ swarm.agent.board = wrap("swarm.agent.board", function(o)
     if now == last then return end
     last = now
     swarm.panel{ name = name, title = o.title or "Agents", items = items, on_click = function(ev)
+      if ev.item == "queue" then
+        if ev.button then swarm.agent.pause_queue(ev.button == "pause") end
+        return show()
+      end
       local task = math.tointeger(tonumber((ev.item or ""):match("^queued%-(%d+)$")))
       if task then
         if ev.button == "start" then swarm.agent.start_queued(task)

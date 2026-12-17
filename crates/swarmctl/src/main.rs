@@ -84,6 +84,10 @@ enum QueueCmd {
     Rm { id: u64 },
     /// Start a task now, however many agents are working.
     Start { id: u64 },
+    /// Start no tasks on their own until it's resumed; start still does.
+    Pause,
+    /// Start tasks on their own again.
+    Resume,
     /// Start the tasks as agents finish, without the agent board, until none is left.
     Run,
 }
@@ -830,6 +834,8 @@ async fn run(cli: Cli) -> Result<i32> {
                 }
                 QueueCmd::Rm { id } => vec!["rm".into(), id.to_string()],
                 QueueCmd::Start { id } => vec!["start".into(), id.to_string()],
+                QueueCmd::Pause => vec!["pause".into()],
+                QueueCmd::Resume => vec!["resume".into()],
                 QueueCmd::Run => vec!["run".into()],
             };
             let req = DoRequest {

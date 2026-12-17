@@ -108,7 +108,8 @@ const toc = [
         <strong>A queue:</strong> <strong>Add to Queue</strong>, or <code>swarmctl agent --queue …</code>, keeps a task
         until fewer than three agents are working (<code>swarm.set("agents.limit", 5)</code> changes that).{' '}
         <code>swarmctl queue add tasks.txt</code> adds a file of them, one per line. The agent board starts them, so leave
-        it on.
+        it on. <strong>Pause Queue</strong> on the board makes tasks wait until you press <strong>Start Now</strong> on one
+        or resume the queue.
       </p>
       <h3 id="agent-board">Agent board</h3>
       <p>
@@ -432,7 +433,7 @@ tar -xzf swarmd-{VERSION}-linux-x86_64.tar.gz && rm swarmd-{VERSION}-linux-x86_6
           <tr><td><code>swarmctl workspace save api</code></td><td>Keep the app's open tabs with their panes, folders and running commands; <code>workspace restore api</code> starts them again.</td></tr>
           <tr><td><code>swarmctl ports --free 3000</code></td><td>Stop the program of yours that holds a port.</td></tr>
           <tr><td><code>swarmctl agent fix the login test</code></td><td>Start a coding agent on a task, in a git worktree and tab of its own (see <a href="#new-agent">Start an agent on a task</a>).</td></tr>
-          <tr><td><code>swarmctl queue</code></td><td>Tasks waiting for an agent; <code>add FILE</code>, <code>start</code>, <code>rm</code> and <code>run</code> too.</td></tr>
+          <tr><td><code>swarmctl queue</code></td><td>Tasks waiting for an agent; <code>add FILE</code>, <code>start</code>, <code>rm</code>, <code>pause</code>, <code>resume</code> and <code>run</code> too.</td></tr>
           <tr><td><code>swarmctl board</code></td><td>Show the <a href="#agent-board">agent board</a> in the app until Ctrl-C.</td></tr>
           <tr><td><code>swarmctl ask why did this fail</code></td><td>Ask Claude about this session's output. Uses Claude Code, and sends it that text.</td></tr>
           <tr><td><code>swarmctl do watch.lua</code></td><td>Run a Lua script that drives sessions and reacts to their events, or a custom action from <code>init.lua</code> (see <a href="#lua">Lua</a>).</td></tr>

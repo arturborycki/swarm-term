@@ -294,7 +294,7 @@ for kind in (o.agent or "claude"):gmatch("[^,]+") do kinds[#kinds + 1] = kind en
 if o.queue then
   local id = swarm.agent.queue{ agent = kinds, cwd = o.cwd, name = o.name, prompt = o.task, here = o.here }
   if o.json then return { queued = id } end
-  return print("queued as task " .. id .. " (the agent board starts it, or swarmctl queue run)")
+  return print("queued as task " .. id .. (swarm.agent.queue_paused() and " (the queue is paused: swarmctl queue resume)" or " (the agent board starts it, or swarmctl queue run)"))
 end
 local function failed(e) error((tostring(e):gsub("^.-swarm%.agent%.%a+: ", "")), 0) end
 if #kinds > 1 then
@@ -329,6 +329,7 @@ if cmd == "ls" then
   local l = swarm.agent.queued()
   if a == "json" then return l end
   if #l == 0 then print("no tasks waiting (swarmctl agent --queue TASK)") end
+  if swarm.agent.queue_paused() then print("the queue is paused (swarmctl queue resume)") end
   for _, t in ipairs(l) do print(t.id, t.agent, t.cwd, line(t) .. (t.error and " (not started: " .. t.error .. ")" or "")) end
 elseif cmd == "add" then
   local o = swarm.json.decode(b)
@@ -343,7 +344,10 @@ elseif cmd == "rm" then
 elseif cmd == "start" then
   local s, why = swarm.agent.start_queued(a)
   if not s then error(why, 0) end
+elseif cmd == "pause" or cmd == "resume" then
+  swarm.agent.pause_queue(cmd == "pause")
 elseif cmd == "run" then
+  if swarm.agent.queue_paused() then error("the queue is paused (swarmctl queue resume)", 0) end
   -- Until every task has been started; the agents go on.
   while true do
     swarm.agent.run_queue()

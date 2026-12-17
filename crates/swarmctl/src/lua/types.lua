@@ -682,7 +682,14 @@ function swarm.agent.unqueue(id) end
 ---@return string? why
 function swarm.agent.start_queued(id) end
 
----Starts queued tasks while fewer than the limit are working.
+---While it's paused, queued tasks don't start on their own, only with `start_queued`; `false` resumes it.
+---@param paused boolean?
+function swarm.agent.pause_queue(paused) end
+
+---@return boolean
+function swarm.agent.queue_paused() end
+
+---Starts queued tasks while fewer than the limit are working and the queue isn't paused.
 ---@param options { limit: integer? }?
 ---@return integer started
 function swarm.agent.run_queue(options) end

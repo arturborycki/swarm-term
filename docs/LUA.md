@@ -611,7 +611,7 @@ themselves.
 | `swarm.agent.race{ agents = { "claude", "codex" }, prompt, … }` | several agents on one task, each in its own worktree; `rivals(s)` are the others, and `keep(s)` merges one and deletes the others' work |
 | `swarm.agent.overlaps()` | by session id, the other agents that changed the same files: `{ name, session, files }` |
 | `swarm.agent.usage(s)` | tokens as of its last turn: `context`, `window` (Codex), `output`, `input`, `cached`, `model`, and a `summary` |
-| `swarm.agent.queue{ prompt, agent, cwd, name, here }` | add a task to the [queue](#the-queue); `queued()`, `unqueue(id)`, `start_queued(id)` and `run_queue()` work on it |
+| `swarm.agent.queue{ prompt, agent, cwd, name, here }` | add a task to the [queue](#the-queue); `queued()`, `unqueue(id)`, `start_queued(id)`, `run_queue()`, `pause_queue(on)` and `queue_paused()` work on it |
 | `swarm.agent.name_for(task[, cwd])` | a short name for a task, such as `fix-login-test`; with a folder (or `true`, this one), one not taken in that repository |
 | `swarm.agent.state([s])` | `agent`, `state`, `kind`, `msg`, or nil when no agent is there |
 | `swarm.agent.list()` | every session with an agent, with `cwd`, `worktree`, `branch` |
@@ -707,11 +707,15 @@ swarmctl queue                     # what's waiting
 swarmctl queue add tasks.txt       # one task per line; -a codex, --cwd DIR
 swarmctl queue start 3             # now, whatever the limit
 swarmctl queue rm 3
+swarmctl queue pause               # none starts on its own; resume goes on
 swarmctl queue run                 # without the board, until all have started
 ```
 
-A task that couldn't start stays, with the reason. The queue is kept across
-restarts.
+**Pause Queue** on the board does the same as `swarmctl queue pause`: tasks then
+wait until you press **Start Now** on one or **Resume Queue**.
+
+A task that couldn't start stays, with the reason. The queue, and whether
+it's paused, is kept across restarts.
 
 ### Other agents
 

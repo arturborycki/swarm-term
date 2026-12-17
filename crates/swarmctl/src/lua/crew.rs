@@ -15,6 +15,9 @@ struct Queue {
     /// Ids are never used twice, so a click on an old panel can't hit another task.
     next: u64,
     tasks: Vec<Json>,
+    /// Tasks only start when the user starts one.
+    #[serde(default)]
+    paused: bool,
 }
 
 fn queue_path() -> PathBuf {
@@ -71,6 +74,15 @@ pub fn install(lua: &Lua, raw: &Table, st: &Shared) -> mlua::Result<()> {
                 }
             };
             (id, true)
+        })
+        .map_err(ext)
+    })?)?;
+    raw.set("queue_paused", lua.create_function(|_, ()| with_queue(|q| (q.paused, false)).map_err(ext))?)?;
+    raw.set("queue_pause", lua.create_function(|_, on: bool| {
+        with_queue(|q| {
+            let changed = q.paused != on;
+            q.paused = on;
+            ((), changed)
         })
         .map_err(ext)
     })?)?;
@@ -305,6 +317,9 @@ function agent.queue(o)
 end
 
 agent.queued = function() return raw.queue_list() end
+-- While paused, tasks wait for `start_queued`; `false` goes on with them.
+agent.pause_queue = function(on) raw.queue_pause(on ~= false) end
+agent.queue_paused = function() return raw.queue_paused() end
 agent.unqueue = function(id) return raw.queue_take(math.tointeger(tonumber(id)) or 0) end
 
 -- How many agents are at it: those working or waiting for the user, and those that only just started.
@@ -340,10 +355,12 @@ function agent.start_queued(id)
   return nil, t.error
 end
 
--- Starts queued tasks, in order, while fewer than the limit are working. Returns how many.
+-- Starts queued tasks, in order, while fewer than the limit are working and it isn't paused. Returns how many.
 function agent.run_queue(o)
   local n = 0
   for _, t in ipairs(raw.queue_list()) do
+    -- Each time: starting one takes a while, and the user may have paused it meanwhile.
+    if raw.queue_paused() then break end
     if not t.error then
       local _, commas = t.agent:gsub(",", "")
       local now = busy()
@@ -356,7 +373,7 @@ end
 
 raw.queue_limit = limit_of
 
-for _, k in ipairs({ "check", "checked", "pr", "race", "rivals", "keep", "overlaps", "usage", "queue", "queued", "unqueue", "start_queued", "run_queue" }) do
+for _, k in ipairs({ "check", "checked", "pr", "race", "rivals", "keep", "overlaps", "usage", "queue", "queued", "unqueue", "start_queued", "run_queue", "pause_queue", "queue_paused" }) do
   agent[k] = wrap("swarm.agent." .. k, agent[k])
 end
 "#;
