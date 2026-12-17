@@ -267,6 +267,8 @@ Phase 4, on 2026-12-17, in the same place, with `ios/relay`'s Simulator example 
 - The Live Activity on the Lock Screen. The widget in its previews and on the Home Screen, changing when an agent was answered; a tap on a row opening the session. Without a relay, the app's own notification, with names.
 - `swarmd push` from end to end in `crates/swarmd/tests/e2e.rs`, on macOS and Linux; the relay against a server that speaks Apple's HTTP/2 (`cargo test` in `ios/relay`); the app's side in `tests/work.rs`; names and links in `scripts/test-swift.sh`. Xcode builds both extensions.
 
+Building with `Swarm.xcodeproj`, on 2026-12-17 with Xcode 27.3 and SwiftTerm's build plugin trusted: the app with both extensions, for the Simulator and as a release for a real iPad, the latter unsigned.
+
 **Not checked yet:**
 - Apple's push service itself, for which there's no key yet: real delivery, the notification extension running (the Simulator doesn't run it), and Live Activities updated by push.
 - Looking in the background without a relay; the Simulator has no background refresh. The widget on the Lock Screen.
@@ -278,7 +280,6 @@ Phase 4, on 2026-12-17, in the same place, with `ios/relay`'s Simulator example 
 - Setup against OpenSSH's own password login; the test server is russh's.
 - The shortcuts and typing on a hardware keyboard, the camera, VoiceOver, and dropping pictures from other apps.
 - Two windows side by side, and other iPad sizes.
-- Building the app itself with `Swarm.xcodeproj`. Trusting the build plugin is the user's decision, so the app that ran was compiled from the same sources with `swiftc`, leaving the plugin out.
 - A real device: Secure Enclave hardware, real suspension, mobile networks.
 - Speed and memory with a full 16 MB replay.
 
