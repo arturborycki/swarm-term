@@ -1,0 +1,59 @@
+---
+// The iPad app's privacy policy, from ios/Privacy.txt in this repository: the app shows the same text.
+// Parts are two empty lines apart and begin with their title; "  - " begins a list item.
+import Base from '../../layouts/Base.astro';
+import text from '../../../../ios/Privacy.txt?raw';
+
+const [head, ...rest] = text.trim().split(/\n{3,}/);
+const updated = head.split('\n').find((line) => line.startsWith('Updated'));
+const parts = rest.map((part) => {
+  const [title, ...blocks] = part.split('\n\n');
+  return { title, blocks: blocks.map((block) => ({ list: block.startsWith('  - '), lines: block.split('\n') })) };
+});
+
+/** Addresses as links; everything else stays text. */
+const pieces = (line: string) =>
+  line.split(/(https:\/\/\S+|\S+@\S+\.\w+)/).map((piece, i) => (i % 2 ? { href: piece.includes('@') ? `mailto:${piece}` : piece, piece } : { piece }));
+---
+
+<Base
+  title="Privacy policy of Swarm for iPad"
+  description="What the Swarm app for iPad keeps on your iPad, what it sends to your own hosts, and what notifications pass on: no accounts, ads, tracking or analytics."
+>
+  <article class="frame prose privacy">
+    <p class="label"># privacy/ipad</p>
+    <h1>Swarm for iPad: privacy policy</h1>
+    <p class="dim">{updated}. <a href="/privacy/">This website and the Mac app</a> have their own.</p>
+    {parts.map(({ title, blocks }) => (
+      <section>
+        <h2>{title}</h2>
+        {blocks.map(({ list, lines }) =>
+          list ? (
+            <ul>{lines.map((line) => <li>{pieces(line.slice(4)).map((p) => (p.href ? <a href={p.href}>{p.piece}</a> : p.piece))}</li>)}</ul>
+          ) : (
+            lines.map((line) => <p>{pieces(line).map((p) => (p.href ? <a href={p.href}>{p.piece}</a> : p.piece))}</p>)
+          ),
+        )}
+      </section>
+    ))}
+  </article>
+</Base>
+
+<style>
+  .privacy {
+    max-width: 760px;
+    padding-top: 64px;
+    padding-bottom: 96px;
+  }
+
+  .privacy h2 {
+    margin-top: 40px;
+  }
+
+  .privacy p:not(.label),
+  .privacy li {
+    margin: 10px 0;
+    color: var(--ink-2);
+    overflow-wrap: anywhere;
+  }
+</style>
