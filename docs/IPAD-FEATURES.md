@@ -1,6 +1,6 @@
 # The Mac app's features on iPad
 
-Status: phases 1 to 3 are built, 4 is design (2026-12-17). How the app itself works, its security and what is built: [IPAD.md](IPAD.md).
+Status: phases 1 to 4 are built (2026-12-17). Instant notifications wait for a relay to be run (IPAD.md §9). How the app itself works, its security and what is built: [IPAD.md](IPAD.md).
 
 ## 1. The host is the shell
 
@@ -83,8 +83,8 @@ Phases are those of section 5. What was checked and how: IPAD.md section 11.
 |---|---|---|---|
 | Open localhost:3000 of a host | A browser pane beside the session, through a forward that lives as long as the app is on screen | A | Built |
 | Code review panel (local repositories) | The same diff screen as for agents, for a session's folder | B | Built |
-| Notifications, "Allow Once" | Only while connected, until there is a push relay (IPAD.md §9). "Allow Once" opens the card with the prompt; it never approves unseen | – | 4 |
-| Menu bar icon | Widget and Live Activity: how many agents wait, and where | – | 4 |
+| Notifications, "Allow Once" | With a push relay, at once (IPAD.md §9). Without one, when the app is connected, and when iPadOS lets it look in the background. A notification opens the card with the prompt; nothing is approved unseen | – | Built; the relay has to be run |
+| Menu bar icon | Widget and Live Activity: how many agents wait, and where. A row in the widget opens its session | – | Built |
 | Hosts page: version, start at login, restart | The same page, over `exec` | B | Built |
 | Development server ports | Listed under the session (`Request::Ports`) | A | Built |
 | `init.lua` and key bindings | Not read on the iPad. Shortcuts are the app's own | D | – |
@@ -148,11 +148,11 @@ Sizes are relative: S, M, L.
 | **1. Daily use** (built) | Leave the Mac at home and keep agents moving | All hosts at once (M) · agent cards with reply and stop (M), approve (S) · rename, end, groups, peek (S) · copy, paste, text size, themes (M) · images to agents (S) · compose box with dictation (S) · plus the release items in IPAD.md §10 |
 | **2. The whole loop** (built) | Start a task, review it, merge it, all from the iPad | New Agent (S) · diff, merge, discard (L) · splits (M) · browser pane and ports (M) · search and Go to Anything (M) · prompt marks (S) · host page (S) |
 | **3. Comfort** (built) | Match habits from the Mac | Windows · layouts · hints · Lua actions · export · Shortcuts |
-| **4. Reach** | Be told, without looking | Push relay, notifications, widget, Live Activity |
+| **4. Reach** (built) | Be told, without looking | Push relay, notifications, widget, Live Activity |
 
-**Recommended next:** a real iPad, with a hardware keyboard and a real agent (IPAD.md §11 lists what that would settle). Then phase 4, which starts with the decision about the push relay.
+**Recommended next:** a real iPad, with a hardware keyboard and a real agent (IPAD.md §11 lists what that would settle). And running the relay, without which notifications come late.
 
 ## 6. Decisions to make
 
 1. **Moving the agent logic to Rust** in `swarmctl` (§4), so there is one copy and Linux has it too.
-2. **The push relay** is a server of ours to run. Phases 1 to 3 don't need it.
+2. **Running the push relay** (`ios/relay/README.md`): a small server, with an APNs key from the app's developer account. Everything else works without it.

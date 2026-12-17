@@ -64,6 +64,10 @@ final class Settings {
     }
     var theme: Theme { didSet { store.set(theme.name, forKey: "theme") } }
     var useLock: Bool { didSet { store.set(useLock, forKey: "lock") } }
+    /// Notifications when an agent waits, and when one is done or has failed.
+    var notifies: Bool { didSet { store.set(notifies, forKey: "notifies") } }
+    var notifiesDone: Bool { didSet { store.set(notifiesDone, forKey: "notifiesDone") } }
+    var showsActivity: Bool { didSet { store.set(showsActivity, forKey: "showsActivity") } }
 
     init(store: UserDefaults = .standard) {
         self.store = store
@@ -71,6 +75,9 @@ final class Settings {
         fontSize = size == 0 ? Self.normalSize : size
         theme = Theme.all.first { $0.name == store.string(forKey: "theme") } ?? Theme.all[0]
         useLock = store.bool(forKey: "lock")
+        notifies = store.bool(forKey: "notifies")
+        notifiesDone = store.bool(forKey: "notifiesDone")
+        showsActivity = store.bool(forKey: "showsActivity")
     }
 }
 

@@ -86,6 +86,32 @@ let (a, b, c, d, e) = (ref("a"), ref("b"), ref("c"), ref("d"), ref("e"))
     check("no label begins another", Set(many.map(\.label)).count == 40 && many.allSatisfy { $0.label.count == 2 })
 }
 
+@MainActor func routes() {
+    let there = Route.session(host: host, id: "01ABC")
+    check("a route survives being a link", Route(there.url) == there && Route(Route.agents.url) == .agents)
+    for bad in ["https://agents", "swarm://agents/x", "swarm://session/nobody/01", "swarm://session/\(host)/a%20b", "swarm://session/\(host)", "swarm://approve"] {
+        check("not a route: \(bad)", Route(URL(string: bad)!) == nil)
+    }
+    let seen = Board.Agent(host: host, session: "s", name: "n", hostName: "h", state: .waiting, since: .now)
+    let board = Board(sessions: [seen], agents: [seen.id, "gone"], hosts: [host: "h"], at: .now)
+    check("what's gone isn't shown", board.shown == [seen] && board.count(.waiting) == 1)
+    let again = try? JSONDecoder().decode(Board.self, from: JSONEncoder().encode(board))
+    check("a board is read as it was written", again?.shown.map(\.id) == [seen.id] && again?.hosts == board.hosts)
+}
+
+@MainActor func notifications() {
+    var board = Board(sessions: [.init(host: host, session: "s", name: "parser", hostName: "devbox", state: .working, since: .distantPast)],
+                      agents: [], hosts: [host: "devbox"], at: .distantPast)
+    let known = board.words(for: .permission, host: host, session: "s")
+    check("a notification gets its names on the iPad", known?.title == "parser" && known?.subtitle == "devbox")
+    check("a new session has at least its host", board.words(for: .done, host: host, session: "new")?.title == "devbox")
+    check("a host that was removed has no name", board.words(for: .done, host: UUID(), session: "s") == nil)
+    check("the widget hears it too", board.hear(.permission, host: host, session: "s") && board.count(.waiting) == 1 && board.at > .distantPast)
+    check("but not a test", !board.hear(.test, host: host, session: "s"))
+    board.hidesNames = true
+    check("a locked app gives no names", board.words(for: .permission, host: host, session: "s") == nil)
+}
+
 @MainActor func reopening() {
     let file = FileManager.default.temporaryDirectory.appending(path: "swarm-\(UUID()).json")
     defer { try? FileManager.default.removeItem(at: file) }
@@ -111,6 +137,8 @@ MainActor.assumeIsolated {
     reopening()
     layouts()
     hints()
+    routes()
+    notifications()
     hosts()
     print(failures == 0 ? "ok" : "\(failures) failed")
     exit(failures == 0 ? 0 : 1)

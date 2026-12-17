@@ -2,6 +2,7 @@ import SwiftUI
 
 @main
 struct SwarmApp: App {
+    @UIApplicationDelegateAdaptor private var delegate: AppDelegate
     @Environment(\.scenePhase) private var phase
 
     var body: some Scene {
@@ -9,6 +10,7 @@ struct SwarmApp: App {
             WindowRoot(id: id)
         } defaultValue: { WindowID() }
         .commands { AppCommands() }
+        .backgroundTask(.appRefresh(Notifier.task)) { await Notifier.check() }
         // All windows together.
         .onChange(of: phase) { _, now in
             switch now {
@@ -50,6 +52,9 @@ private struct WindowRoot: View {
             }
         }
         .onAppear { if model == nil { model = AppModel.shared.window(id) } }
+        .onOpenURL { url in
+            if let route = Route(url) { AppModel.shared.notifier.go(to: route) }
+        }
     }
 
     private func cover() { model?.cover.update(hidden: phase != .active, in: model?.scene) }

@@ -274,7 +274,7 @@ pub fn quoted(s: &str) -> String {
 
 /// Runs `swarmd` with the script's arguments: the copy installed for the user, the one on `PATH`,
 /// and on a Mac also Homebrew's and the one in the app, which ssh's short `PATH` doesn't have.
-const FIND_SWARMD: &str = r#"for p in "$HOME/.local/share/swarm/bin/swarmd" "$(command -v swarmd)" \
+pub const FIND_SWARMD: &str = r#"for p in "$HOME/.local/share/swarm/bin/swarmd" "$(command -v swarmd)" \
     /opt/homebrew/bin/swarmd /usr/local/bin/swarmd \
     /Applications/Swarm.app/Contents/MacOS/swarmd "$HOME/Applications/Swarm.app/Contents/MacOS/swarmd"
 do [ -x "$p" ] && exec "$p" "$@"; done

@@ -32,6 +32,7 @@ final class AppModel {
     private(set) var hosts: [HostConnection] = []
     /// The one used last comes first.
     private(set) var windows: [WindowModel] = []
+    @ObservationIgnored private(set) lazy var notifier = Notifier(app: self)
 
     /// How long connections are kept after the app leaves the screen, for quick switches. iOS
     /// gives about 30 seconds.
@@ -40,12 +41,7 @@ final class AppModel {
 
     private init() {
         lock = Lock(settings: settings)
-        do {
-            key = try DeviceKey.load()
-        } catch {
-            keyError = error.localizedDescription
-        }
-        for host in store.hosts { add(host) }
+        load()
         let center = NotificationCenter.default
         center.addObserver(forName: UIWindow.didBecomeKeyNotification, object: nil, queue: .main) { [weak self] note in
             let window = note.object as? UIWindow
@@ -55,6 +51,19 @@ final class AppModel {
             let scene = note.object as? UIScene
             MainActor.assumeIsolated { self?.windows.removeAll { $0.scene === scene && scene != nil } }
         }
+    }
+
+    /// The key and the hosts. Neither can be read while the iPad is locked, when iPadOS may start
+    /// the app for a check in the background; then this is done again once it's open.
+    private func load() {
+        do {
+            key = try DeviceKey.load()
+            keyError = nil
+        } catch {
+            return keyError = error.localizedDescription
+        }
+        if store.isUnread { store.read() }
+        for host in store.hosts where self.host(host.id) == nil { add(host) }
     }
 
     // MARK: Windows
@@ -88,6 +97,7 @@ final class AppModel {
         let made = HostConnection(host: host, key: key, settings: settings) { [store] in store.save($0) }
         made.ask = { [weak self] ref, question in (self?.window(showing: ref) ?? self?.windows.first)?.ask(question) }
         made.typed = { [weak self] ref, data in self?.window(showing: ref)?.workspace.typed(in: ref, data) }
+        made.changed = { [weak self] in self?.notifier.changed($0) }
         made.openLocal = { [weak self] ref, url in self?.window(showing: ref)?.workspace.side = .browser(ref, url) }
         hosts.append(made)
     }
@@ -113,8 +123,14 @@ final class AppModel {
     func remove(_ host: Host) {
         for window in windows { window.forget { $0.host == host.id } }
         for window in windows where window.place == .host(host.id) { window.place = .agents }
-        hosts.first { $0.id == host.id }?.close()
-        hosts.removeAll { $0.id == host.id }
+        if let gone = hosts.first(where: { $0.id == host.id }) {
+            hosts.removeAll { $0.id == host.id }
+            // It stops sending notifications, if it can still be told.
+            Task {
+                await notifier.forget(gone)
+                gone.close()
+            }
+        }
         store.remove(host)
     }
 
@@ -152,6 +168,7 @@ final class AppModel {
 
     func enteredBackground() {
         lock.left()
+        notifier.enteredBackground()
         guard leaving == nil else { return }
         var task = UIBackgroundTaskIdentifier.invalid
         let end = {
@@ -174,7 +191,20 @@ final class AppModel {
         }
     }
 
+    /// Connects for a moment while the app is in the background, to see who waits.
+    func check() async {
+        load()
+        for h in hosts { await h.resume() }
+        for _ in 0..<60 where hosts.contains(where: { $0.state == .connecting }) { try? await Task.sleep(for: .milliseconds(250)) }
+        for h in hosts where h.state == .connected { await h.refresh() }
+        notifier.look()
+        guard UIApplication.shared.applicationState == .background, leaving == nil else { return }
+        for h in hosts { await h.suspend() }
+    }
+
     func becameActive() {
+        if key == nil || store.isUnread { load() }
+        notifier.becameActive()
         leaving?.cancel()
         for h in hosts { Task { await h.resume() } }
         Task { await lock.unlock() }

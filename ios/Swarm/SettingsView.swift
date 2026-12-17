@@ -24,6 +24,7 @@ struct SettingsView: View {
                         .accessibilityAddTraits(theme == settings.theme ? .isSelected : [])
                     }
                 }
+                NotificationSettings(notifier: model.app.notifier)
                 Section {
                     Toggle("Lock when leaving Swarm", isOn: $settings.useLock).disabled(!Lock.isPossible)
                     Button("This iPad’s Key", systemImage: "key") { model.sheet = .key }
@@ -52,6 +53,30 @@ struct SettingsView: View {
             .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(.quaternary) }
             .accessibilityHidden(true)
         }
+    }
+}
+
+private struct NotificationSettings: View {
+    let notifier: Notifier
+    @Environment(Settings.self) private var settings
+
+    var body: some View {
+        @Bindable var settings = settings
+        Section {
+            Toggle("When an agent waits for you", isOn: .init(get: { settings.notifies }, set: { on in Task { await notifier.turn(on: on) } }))
+            if settings.notifies { Toggle("Also when one is done or fails", isOn: $settings.notifiesDone) }
+            Toggle("Live Activity on the Lock Screen", isOn: $settings.showsActivity).disabled(!notifier.canShowActivities)
+        } header: { Text("Notifications") } footer: {
+            VStack(alignment: .leading, spacing: 4) {
+                if let problem = notifier.problem { Text(problem).foregroundStyle(.red) }
+                Text(notifier.hasRelay
+                    ? "Your hosts send them through \(notifier.relayName). It learns which session, by a number, and that it waits: no names and no output."
+                    : "Swarm looks for waiting agents now and then while it’s closed, when iPadOS lets it and this iPad is unlocked. That can take a while.")
+            }
+        }
+        .onChange(of: settings.notifiesDone) { _, _ in notifier.settingsChanged() }
+        .onChange(of: settings.showsActivity) { _, _ in notifier.settingsChanged() }
+        .onChange(of: settings.useLock) { _, _ in notifier.settingsChanged() }
     }
 }
 

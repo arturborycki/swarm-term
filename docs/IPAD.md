@@ -192,7 +192,7 @@ Both run the host's own `swarmctl`, with names and arguments passed as arguments
 - **Encryption.** The app contains its own standard cryptography, so it isn't exempt: `ITSAppUsesNonExemptEncryption` is yes. For the US that normally means self-classification as mass-market software with a yearly report; distributing in France needs a French declaration, or France can be left out. This has to be confirmed before submitting; it isn't legal advice.
 - **Review.** Reviewers need a host to connect to: a throwaway server with a demo account whose key setup works from their device. The app runs no downloaded code on the device, so rule 2.5.2 isn't a concern.
 - **Local network.** iOS asks the user before connecting to hosts on the same network; the reason text is in `Info.plist`.
-- **Account.** The Simulator needs none. A free Apple ID can install on one's own iPad for a week at a time. TestFlight, push notifications and the App Store need the paid developer program.
+- **Account.** The Simulator needs none. A free Apple ID can install on one's own iPad for a week at a time, after taking push (`aps-environment`) out of `Swarm.entitlements`. TestFlight, push notifications and the App Store need the paid developer program.
 
 ## 9. Changes that would help in the daemon
 
@@ -200,7 +200,26 @@ None is needed for the prototype. New requests go at the end of the enums, and o
 
 1. **A shorter replay.** `AttachMode::Full` can send 16 MB, which is slow and costly over a mobile network. `ResumeFrom(end - n)` starts anywhere, perhaps inside an escape sequence. A mode "at most n bytes, from a safe point, with the screen snapshot" would fix that.
 2. **Approving keys, and starting and merging agents,** in one place (section 6). They are Lua in `swarmctl`, which the Linux builds leave out, so the app has its own copy of the rules. `swarmctl agents … --json` in plain Rust would serve both, and Linux users without a Mac.
-3. **Notifications.** A suspended app can't be told that an agent waits. That takes Apple's push service, and so a sender that holds our key: a small relay that `swarmd` calls, opt-in per host, with a message that says only "a session is waiting". This is the first part of Swarm that would need a server of ours, so it's a product decision of its own.
+
+### Notifications (built 2026-12-17)
+
+A suspended app can't be told anything, except through Apple's push service, which takes messages only from the app's maker. So there is a relay with the maker's key between a host and the iPad:
+
+```
+ iPad ── push token ──▶ relay ── ticket ──▶ iPad ── over SSH ──▶ swarmd (push.json)
+ swarmd ── ticket, ids, "permission" ──▶ relay ──▶ Apple ──▶ iPad, which adds the names
+```
+
+- **The relay** (`ios/relay`) keeps nothing. A *ticket* is the push token, encrypted with a key only the relay has, with an end date. Hosts hold tickets, never tokens, and a ticket is good for one purpose.
+- **It can't tell much:** a message has the host's and session's ids, which mean something only on that iPad, and one word (`permission`, `question`, `auth`, `waiting`, `done`, `failed`). No names, folders, prompts or output. It does see each host's address, as any server does, and when something happens. The texts are the relay's own, so a host can't make it say something else.
+- **The host's side** is `swarmd push` (`add`, `ls`, `rm`, `test`), opt-in per iPad, over the iPad's own SSH connection. The daemon waits ten seconds before it tells, since the user may be right there; what was answered or seen by then isn't sent. It posts with the host's `curl`, so it needs no TLS of its own. A ticket that stopped working is forgotten.
+- **On the iPad,** a notification extension looks up the names in a file it shares with the app and the widget (`Shared/Board.swift`). With the app's lock on, that file has no names, and neither have notifications.
+- **A Live Activity** per host shows how many agents wait, work and are done. Its ticket lasts twelve hours, like the activity itself.
+- **Nothing is approved from a notification.** It leads to the card with the prompt.
+
+**Without a relay** the app notifies while it's connected, and iPadOS wakes it now and then (`BGAppRefreshTask`) to look. That may take a long time, and works only while the iPad is unlocked, because the device key can't be used when it's locked. Weakening that for a late notification isn't worth it.
+
+A host needs a `swarmd` with `push`, newer than 0.2.0; with an older one its page says so, and the app falls back to looking itself.
 
 ## 10. Phases
 
@@ -208,9 +227,9 @@ None is needed for the prototype. New requests go at the end of the enums, and o
 |---|---|---|
 | **0. Prototype** (built) | Device key, host key checks, hosts, session list with status, new session, attach, type, resize, resume after suspension and lost links | |
 | **The Mac app's features** (built) | Phases 1 to 3 of IPAD-FEATURES.md; lock, privacy cover, themes, shortcuts, license screen, icon | |
-| **1. TestFlight** | Trying it on a real iPad with a hardware keyboard; VoiceOver pass; our own key row; more tests of the Swift side | Notifications |
-| **2. App Store** | Shorter replay; hosts by QR code; jump hosts; iPhone layout; demo host and export paperwork | Push |
-| **3. Push** | Relay, notifications, widgets or Live Activities for waiting agents | Local sessions: not possible on iPadOS |
+| **Notifications** (built, the relay not run yet) | Relay, `swarmd push`, notifications, widget, Live Activity | |
+| **1. TestFlight** | Trying it on a real iPad with a hardware keyboard; VoiceOver pass; our own key row; the relay on a server; more tests of the Swift side | |
+| **2. App Store** | Shorter replay; hosts by QR code; jump hosts; iPhone layout; demo host and export paperwork | Local sessions: not possible on iPadOS |
 
 ## 11. What was checked
 
@@ -242,7 +261,14 @@ Phase 3, on 2026-12-17, in the same iPad Simulator against this Mac's `swarmd` 0
 - An action with arguments, asking its question, and removed when done. An output exported as a page to the share sheet. The session shortcut run from the Shortcuts app.
 - `cargo test --test work` covers layouts, export and actions without a screen, and `scripts/test-swift.sh` what counts as a link, path or commit. `swarmctl up` and `dump` were also run in the OrbStack machine.
 
+Phase 4, on 2026-12-17, in the same place, with `ios/relay`'s Simulator example in Apple's place and stand-in agents:
+- Turning notifications on; the token traded for a ticket and put on the host; an agent that asks, and ten seconds later the notification and the Live Activity's numbers at the relay; a banner over another page of the app, and none over the agent's own; the tap leading to the cards; the host page's test.
+- The Live Activity on the Lock Screen. The widget in its previews and on the Home Screen, changing when an agent was answered; a tap on a row opening the session. Without a relay, the app's own notification, with names.
+- `swarmd push` from end to end in `crates/swarmd/tests/e2e.rs`, on macOS and Linux; the relay against a server that speaks Apple's HTTP/2 (`cargo test` in `ios/relay`); the app's side in `tests/work.rs`; names and links in `scripts/test-swift.sh`. Xcode builds both extensions.
+
 **Not checked yet:**
+- Apple's push service itself, for which there's no key yet: real delivery, the notification extension running (the Simulator doesn't run it), and Live Activities updated by push.
+- Looking in the background without a relay; the Simulator has no background refresh. The widget on the Lock Screen.
 - Choosing hints by their letters, which takes a hardware keyboard. Tapping them works.
 - Starting an agent or a layout, and listing who waits, from Shortcuts; Siri.
 - Starting, reviewing and merging on a real Linux host. The test machine has no git, so there the scripts were only checked for syntax with its `sh`; they ran on macOS.
@@ -251,7 +277,7 @@ Phase 3, on 2026-12-17, in the same iPad Simulator against this Mac's `swarmd` 0
 - Setup against OpenSSH's own password login; the test server is russh's.
 - The shortcuts and typing on a hardware keyboard, the camera, VoiceOver, and dropping pictures from other apps.
 - Two windows side by side, and other iPad sizes.
-- Building with `Swarm.xcodeproj`. Trusting the build plugin is the user's decision, so the app that ran was compiled from the same sources with `swiftc`, leaving the plugin out.
+- Building the app itself with `Swarm.xcodeproj`. Trusting the build plugin is the user's decision, so the app that ran was compiled from the same sources with `swiftc`, leaving the plugin out.
 - A real device: Secure Enclave hardware, real suspension, mobile networks.
 - Speed and memory with a full 16 MB replay.
 

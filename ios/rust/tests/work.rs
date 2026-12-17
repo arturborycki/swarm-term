@@ -348,3 +348,30 @@ end }"#;
     let wanted = format!("it's $HOME-3-{on}-yes");
     host.until(&ran, "answer", |s, look| !s.running && s.exit_code == Some(0) && look.rows.iter().any(|r| r.contains(&wanted))).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_tells_the_device_through_the_relay() {
+    let host = Running::new(false).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay = format!("http://{}", listener.local_addr().unwrap());
+    let device = PushDevice { id: "ipad-1".into(), relay, ticket: "t".into(), host: "H".into(), waits: true, done: true, activity: None };
+    host.conn.push_add(device.clone()).await.unwrap();
+    let posted = tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        let mut said = Vec::new();
+        while !said.ends_with(b"}") {
+            let mut buf = [0; 4096];
+            let n = s.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            said.extend_from_slice(&buf[..n]);
+        }
+        s.write_all(b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n").await.unwrap();
+        String::from_utf8(said).unwrap()
+    });
+    host.conn.push_test("ipad-1".into()).await.unwrap();
+    let posted = posted.await.unwrap();
+    assert!(posted.starts_with("POST /v1/push ") && posted.contains(r#""host":"H""#), "{posted}");
+    host.conn.push_remove("ipad-1".into()).await.unwrap();
+    assert!(host.conn.push_test("ipad-1".into()).await.is_err());
+    assert!(host.conn.push_add(PushDevice { relay: "http://example.com".into(), ..device }).await.is_err());
+}

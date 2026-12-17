@@ -37,6 +37,8 @@ final class HostConnection: Identifiable {
     /// What the app does when a terminal wants something.
     @ObservationIgnored var ask: (SessionRef, Question) -> Void = { _, _ in }
     @ObservationIgnored var typed: (SessionRef, Data) -> Void = { _, _ in }
+    /// The sessions are others, or it's connected now.
+    @ObservationIgnored var changed: (HostConnection) -> Void = { _ in }
     @ObservationIgnored var openLocal: (SessionRef, URL) -> Void = { _, _ in }
 
     nonisolated let id: Host.ID
@@ -119,6 +121,7 @@ final class HostConnection: Identifiable {
                     return
                 }
                 state = .connected
+                changed(self)
                 for terminal in terminals.values {
                     terminal.attach(to: made)
                 }
@@ -267,7 +270,10 @@ final class HostConnection: Identifiable {
         repeat {
             refreshAgain = false
             guard let connection, let listed = try? await connection.sessions() else { return }
-            if listed != sessions { sessions = listed }
+            if listed != sessions {
+                sessions = listed
+                changed(self)
+            }
             // Terminals of sessions that are gone, unless one still shows how it ended.
             for (id, terminal) in terminals where !listed.contains(where: { $0.id == id }) && terminal.view.window == nil {
                 terminal.release()

@@ -26,14 +26,20 @@ final class HostStore {
     private(set) var hosts: [Host] = []
 
     private let file = URL.applicationSupportDirectory.appending(path: "hosts.json")
+    /// There are hosts, but they couldn't be read: iPadOS may start the app while the iPad is locked.
+    private(set) var isUnread = false
 
-    init() {
-        if let data = try? Data(contentsOf: file), let saved = try? JSONDecoder().decode([Host].self, from: data) {
-            hosts = saved
-        }
+    init() { read() }
+
+    func read() {
+        isUnread = false
+        guard FileManager.default.fileExists(atPath: file.path) else { return }
+        guard let data = try? Data(contentsOf: file) else { return isUnread = true }
+        if let saved = try? JSONDecoder().decode([Host].self, from: data) { hosts = saved }
     }
 
     func save(_ host: Host) {
+        if isUnread { read() }
         if let i = hosts.firstIndex(where: { $0.id == host.id }) {
             hosts[i] = host
         } else {
@@ -48,6 +54,8 @@ final class HostStore {
     }
 
     private func write() {
+        // Not over hosts that can't be read now.
+        if isUnread { return }
         try? FileManager.default.createDirectory(at: .applicationSupportDirectory, withIntermediateDirectories: true)
         try? JSONEncoder().encode(hosts).write(to: file, options: [.atomic, .completeFileProtection])
     }

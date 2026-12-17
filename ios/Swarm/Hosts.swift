@@ -106,6 +106,14 @@ struct HostPage: View {
                     }
                 }
             }
+            let notifier = model.app.notifier
+            if let why = notifier.refused[connection.id] {
+                Section("Notifications") { Text(why).foregroundStyle(.secondary) }
+            } else if notifier.pushes(connection.id), model.settings.notifies {
+                Section("Notifications") {
+                    Button("Send a Test") { Task { do { try await notifier.test(connection) } catch { model.failed("No notification", error) } } }
+                }
+            }
             Section {
                 if let version = info?.update {
                     Button("Update swarmd to \(version)…") {
