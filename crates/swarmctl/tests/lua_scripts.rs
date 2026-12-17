@@ -2023,6 +2023,21 @@ fn ports_have_names_and_can_be_freed() {
 }
 
 #[test]
+fn a_port_is_freed_without_lsof_or_the_error_says_why() {
+    let env = Env::new();
+    let (server, port, _) = http_server(env.dir.path());
+    let empty = env.dir.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    let r = env.run_env(&["ports", "--free", &port.to_string()], &[("PATH", empty.to_str().unwrap())]);
+    if cfg!(target_os = "linux") {
+        assert!(r.ok().out().starts_with("stopped "), "{r:?}");
+    } else {
+        assert!(r.code() != 0 && r.err().contains("running lsof") && !r.err().contains("nothing of yours"), "{r:?}");
+    }
+    drop(server);
+}
+
+#[test]
 fn questions_go_to_the_program_that_is_set() {
     let env = Env::new();
     env.init_lua("swarm.set(\"ask.command\", { \"cat\" })\nswarm.set(\"notify.quiet\", \"25:00-1\")\nswarm.set(\"notify.long_command\", 30)\n");

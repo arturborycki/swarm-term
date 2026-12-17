@@ -130,29 +130,41 @@ fn declare_port(lua: &Lua, st: &Shared, def: Table) -> mlua::Result<()> {
 }
 
 /// Who listens on `port` here: (pid, program), one of this user's processes.
-pub async fn holder(port: u16) -> Option<(u32, String)> {
+/// An error means it couldn't be looked up, not that nothing listens.
+#[cfg(target_os = "linux")]
+pub async fn holder(port: u16) -> Result<Option<(u32, String)>, String> {
+    let found = tokio::task::spawn_blocking(move || swarm_proto::listen::own_listener(port)).await.map_err(|e| e.to_string())?;
+    found.map_err(|e| format!("can't tell what listens on port {port}: reading /proc: {e}"))
+}
+
+/// Who listens on `port` here: (pid, program), one of this user's processes.
+/// An error means it couldn't be looked up, not that nothing listens.
+#[cfg(not(target_os = "linux"))]
+pub async fn holder(port: u16) -> Result<Option<(u32, String)>, String> {
+    // lsof exits 1 when nothing matches; its output is still read.
     let out = tokio::process::Command::new("lsof")
         .args(["-nP", "-a", "-u", &unsafe { libc::getuid() }.to_string(), &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fpc"])
         .stdin(Stdio::null())
         .output()
         .await
-        .ok()?;
+        .map_err(|e| format!("can't tell what listens on port {port}: running lsof: {e}"))?;
     let text = String::from_utf8_lossy(&out.stdout);
     let field = |c: char| text.lines().find_map(|l| l.strip_prefix(c)).map(str::to_string);
-    Some((field('p')?.parse().ok()?, field('c').unwrap_or_default()))
+    let pid = field('p').and_then(|p| p.parse().ok());
+    Ok(pid.map(|pid| (pid, field('c').unwrap_or_default())))
 }
 
 /// Stops what listens on `port`: asks it to end, and with `force` kills it
 /// after a few seconds. Returns what it was.
 pub async fn free_port(port: u16, force: bool) -> Result<Option<(u32, String)>, String> {
-    let Some((pid, program)) = holder(port).await else { return Ok(None) };
+    let Some((pid, program)) = holder(port).await? else { return Ok(None) };
     let send = |sig: i32| unsafe { libc::kill(pid as i32, sig) };
     if send(libc::SIGTERM) != 0 {
         return Err(format!("can't stop {program} ({pid}): {}", std::io::Error::last_os_error()));
     }
     for i in 0..50 {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        if holder(port).await.is_none_or(|(p, _)| p != pid) {
+        if holder(port).await?.is_none_or(|(p, _)| p != pid) {
             return Ok(Some((pid, program)));
         }
         if i == 30 && force {

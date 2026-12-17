@@ -111,7 +111,7 @@ Docs: [swarm-term.com/docs](https://swarm-term.com/docs/). Design notes:
 
 | Path | What it is |
 |---|---|
-| `crates/swarm-proto` | Wire protocol, framing, shared paths |
+| `crates/swarm-proto` | Wire protocol, framing, shared paths, finding listening ports |
 | `crates/swarm-shim` | Per-session process: PTY, child, scrollback, replay |
 | `crates/swarmd` | The daemon (`swarmd`) and the shim binary (`swarm-shim`) |
 | `crates/swarm-client` | Async client library (local socket or `ssh host swarmd bridge`), also used by the app |

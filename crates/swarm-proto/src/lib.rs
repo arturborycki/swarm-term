@@ -6,6 +6,7 @@
 //! [`ShimRequest`], [`ShimInput`] and [`ShimMsg`].
 
 pub mod frame;
+pub mod listen;
 pub mod paths;
 
 use std::collections::BTreeMap;
