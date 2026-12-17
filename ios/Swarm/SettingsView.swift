@@ -25,10 +25,11 @@ struct SettingsView: View {
                     }
                 }
                 Section {
-                    Toggle("Lock when leaving Swarm", isOn: $settings.useLock)
+                    Toggle("Lock when leaving Swarm", isOn: $settings.useLock).disabled(!Lock.isPossible)
                     Button("This iPad’s Key", systemImage: "key") { model.sheet = .key }
                 } header: { Text("Security") } footer: {
-                    Text("A locked app opens with Face ID, Touch ID or the passcode. Sessions are always hidden in the app switcher.")
+                    Text((Lock.isPossible ? "A locked app opens with Face ID, Touch ID or the passcode." : "Locking needs a passcode on this iPad.")
+                        + " Sessions are always hidden in the app switcher.")
                 }
                 Section("About") {
                     LabeledContent("Version", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")

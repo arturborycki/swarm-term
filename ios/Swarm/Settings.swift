@@ -87,6 +87,9 @@ final class Lock {
         locked = settings.useLock
     }
 
+    /// Whether this device has a passcode to ask for.
+    static var isPossible: Bool { LAContext().canEvaluatePolicy(.deviceOwnerAuthentication, error: nil) }
+
     func left() {
         if settings.useLock { locked = true }
     }

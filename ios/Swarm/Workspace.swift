@@ -1,6 +1,12 @@
 import Foundation
 import Observation
 
+/// A session on one of the hosts.
+struct SessionRef: Hashable, Codable {
+    let host: Host.ID
+    let id: String
+}
+
 /// The terminals on screen: columns of panes, and what's beside them.
 @MainActor @Observable
 final class Workspace {

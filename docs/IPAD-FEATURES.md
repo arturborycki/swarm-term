@@ -1,6 +1,6 @@
 # The Mac app's features on iPad
 
-Status: design (2026-12-16). How the app itself works, its security and what is built: [IPAD.md](IPAD.md).
+Status: phases 1 and 2 are built, 3 and 4 are design (2026-12-16). How the app itself works, its security and what is built: [IPAD.md](IPAD.md).
 
 ## 1. The host is the shell
 
@@ -31,7 +31,7 @@ So each Mac feature falls in one of four groups:
 
 ## 2. Every feature, one by one
 
-Phases are those of section 5. "Built" is in the prototype.
+Phases are those of section 5. What was checked and how: IPAD.md section 11.
 
 ### Sessions
 
@@ -41,52 +41,52 @@ Phases are those of section 5. "Built" is in the prototype.
 | Local or remote, reconnecting | Remote only; your Mac is one of the remotes | A | Built |
 | Installs `swarmd` on a host | The host downloads the release and checks its hash (Linux). On a Mac: install Swarm | B | Built |
 | Sign in to a host | Device key; a password once, to put the key there | – | Built |
-| Rename, end, remove, color | Long press on a row, and the same items in the session's title menu. Ending asks first | A | 1 |
-| Sidebar groups (`group` metadata), per host and your own | The same groups, read from and written to the same metadata, so both apps agree. All hosts in one list | A | 1 |
-| Badges and status segments (`segment.*` metadata) | Shown in the row and the title bar | A | 2 |
-| Go to Anything (⌘P) | The same: sessions on all hosts, ports, actions | A | 2 |
-| Find in All Sessions (⇧⌘F) | The same, on the hosts (`Request::Search`); opens the session at the match | A | 2 |
-| Activity view | The "Waiting for you" section, then failed and done | A | 1 |
-| Watch read-only | **Peek**: long press shows the live screen without attaching, so nothing is resized (`Request::Screen`). "Watch" attaches read-only | A | 1 |
+| Rename, end, remove | Long press on a row, and the same items in the session's title menu. Ending asks first. Tab colors stay on the Mac: they aren't kept with the session | A | Built |
+| Sidebar groups (`group` metadata), per host and your own | The same groups, read from and written to the same metadata, so both apps agree. All hosts in one list | A | Built |
+| Badges and status segments (`segment.*` metadata) | Shown in the row and the title bar | A | Built |
+| Go to Anything (⌘P) | The same: sessions on all hosts, ports, actions | A | Built |
+| Find in All Sessions (⇧⌘F) | The same, on the hosts (`Request::Search`); opens the session at the match | A | Built |
+| Activity view | The "Waiting for you" section, then failed and done | A | Built |
+| Watch read-only | **Peek**, in a row's menu, shows the live screen without attaching, so nothing is resized (`Request::Screen`). "Only Watch" attaches read-only | A | Built |
 | Layouts, `swarmctl up` | Choose a layout saved on the host and start it there | B | 3 |
-| Sessions that return after a reboot | Happens on the host; a switch in the host's settings | B | 3 |
+| Sessions that return after a reboot | Happens on the host; a switch on its page | B | Built |
 | Export as a page, record | Export through the share sheet. Recording: no | B | 3 |
 
 ### The terminal
 
 | On the Mac | On the iPad | Group | Phase |
 |---|---|---|---|
-| Splits | Two to four panes in landscape; drag a session from the list onto an edge | A | 2 |
-| Synchronize Inputs | A switch on a split | A | 3 |
+| Splits | Two to four panes in landscape; drag a session from the list onto an edge | A | Built |
+| Synchronize Inputs | "Type in All Panes" | A | Built |
 | Several windows | iPadOS windows, one session each or the whole app | A | 3 |
-| Copy, paste, links, commit and path hints (⇧⌘H) | Selection and paste first; then hints on a hardware keyboard, and a tap on a link with a question first | – | 1, 3 |
-| Screenshot to a remote agent (⌘V) | **Better here**: paste, drop from Photos or Files, or take a photo. Uploaded to the host, its path typed in | B | 1 |
-| Blocks, completions, input editor | Not a port (that code can't be used, IPAD.md §8). From the shell's own marks (OSC 133): jump from prompt to prompt, copy one command's output. And a **compose box**: write several lines with autocorrect or dictation, then send | – | 2 |
+| Copy, paste, links, commit and path hints (⇧⌘H) | Selection and paste first; then hints on a hardware keyboard, and a tap on a link with a question first | – | Built; hints: 3 |
+| Screenshot to a remote agent (⌘V) | **Better here**: paste, drop from Photos or Files, or take a photo. Uploaded to the host, its path typed in | B | Built |
+| Blocks, completions, input editor | Not a port (that code can't be used, IPAD.md §8). From the shell's own marks (OSC 133): jump from prompt to prompt, copy one command's output. And a **compose box**: write several lines with autocorrect or dictation, then send | – | Built |
 | tmux-style prefix keys | Not planned; Cmd shortcuts instead | – | – |
-| Themes, fonts, text size | Text size by pinch, a few themes, light and dark | – | 1 |
+| Themes, fonts, text size | Text size by pinch, a few themes, light and dark | – | Built |
 
 ### Coding agents
 
 | On the Mac | On the iPad | Group | Phase |
 |---|---|---|---|
-| Agent board | The app's first screen: every agent on every host (section 3) | A | 1 |
-| Approve, Stop | On each card, showing the prompt itself. Needs the key table (section 4) | C | 1 |
-| Reply | A compose box on the card | A | 1 |
-| New Agent: worktree, branch, tab | Form: host, repository, agent, task by typing or dictation. Runs on the host | C | 2 |
-| Review the diff | Files and changes, read with a finger or the keyboard. `git diff` in the agent's worktree, whose path, branch and base are in the session's metadata already | B | 2 |
-| Merge, discard | Buttons under the diff. Merge is refused, as on the Mac, while there are uncommitted files or a conflict. Discard asks | C | 2 |
+| Agent board | The app's first screen: every agent on every host (section 3) | A | Built |
+| Approve, Stop | On each card, showing the prompt itself, for Claude Code and Codex | C | Built |
+| Reply | A compose box on the card | A | Built |
+| New Agent: worktree, branch, tab | Form: host, repository, agent, task by typing or dictation. Runs on the host | C | Built |
+| Review the diff | Files and changes, read with a finger or the keyboard. `git diff` in the agent's worktree, whose path, branch and base are in the session's metadata already | B | Built |
+| Merge, discard | Buttons under the diff. Merge is refused, as on the Mac, while there are uncommitted files or a conflict. Discard asks | C | Built |
 | Pipelines, approval rules, Lua actions | Started from the iPad, run on a host that has Lua (a Mac). Not edited here | B | 3 |
 
 ### Around it
 
 | On the Mac | On the iPad | Group | Phase |
 |---|---|---|---|
-| Open localhost:3000 of a host | A browser pane beside the session, through a forward that lives as long as the app is on screen | A | 2 |
-| Code review panel (local repositories) | The same diff screen as for agents, for a session's folder | B | 2 |
+| Open localhost:3000 of a host | A browser pane beside the session, through a forward that lives as long as the app is on screen | A | Built |
+| Code review panel (local repositories) | The same diff screen as for agents, for a session's folder | B | Built |
 | Notifications, "Allow Once" | Only while connected, until there is a push relay (IPAD.md §9). "Allow Once" opens the card with the prompt; it never approves unseen | – | 4 |
 | Menu bar icon | Widget and Live Activity: how many agents wait, and where | – | 4 |
-| Hosts page: version, start at login, restart | The same page, over `exec` | B | 2 |
-| Development server ports | Listed under the session (`Request::Ports`) | A | 2 |
+| Hosts page: version, start at login, restart | The same page, over `exec` | B | Built |
+| Development server ports | Listed under the session (`Request::Ports`) | A | Built |
 | `init.lua` and key bindings | Not read on the iPad. Shortcuts are the app's own | D | – |
 | A shell on this machine | None on iPadOS. A small always-on host is the substitute | D | – |
 | Self-updates, default terminal, window glass | The App Store, and no equivalent | D | – |
@@ -122,22 +122,21 @@ The sidebar leads with work instead of machines. Hosts move to their own section
 
 **Connections.** Today the app holds one host at a time. The agent list needs all of them: every host marked "Keep connected" (the default) is connected while the app is on screen, each with its own state, and one unreachable host never blocks the rest. All of them are let go 15 seconds after leaving, as now.
 
-## 4. What has to change elsewhere
+## 4. What it needs from the host
 
-The important finding: starting, reviewing, merging and approving agents is Lua inside `swarmctl`, and the **Linux `swarmctl` is built without Lua**. The Mac app can run it locally and reach over; an iPad has nothing local. Copying the logic into Swift would give two versions of "is it safe to merge?".
+Starting, reviewing, merging and approving agents is Lua inside `swarmctl`, and the **Linux `swarmctl` is built without Lua**. The first plan was to move that logic to plain Rust in `swarmctl`. The app takes another way for now, so that it works with hosts as they are:
 
-1. **Agents in Rust, on every host.** Move `start`, `changes`, `merge`, `discard` and the table of approving keys from `lua/extras.rs` to plain Rust in `swarmctl`, with the Lua calling it. Then `swarmctl agents start|changes|merge|discard|approve … --json` works on any host, over `exec`. Agents added with `swarm.agent.define` live in `init.lua`, so hosts without Lua know only the built-in ones; the app shows no Approve button for the others.
-2. **A shorter replay** (IPAD.md §9.1), for mobile networks.
-3. **Nothing in the protocol** for phases 1 and 2. Feature by feature, the app checks the host's version and says "update swarmd on devbox" instead of failing.
+1. **The host's own `swarmctl` where it has Lua** (Macs): for starting an agent, so that settings in `init.lua` and `.swarm.lua` count, and for merging an agent that has a check.
+2. **The app's script everywhere else** (`ios/rust/src/work.sh`), with the same rules and names.
 
-Number 1 touches files that the 0.2.0 work is changing, so it should come after that is merged.
+The cost is a second copy of the rules for a safe merge. `ios/rust/tests/work.rs` runs both ways through the same test, so they can't drift apart unnoticed there. Moving them into `swarmctl` is still the better end: then Linux users without a Mac have them too, and the script goes.
 
-On the iPad side: `Connection` gets `run(command)`, `upload(data, name)` and `forward(port)`, with limits on output and time; several connections at once; the list model merged over hosts.
+Nothing in the protocol or the daemon had to change. A shorter replay (IPAD.md §9.1) would help on mobile networks.
 
 **Safety of the new channels**
 - Commands are fixed programs with quoted arguments. Names, branches and paths come from the host and are data: never pasted into a command, always after `--` where the program takes it.
 - The path typed after an upload is the app's own (`~/.cache/swarm/paste/<random>.png`, mode 600, removed after a week), not the photo's file name.
-- The forward listens on the iPad's loopback address only, on a random port, while its pane is open. Pages load in a web view with its own storage, apart from Safari.
+- The forward listens on the iPad's loopback address only, on the server's own port number if it's free, while its pane is open. Pages load in a web view with its own storage, apart from Safari.
 - Diffs, like output, are untrusted text: drawn as text, with control characters visible.
 
 ## 5. Order of work
@@ -146,15 +145,14 @@ Sizes are relative: S, M, L.
 
 | Phase | What you can do after it | Contains |
 |---|---|---|
-| **1. Daily use** | Leave the Mac at home and keep agents moving | All hosts at once (M) · agent cards with reply and stop (M), approve (S, after §4.1's key table) · rename, end, groups, peek (S) · copy, paste, text size, themes (M) · images to agents (S) · compose box with dictation (S) · plus the release items in IPAD.md §10 |
-| **2. The whole loop** | Start a task, review it, merge it, all from the iPad | §4.1 (M) · New Agent (S) · diff, merge, discard (L) · splits (M) · browser pane and ports (M) · search and Go to Anything (M) · prompt marks (S) · host page (S) |
+| **1. Daily use** (built) | Leave the Mac at home and keep agents moving | All hosts at once (M) · agent cards with reply and stop (M), approve (S) · rename, end, groups, peek (S) · copy, paste, text size, themes (M) · images to agents (S) · compose box with dictation (S) · plus the release items in IPAD.md §10 |
+| **2. The whole loop** (built) | Start a task, review it, merge it, all from the iPad | New Agent (S) · diff, merge, discard (L) · splits (M) · browser pane and ports (M) · search and Go to Anything (M) · prompt marks (S) · host page (S) |
 | **3. Comfort** | Match habits from the Mac | Windows · layouts · hints · synchronized input · Lua actions · export · Shortcuts |
 | **4. Reach** | Be told, without looking | Push relay, notifications, widget, Live Activity |
 
-**Recommended next:** all hosts at once, then agent cards. Everything later is shown in that list, and Reply, Stop and Open need no change outside `ios/`.
+**Recommended next:** a real iPad, with a hardware keyboard and a real agent (IPAD.md §11 lists what that would settle). Then several windows and layouts from phase 3.
 
 ## 6. Decisions to make
 
-1. **Agents first or terminal first?** This design opens on agents. If you mostly want shells on servers, the sidebar stays as it is and phase 1 starts with copy, paste and splits.
-2. **Moving the agent logic to Rust** (§4.1) is work in `swarmctl` that also benefits Linux users without a Mac. Without it, phase 2 works only for agents on your Macs.
-3. **The push relay** is a server of ours to run. Phases 1 to 3 don't need it.
+1. **Moving the agent logic to Rust** in `swarmctl` (§4), so there is one copy and Linux has it too.
+2. **The push relay** is a server of ours to run. Phases 1 to 3 don't need it.

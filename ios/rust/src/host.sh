@@ -2,7 +2,7 @@
 case "$1" in
 info)
     echo "kernel $(uname -sr) $(uname -m)"
-    echo "uptime $(uptime | sed 's/^ *//')"
+    echo "uptime $(uptime | sed 's/.* up *//; s/, *[0-9]* users*,.*//; s/  */ /g')"
     ctl daemon service-status 2>/dev/null | sed -n 's/^start mode: /start /p'
     ctl daemon restore status 2>/dev/null | sed -n 's/^restore after reboot: /restore /p'
     ctl agents status --json 2>/dev/null | tr -d '\n' | sed 's/^/agents /'

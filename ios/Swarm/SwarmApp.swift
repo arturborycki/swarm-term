@@ -12,11 +12,12 @@ struct SwarmApp: App {
                 .environment(model.settings)
                 .environment(model.workspace)
                 .preferredColorScheme(model.settings.theme.isLight ? .light : .dark)
-                .overlay { Cover(hidden: phase != .active) }
-                .environment(model)
+                .onAppear { model.cover.update(hidden: phase != .active) }
+                .onChange(of: model.lock.locked) { _, _ in model.cover.update(hidden: phase != .active) }
         }
         .commands { AppCommands(model: model) }
         .onChange(of: phase) { _, now in
+            model.cover.update(hidden: now != .active)
             switch now {
             case .background: model.enteredBackground()
             case .active: model.becameActive()
@@ -26,29 +27,56 @@ struct SwarmApp: App {
     }
 }
 
-/// Hides sessions in the app switcher, and until the user unlocks the app if they chose that.
-struct Cover: View {
-    let hidden: Bool
-    @Environment(AppModel.self) private var model
+/// Hides sessions in the app switcher, and until the user unlocks the app if they chose that. A
+/// window of its own: above sheets too, and with the keyboard taken from the sessions below.
+@MainActor
+final class CoverWindow {
+    private let lock: Lock
+    private var window: UIWindow?
+
+    init(lock: Lock) { self.lock = lock }
+
+    func update(hidden: Bool) {
+        guard lock.locked || hidden else {
+            guard let window else { return }
+            self.window = nil
+            window.isHidden = true
+            window.windowScene?.windows.first { $0 !== window }?.makeKey()
+            return
+        }
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else { return }
+        let cover = window ?? UIWindow(windowScene: scene)
+        if window == nil {
+            cover.windowLevel = .alert + 1
+            cover.rootViewController = UIHostingController(rootView: Cover(lock: lock))
+            window = cover
+        }
+        if lock.locked {
+            for other in scene.windows where other !== cover { other.endEditing(true) }
+            cover.makeKeyAndVisible()
+        } else {
+            cover.isHidden = false
+        }
+    }
+}
+
+private struct Cover: View {
+    let lock: Lock
 
     var body: some View {
-        if model.lock.locked {
-            ZStack {
-                Rectangle().fill(.background).ignoresSafeArea()
+        ZStack {
+            Rectangle().fill(.background).ignoresSafeArea()
+            if lock.locked {
                 ContentUnavailableView {
                     Label("Swarm is locked", systemImage: "lock.fill")
                 } description: {
-                    if let why = model.lock.refused { Text(why) }
+                    if let why = lock.refused { Text(why) }
                 } actions: {
-                    Button("Unlock") { Task { await model.lock.unlock() } }.buttonStyle(.borderedProminent)
+                    Button("Unlock") { Task { await lock.unlock() } }.buttonStyle(.borderedProminent)
                 }
+            } else {
+                Image(systemName: "terminal").font(.largeTitle).foregroundStyle(.secondary).accessibilityHidden(true)
             }
-        } else if hidden {
-            ZStack {
-                Rectangle().fill(.background).ignoresSafeArea()
-                Image(systemName: "terminal").font(.largeTitle).foregroundStyle(.secondary)
-            }
-            .accessibilityHidden(true)
         }
     }
 }

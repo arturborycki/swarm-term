@@ -4,6 +4,7 @@ struct MainView: View {
     @Environment(AppModel.self) private var model
     @State private var columns = NavigationSplitViewVisibility.automatic
     @State private var preferred = NavigationSplitViewColumn.detail
+    @State private var wide = false
 
     var body: some View {
         @Bindable var model = model
@@ -21,9 +22,10 @@ struct MainView: View {
         }
         .onChange(of: model.place) { _, place in
             preferred = .detail
-            // A terminal wants the width, and in portrait the list would cover what was chosen.
-            if place.session != nil { columns = .detailOnly }
+            // With less room, the list would leave little of the terminal.
+            if place.session != nil, !wide { columns = .detailOnly }
         }
+        .onGeometryChange(for: Bool.self) { $0.size.width > 1000 } action: { wide = $0 }
         .sheet(item: $model.sheet) { sheet in
             switch sheet {
             case .host(let host): HostEditor(host: host)
@@ -32,6 +34,7 @@ struct MainView: View {
             case .settings: SettingsView()
             case .key: KeyView()
             case .split(let edge): SplitChooser(edge: edge)
+            case .peek(let ref): Peek(ref: ref)
             }
         }
         .alert(model.question?.title ?? "", isPresented: .init(get: { model.question != nil }, set: { if !$0 { model.answered() } }),
@@ -204,11 +207,7 @@ struct SessionRow: View {
         }
         .tag(Place.session(item.ref))
         .draggable(SessionDrag(ref: item.ref))
-        .contextMenu {
-            SessionMenu(item: item)
-        } preview: {
-            Peek(item: item)
-        }
+        .contextMenu { SessionMenu(item: item) }
         .swipeActions {
             Button(s.running ? "End" : "Remove", role: .destructive) { model.end(item) }
         }
@@ -229,6 +228,9 @@ struct SessionMenu: View {
     @Environment(Workspace.self) private var workspace
 
     var body: some View {
+        if !workspace.panes.contains(item.ref) || model.place.session == nil {
+            Button("Peek", systemImage: "eye") { model.sheet = .peek(item.ref) }
+        }
         if model.place.session != nil, !workspace.panes.contains(item.ref), !workspace.isFull {
             Button("Open Beside", systemImage: "rectangle.split.2x1") { model.split(with: item.ref, .right) }
         }
@@ -251,35 +253,54 @@ struct SessionMenu: View {
 
 /// The session's screen as it is now. Nothing is attached, so nothing is resized.
 struct Peek: View {
-    let item: AppModel.Item
-    @Environment(Settings.self) private var settings
+    let ref: SessionRef
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
     @State private var look: Look?
 
     var body: some View {
-        Group {
-            if let look {
-                ScreenText(rows: look.rows).padding()
-            } else {
-                ProgressView()
+        let theme = model.settings.theme
+        NavigationStack {
+            GeometryReader { geo in
+                // As wide as the sheet, whatever the session's own width.
+                let size = min(15, geo.size.width / (Double(max(look?.cols ?? 80, 20)) + 4) / 0.605)
+                ScrollView {
+                    Text(look?.rows.joined(separator: "\n") ?? "")
+                        .font(.system(size: size, design: .monospaced))
+                        .foregroundStyle(Color(theme.uiText))
+                        .fixedSize()
+                        .padding(size)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .background(Color(theme.uiBackground))
+            .overlay { if look == nil { ProgressView() } }
+            .navigationTitle(model.session(ref)?.name ?? "Session")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Open") {
+                        dismiss()
+                        model.open(ref)
+                    }
+                }
             }
         }
-        .frame(width: 620, height: 400, alignment: .topLeading)
-        .background(Color(settings.theme.uiBackground))
-        .task { look = try? await item.host.call { try await $0.look(id: item.ref.id) } }
+        .presentationSizing(wide: true)
+        .task {
+            while !Task.isCancelled {
+                if let now = try? await model.host(ref.host)?.call({ try await $0.look(id: ref.id) }) { look = now }
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
     }
 }
 
-/// Rows of a terminal's screen as text, shrunk to fit.
-struct ScreenText: View {
-    let rows: [String]
-    @Environment(Settings.self) private var settings
-
-    var body: some View {
-        Text(rows.joined(separator: "\n"))
-            .font(.system(size: 12, design: .monospaced))
-            .minimumScaleFactor(0.5)
-            .foregroundStyle(Color(settings.theme.uiText))
-            .frame(maxWidth: .infinity, alignment: .leading)
+private extension View {
+    /// A page instead of a card, where iOS can.
+    @ViewBuilder func presentationSizing(wide: Bool) -> some View {
+        if #available(iOS 18, *) { presentationSizing(.page) } else { self }
     }
 }
 

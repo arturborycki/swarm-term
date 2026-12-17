@@ -180,7 +180,10 @@ struct PaneView: View {
             if !alone || session?.segments.isEmpty == false || session?.badge != nil {
                 HStack(spacing: 8) {
                     if let session { Image(systemName: session.mark.symbol).foregroundStyle(session.mark.color) }
-                    if !alone { Text(session?.name ?? "Session").fontWeight(focused ? .semibold : .regular) }
+                    if !alone {
+                        Text(session?.name ?? "Session").fontWeight(focused ? .semibold : .regular)
+                        if model.hosts.count > 1, let host = model.host(ref.host) { Text(host.host.title).foregroundStyle(.secondary) }
+                    }
                     if let badge = session?.badge { Badge(text: badge) }
                     Spacer()
                     ForEach(session?.segments ?? [], id: \.self) { Text($0).foregroundStyle(.secondary) }
@@ -195,7 +198,7 @@ struct PaneView: View {
                 }
                 .font(.caption).lineLimit(1)
                 .padding(.horizontal, 10).padding(.vertical, 5)
-                .background(focused && !alone ? AnyShapeStyle(.tint.opacity(0.18)) : AnyShapeStyle(.bar))
+                .background(focused && !alone ? AnyShapeStyle(.tint.opacity(0.18)) : AnyShapeStyle(.bar), ignoresSafeAreaEdges: [])
                 .contentShape(.rect)
                 .onTapGesture { model.place = .session(ref) }
             }
@@ -260,7 +263,7 @@ struct TerminalScreen: View {
         let terminal = connection.terminal(for: ref.id)
         VStack(spacing: 0) {
             if terminal.finding { FindBar(terminal: terminal) }
-            TerminalHost(terminal: terminal, theme: settings.theme, size: settings.fontSize, focused: model.place.session == ref && !terminal.composing && !terminal.finding) {
+            TerminalHost(terminal: terminal, theme: settings.theme, size: settings.fontSize, focused: model.place.session == ref && !terminal.composing && !terminal.finding && !model.lock.locked) {
                 if model.place != .session(ref) { model.place = .session(ref) }
             }
             .padding(.horizontal, 6)

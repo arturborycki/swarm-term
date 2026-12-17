@@ -206,7 +206,7 @@ extension TerminalController: TerminalViewDelegate {
 
     /// A program on the host wants to put text on the clipboard (OSC 52).
     func clipboardCopy(source: TerminalView, content: Data) {
-        guard let text = String(data: content, encoding: .utf8), !text.isEmpty else { return }
+        guard !view.isReplaying, let text = String(data: content, encoding: .utf8), !text.isEmpty else { return }
         let start = text.count > 300 ? text.prefix(300) + "…" : text[...]
         host?.ask(Question(title: "Copy this from the session?", text: String(start), action: "Copy") { UIPasteboard.general.string = text })
     }
@@ -295,8 +295,19 @@ final class SessionTerminalView: TerminalView {
     /// Parses `data` before it returns. Any thread but the main one, one at a time.
     nonisolated func show(_ data: Data, replay: Bool) {
         replaying.value = replay
+        // Requests reach the main queue in order, so those of a replay arrive between these two.
+        if replay { DispatchQueue.main.async { self.replaysOnMain += 1 } }
         feed(byteArray: [UInt8](data)[...])
+        if replay { DispatchQueue.main.async { self.replaysOnMain -= 1 } }
         replaying.value = false
+    }
+
+    /// Whether what the delegate is told now comes from history: it was asked or done long ago.
+    var isReplaying: Bool { replaysOnMain > 0 }
+    private var replaysOnMain = 0
+
+    nonisolated override func bell(source: SwiftTerm.Terminal) {
+        if !replaying.value { super.bell(source: source) }
     }
 
     nonisolated override func send(source: SwiftTerm.Terminal, data: ArraySlice<UInt8>) {

@@ -1,12 +1,12 @@
 # Swarm for iPad — Design
 
-Status: draft with a working prototype in `ios/` (2026-12-16). Section 11 says what the prototype does and what was checked. How the Mac app's features map to the iPad: [IPAD-FEATURES.md](IPAD-FEATURES.md).
+Status: working app in `ios/` (2026-12-16), not released. Section 11 says what was checked and what wasn't. How the Mac app's features map to the iPad: [IPAD-FEATURES.md](IPAD-FEATURES.md).
 
 ## 1. Goal
 
 Open the sessions that run on your servers from an iPad: see which ones wait for you, attach, type, and leave. The sessions live in `swarmd` on the host, so the app can be suspended, killed or moved to another network without anything being lost. The app only has to attach again.
 
-Not a goal: local sessions (iOS has no shells or child processes), a general SSH client, or the Mac app's blocks and input editor.
+Not a goal: local sessions (iOS has no shells or child processes), a general SSH client, or a port of the Mac app's blocks and input editor.
 
 ## 2. Architecture
 
@@ -35,7 +35,7 @@ No change to the daemon or the protocol was needed. `ios/rust` is a Cargo worksp
 
 ### The Swift interface
 
-`connect(target, key, signer, listener)` gives a `Connection` (`sessions`, `create_shell`, `attach`, `is_alive`, `close`); `attach` gives a `Terminal` (`input`, `resize`, `detach`). Swift implements three callbacks: the signer, a connection listener and a terminal listener.
+`connect(target, key, signer, listener)` gives a `Connection`; its `attach` gives a `Terminal` (`input`, `resize`, `detach`). The rest of a connection is in three files: sessions and attachments (`lib.rs`), agents and their work (`agents.rs`), and files, ports, search and the host itself (`host.rs`). Swift implements three callbacks: the signer, a connection listener and a terminal listener.
 
 - `input` and `resize` return at once and keep their order.
 - Each attachment has its own thread, which waits for the terminal to parse each chunk. A long replay neither blocks the app nor fills memory; if the app is too slow, the client's `Lagged` handling attaches again where it stopped.
@@ -75,7 +75,7 @@ The build leaves out SHA-1, CBC and compression. Bindings are made by UniFFI (MP
 - If reading the Keychain fails, the app reports it and doesn't make a new key.
 - A new iPad means a new key. For a lost one, remove its line from `authorized_keys`; the line ends with the device's name.
 - Sessions are only ever opened with the key, and there is no agent forwarding. A password is used for one thing: putting the key on a host (below).
-- *First release:* an option to ask for Face ID or the passcode for each connection (`.userPresence`). The signer already runs where it may wait.
+- The app can be locked (off by default): it then opens with Face ID, Touch ID or the passcode. The lock is a window above everything, sheets included, and takes the keyboard from the sessions below. It guards the screen, not the key. *Later:* asking for each connection (`.userPresence`); the signer already runs where it may wait.
 
 **Getting the key onto a host.** An iPad has no shell to copy the key with, so a host that refuses the key gets a *Set up this host* screen:
 - If the host takes passwords, the user types theirs once. The app logs in with it, adds the key's line to `~/.ssh/authorized_keys` (once, leaving the rest of the file as it is), and connects with the key. Both of SSH's ways to ask are handled: `password`, and `keyboard-interactive` with one hidden question. A host that asks for more, such as a code, is told apart and not supported.
@@ -91,7 +91,7 @@ A narrower key line also works (tested), and is right for a host that should off
 restrict,command="exec $HOME/.local/share/swarm/bin/swarmd bridge" ecdsa-sha2-nistp256 AAAA… Swarm on iPad
 ```
 
-The key then can't forward ports or run other commands directly. It isn't a sandbox: through `swarmd`, it can still open a shell as that user.
+The key then can't forward ports or run other commands, so the app's changes, uploads, browser and host page don't work there. It isn't a sandbox: through `swarmd`, it can still open a shell as that user.
 
 **Host keys.** Nothing is trusted silently.
 - First connection: the app stops before logging in and shows the key's SHA-256 fingerprint. *Trust This Host* stores that exact key.
@@ -102,10 +102,14 @@ The key then can't forward ports or run other commands directly. It isn't a sand
 **Output is untrusted.**
 - What the terminal answers to *replayed* output is dropped, since the program already had its answer and a second one would arrive as typing. SwiftTerm parses synchronously, so the app knows exactly which answers belong to a replay, and needs no time window as `swarmctl attach` does.
 - The shim answers program status queries (OSC 7501), so SwiftTerm's own answers to those are dropped always.
-- Links don't open and programs can't read or write the clipboard until the app can ask first.
-- Names and messages from sessions are cleaned of control characters by `swarm-client`.
+- A link opens only after the app showed its whole address; `localhost` opens in the browser pane. A program that wants to put text on the clipboard (OSC 52) has to wait for the user's yes, and none can read it. History neither asks nor rings again.
+- Names and messages from sessions are cleaned of control characters by `swarm-client`. In changes and in an agent's prompt, control characters and those that reorder or hide text are drawn as visible signs.
 
-**App switcher.** iOS keeps a picture of the app's last screen. *First release:* cover the terminal when leaving the foreground.
+**Commands on the host.** Besides `swarmd bridge`, the app runs its own scripts there (`ios/rust/src/*.sh`) over the same connection. They are fixed text; folders, branches, names and tasks go to them as arguments.
+- Photos are drawn anew before they are sent, so they carry no place or camera details. Files get names of the host's choosing in `~/.cache/swarm/paste`, readable by that user only, and go after a week.
+- The browser pane's port is open on the iPad's loopback address while the pane is. Other apps on the iPad could reach it then. It takes the host's own port number if it's free, because pages often name their port. Pages keep nothing: no cookies or caches outlast the pane, and a link to anywhere else asks first.
+
+**App switcher.** iOS keeps a picture of the app's last screen, so sessions are covered when the app leaves the foreground.
 
 ## 5. Background and reconnecting
 
@@ -131,39 +135,42 @@ The session takes the size of the client that typed last (`docs/DESIGN.md` §7).
 
 ## 6. Screens
 
-- **Hosts.** Name, `user@address:port`; add, edit, delete; the iPad's key. `~/.ssh/config` isn't reachable on iOS, so hosts are typed in. Later: a QR code shown by the Mac app or `swarmctl` with address, user and host key, which also removes the fingerprint question.
-- **Sessions.** "Waiting for you" first, then the rest, newest first. Not by activity: rows would change places under the finger. Marks use a shape and a color, as in the Mac app. New session, pull to refresh; updates arrive by themselves.
-- **Terminal.** Full width. A capsule over it says when it's reconnecting or the program has ended. Old output stays readable meanwhile.
-- **Agents waiting for you** (not built). See below.
+- **The list.** Agents first, with how many wait; then every host with its sessions, in the groups the Mac app shows too. A host that needs something (a key to trust, a password, `swarmd`) says so in its place. Within a group: waiting first, then the newest. Not by activity: rows would change places under the finger. Marks use a shape and a color.
+- **Agents.** A card for each, on every host. See below.
+- **Terminals.** One to four side by side or stacked, from any hosts. Dragging a session from the list onto an edge opens it there. A capsule says when one is reconnecting or has ended; old output stays readable meanwhile. The layout returns when the app is opened again.
+- **Beside them,** one of: the changes in the session's folder, or a browser for the host's servers.
+- **Go to Anything.** One field for sessions, hosts, servers and actions, and for text in every session's output.
+- **A host's page.** Versions, what listens, starting at login, returning after a reboot, agents' hooks, restarting and updating `swarmd`.
 
-On a wide screen these are three columns (hosts, sessions, terminal). Opening a host hides the hosts, because in portrait they cover the sessions and the question about a new host's key; opening a session hides both lists. The sidebar button brings them back one at a time. In a narrow window they are a stack.
+On a wide screen the list stays open; with less room it makes way for a terminal. A narrow window shows one column and one terminal. Hosts are typed in, since `~/.ssh/config` isn't reachable on iOS. Later: a QR code shown by the Mac app or `swarmctl` with address, user and host key, which also removes the fingerprint question.
 
 Fingerprints and keys are shown without hyphenation: iOS otherwise adds hyphens where it breaks a long word, and they look like part of the key.
 
+**Several hosts.** Every host marked "Keep connected" (the default) is connected while the app is open, each with its own state, so one that can't be reached never holds up the rest.
+
 ### Agents: approve and reply
 
-The data is there: `ProgramStatus` has the state, what kind of answer is needed, and a message. The prototype shows it in the list. The next step is a card per waiting agent, over all hosts:
+A card has the agent's state, what it was asked to do, the end of its screen as it is now (`Request::Screen`), and what it changed.
 
-```
-┌ parser · devbox ───────────────── 2 min ago ┐
-│ ! claude-code needs your permission         │
-│ ┌─────────────────────────────────────────┐ │
-│ │ Run `cargo test`?                       │ │  ← Request::Screen, last lines
-│ └─────────────────────────────────────────┘ │
-│ [Approve]   [Stop]   [Reply…]     [Open]    │
-└─────────────────────────────────────────────┘
-```
-
-- **Approve** types the agent's approving keys with `Request::Write`, without attaching or resizing. It must show the prompt itself, not only the status line, and check just before sending that the session is still blocked with the same record and the same screen. Otherwise a late tap could approve something else.
-- **Reply** types text as a paste, then Return, for `question` prompts.
-- **Which keys approve** is known only to the Lua code in `swarmctl` today (Enter for Claude Code, `y` for Codex, others by `swarm.agent.define`). That table should move to a shared crate, or better to the daemon, so every client agrees. Unknown agents get no Approve button.
+- **Approve** types the agent's approving key with `Request::Write`, without attaching or resizing. The card shows the prompt itself. Just before sending, the app checks that the session is still blocked with the same record and shows the same screen; otherwise it refuses and shows what's there now. A late tap can't approve something else.
+- **Reply** types text, as a paste when it has several lines, then Return. Other questions get 1, 2, 3, arrows and Return, for menus.
+- **Which keys approve** is a table here too (`agents.rs`: Return for Claude Code, `y` for Codex). It has to match the one in `swarmctl`. Other agents, also those added with `swarm.agent.define`, get no Approve button.
 - No "approve all", and no approval from a notification without showing the prompt.
+
+### Agents: start, review, merge
+
+- **Starting** asks for host, repository, agent and task. On a host whose `swarmctl` has Lua, it runs `swarmctl agent`, so the user's own settings for worktrees count. Elsewhere, as on Linux, the app's script makes the worktree and branch in the same way and with the same names.
+- **Changes** are everything since the base: commits, what isn't committed, and new files.
+- **Merge** follows the rules of `swarm.agent.merge`: refused while the agent works, with uncommitted files, when the repository is on another branch, or with a conflict, which leaves everything as it was. One rule more: the app names the commit the user reviewed, and refuses if there are newer ones. An agent with a check (`agent.check`) is merged by the host's own `swarmctl`, which has the check's result. Nothing is pushed.
+- **Discard** asks, then deletes the session, worktree and branch.
 
 ## 7. Keyboard
 
-**On-screen.** SwiftTerm's row above the keyboard has Esc, Ctrl, Tab, arrows and common symbols. First release: our own row, configurable, with Ctrl and Alt that stay down for one key, and holding an arrow to repeat.
+**On-screen.** SwiftTerm's row above the keyboard has Esc, Ctrl, Tab, arrows and common symbols. Later: our own row, configurable, with Alt. The keyboard stays away when changes or a browser open beside the terminal.
 
-**Hardware.** Letters, Ctrl, Option as Meta, arrows and function keys go to the session. App shortcuts use Cmd only, which terminals don't use: Cmd+N new session, Cmd+O sessions, Cmd+1…9 open sessions, Cmd+W close the view (detach), Cmd+C/V, Cmd+plus/minus text size. They belong in `.commands`, so holding Cmd lists them. iOS keeps some combinations for itself, such as Cmd+Tab, Cmd+Space and Cmd+H.
+**Writing a message.** A box under the terminal takes several lines with autocorrection or dictation, and photos, and sends them at once.
+
+**Hardware.** Letters, Ctrl, Option as Meta, arrows and function keys go to the session. App shortcuts use Cmd only, which terminals don't use; holding Cmd lists them. Among them: Cmd+N new session, Shift+Cmd+N new agent, Cmd+P Go to Anything, Cmd+1…9 sessions, Cmd+D and Shift+Cmd+D split, Cmd+[ and Cmd+] panes, Cmd+W close the pane (detach), Cmd+F find, Cmd+E write a message, Shift+Cmd+G changes, Cmd+arrows from prompt to prompt, Cmd+plus/minus text size. iOS keeps some combinations for itself, such as Cmd+Tab, Cmd+Space and Cmd+H.
 
 **Pointer and touch.** Scrolling moves through the scrollback; programs that ask for the mouse get it. Long press selects.
 
@@ -171,7 +178,7 @@ The data is there: `ProgramStatus` has the state, what kind of answer is needed,
 
 - **No code from `app/`.** It's AGPL-3.0 with other people's copyright. The App Store's terms add restrictions the AGPL doesn't allow, and we can't grant an exception for code that isn't ours. Nothing in `ios/` was copied from it.
 - **Our crates** are MIT or Apache-2.0: fine. The app can have any license; it's under the repo's for now.
-- **Dependencies:** SwiftTerm is MIT. The Rust tree is MIT, Apache-2.0, BSD, ISC and Unicode, plus UniFFI under MPL-2.0. The MPL covers only UniFFI's own files: the app must say where their source is and publish changes to them (there are none). A license screen is needed.
+- **Dependencies:** SwiftTerm is MIT. The Rust tree is MIT, Apache-2.0, BSD, ISC and Unicode, plus UniFFI under MPL-2.0. The MPL covers only UniFFI's own files: the app must say where their source is and publish changes to them (there are none). `ios/scripts/licenses.py` collects the notices for the app's license screen.
 - **Encryption.** The app contains its own standard cryptography, so it isn't exempt: `ITSAppUsesNonExemptEncryption` is yes. For the US that normally means self-classification as mass-market software with a yearly report; distributing in France needs a French declaration, or France can be left out. This has to be confirmed before submitting; it isn't legal advice.
 - **Review.** Reviewers need a host to connect to: a throwaway server with a demo account whose key setup works from their device. The app runs no downloaded code on the device, so rule 2.5.2 isn't a concern.
 - **Local network.** iOS asks the user before connecting to hosts on the same network; the reason text is in `Info.plist`.
@@ -182,21 +189,20 @@ The data is there: `ProgramStatus` has the state, what kind of answer is needed,
 None is needed for the prototype. New requests go at the end of the enums, and older daemons close the connection on them, so the app must check the version first.
 
 1. **A shorter replay.** `AttachMode::Full` can send 16 MB, which is slow and costly over a mobile network. `ResumeFrom(end - n)` starts anywhere, perhaps inside an escape sequence. A mode "at most n bytes, from a safe point, with the screen snapshot" would fix that.
-2. **Approving keys** in a shared place (section 6).
+2. **Approving keys, and starting and merging agents,** in one place (section 6). They are Lua in `swarmctl`, which the Linux builds leave out, so the app has its own copy of the rules. `swarmctl agents … --json` in plain Rust would serve both, and Linux users without a Mac.
 3. **Notifications.** A suspended app can't be told that an agent waits. That takes Apple's push service, and so a sender that holds our key: a small relay that `swarmd` calls, opt-in per host, with a message that says only "a session is waiting". This is the first part of Swarm that would need a server of ours, so it's a product decision of its own.
 
 ## 10. Phases
 
 | Phase | Contains | Leaves out |
 |---|---|---|
-| **0. Prototype** (built) | Device key, host key checks, hosts, session list with status, new session, attach, type, resize, resume after suspension and lost links | Everything below |
-| **1. TestFlight** | Agent cards with approve, stop and reply; rename and end sessions; our own key row and Cmd shortcuts; text size and themes; copy and paste, links and OSC 52 with a question first; Face ID option; privacy cover; reopening where you were; license screen; app icon; VoiceOver pass; tests of the Swift side | Notifications, several windows |
-| **2. App Store** | Shorter replay; search in all sessions (`Request::Search`); hosts by QR code; several windows; jump hosts; iPhone layout; demo host and export paperwork | Push |
+| **0. Prototype** (built) | Device key, host key checks, hosts, session list with status, new session, attach, type, resize, resume after suspension and lost links | |
+| **The Mac app's features** (built) | Phases 1 and 2 of IPAD-FEATURES.md; lock, privacy cover, themes, shortcuts, license screen, icon | |
+| **1. TestFlight** | Trying it on a real iPad with a hardware keyboard; VoiceOver pass; our own key row; more tests of the Swift side | Notifications, several windows |
+| **2. App Store** | Shorter replay; hosts by QR code; several windows; jump hosts; iPhone layout; demo host and export paperwork | Push |
 | **3. Push** | Relay, notifications, widgets or Live Activities for waiting agents | Local sessions: not possible on iPadOS |
 
-These phases cover the app itself. The Mac app's features are ordered in IPAD-FEATURES.md section 5; its phase 1 goes with phase 1 here.
-
-## 11. The prototype
+## 11. What was checked
 
 ```bash
 ios/scripts/build-rust.sh          # the Rust library and its Swift bindings, into ios/build
@@ -214,12 +220,21 @@ In the app: copy the key, pass it to `test-host.sh authorize '<line>'`, add the 
 - `cargo test` in `ios/rust` covers the password setup without a screen: both ways to ask, a wrong password, a host that wants more or takes only keys, a host that isn't trusted. The install script was run in the OrbStack machine with a home folder of its own and local archives, with a right and a wrong hash.
 - `cargo test -- --ignored` covers the rest of the path without a screen, plus an unknown key, a changed host key and a host key of another kind.
 
+The features of IPAD-FEATURES.md, phases 1 and 2, in the iPad Pro 11-inch Simulator with two hosts at once: the OrbStack machine, and this Mac's `swarmd` 0.2.0 behind the test SSH server, with a stand-in for a coding agent.
+- An agent started from the form, its prompt on the card, approved, its changes reviewed, asked to commit, merged; the host's repository had the commit, and the worktree and branch were gone. Another one discarded.
+- Two hosts' terminals side by side, the divider, dragging a session to an edge, typing in both, the layout after a restart, both hosts let go after 15 seconds and resumed with the missed output.
+- A server's page in the browser pane; search in output and by name; peek; the host page and restarting `swarmd` with a session that went on; a photo sent to Linux, without its place; OSC 52 asking, and not asking again on replay; copying a command's output; light and dark themes; the lock with the Simulator's Face ID.
+- `cargo test --test work` in `ios/rust` runs the same without a screen, against this repository's `swarmd`, with and without Lua on the host: starting, every reason to refuse a merge, conflicts, discarding, approving only what was seen, uploads, ports, search and the host page. `scripts/test-swift.sh` tests the panes.
+
 **Not checked yet:**
-- Installing `swarmd` from GitHub's real release (the addresses answer, and the hashes match the ones GitHub lists).
+- Starting, reviewing and merging on a real Linux host. The test machine has no git, so there the scripts were only checked for syntax with its `sh`; they ran on macOS.
+- A real coding agent. The stand-in reports its state as the real ones' hooks do.
+- Installing or updating `swarmd` from GitHub's real release (the hashes are those the site lists for 0.2.0).
 - Setup against OpenSSH's own password login; the test server is russh's.
+- The shortcuts and typing on a hardware keyboard, the camera, VoiceOver, and dropping pictures from other apps.
 - Split View and resized windows on the iPad, and other iPad sizes.
-- Building with `Swarm.xcodeproj`. Trusting the build plugin is the user's decision, so the app that ran was compiled from the same sources with `swiftc`, leaving the plugin out. The Xcode project resolves its packages, but its build has not run to the end.
-- A real device: Secure Enclave hardware, real suspension, mobile networks, a hardware keyboard.
+- Building with `Swarm.xcodeproj`. Trusting the build plugin is the user's decision, so the app that ran was compiled from the same sources with `swiftc`, leaving the plugin out.
+- A real device: Secure Enclave hardware, real suspension, mobile networks.
 - Speed and memory with a full 16 MB replay.
 
 **Choices made for now, for the user to decide:** iOS 17 as the minimum, the bundle ID `dev.swarm.mobile`, iPad only.

@@ -1,11 +1,5 @@
 import SwiftUI
 
-/// A session on one of the hosts.
-struct SessionRef: Hashable, Codable {
-    let host: Host.ID
-    let id: String
-}
-
 /// What the app shows beside the list.
 enum Place: Hashable, Codable {
     case agents
@@ -24,6 +18,7 @@ enum Sheet: Identifiable, Hashable {
     case settings
     case key
     case split(Workspace.Edge)
+    case peek(SessionRef)
 
     var id: Self { self }
 }
@@ -53,6 +48,7 @@ final class AppModel {
     let settings = Settings()
     let workspace = Workspace()
     let lock: Lock
+    @ObservationIgnored let cover: CoverWindow
     private(set) var key: DeviceKey?
     private(set) var keyError: String?
     /// One for each host, in their order.
@@ -72,6 +68,7 @@ final class AppModel {
 
     init() {
         lock = Lock(settings: settings)
+        cover = CoverWindow(lock: lock)
         do {
             key = try DeviceKey.load()
         } catch {
