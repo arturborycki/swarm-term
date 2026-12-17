@@ -297,6 +297,10 @@ if o.queue then
   return print("queued as task " .. id .. (swarm.agent.queue_paused() and " (the queue is paused: swarmctl queue resume)" or " (the agent board starts it, or swarmctl queue run)"))
 end
 local function failed(e) error((tostring(e):gsub("^.-swarm%.agent%.%a+: ", "")), 0) end
+local function short(path)
+  local home = os.getenv("HOME")
+  return home and path:sub(1, #home + 1) == home .. "/" and "~" .. path:sub(#home + 1) or path
+end
 if #kinds > 1 then
   if o.here then failed("several agents on one task each need a worktree: leave out --here") end
   local ok, all = pcall(swarm.agent.race, { agents = kinds, cwd = o.cwd, name = o.name, prompt = o.task })
@@ -306,7 +310,7 @@ if #kinds > 1 then
   for i, s in ipairs(all) do
     local m = s.meta
     out[i] = { session = s.id, name = s.name, worktree = m["agent.worktree"], branch = m["agent.branch"] }
-    if not o.json then print(s.name .. " works in " .. m["agent.worktree"] .. " on " .. m["agent.branch"]) end
+    if not o.json then print(s.name .. " works in " .. short(m["agent.worktree"]) .. " on " .. m["agent.branch"]) end
   end
   if o.json then return out end
   return
@@ -317,7 +321,7 @@ if not ok then failed(s) end
 if o.focus then swarm.focus(s.id) end
 local m = s.meta
 if o.json then return { session = s.id, name = s.name, worktree = m["agent.worktree"], branch = m["agent.branch"] } end
-print(m["agent.worktree"] and s.name .. " works in " .. m["agent.worktree"] .. " on " .. m["agent.branch"] or "started " .. s.name)
+print(m["agent.worktree"] and s.name .. " works in " .. short(m["agent.worktree"]) .. " on " .. m["agent.branch"] or "started " .. s.name)
 "#;
 
 /// The Lua behind `swarmctl queue`.

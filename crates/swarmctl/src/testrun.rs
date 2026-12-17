@@ -37,7 +37,7 @@ macro_rules! re {
     };
 }
 
-re!(ANSI, r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)");
+re!(ANSI, r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[ -/]+[0-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)");
 re!(CARGO_RESULT, r"^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored");
 re!(CARGO_TEST, r"^test (.+?)(?: - should panic)? \.\.\. FAILED");
 re!(CARGO_PANIC, r"^thread '(.+?)'(?: \(\d+\))? panicked at (?:'(.*)', )?([^\s:][^:]*):(\d+):\d+:?$");

@@ -97,6 +97,7 @@ impl HtmlConverter {
                     Csi
                 }
                 (Escape, b']' | b'P' | b'_' | b'^' | b'X') => Str,
+                (Escape, 0x20..=0x2f) => Escape,
                 (Escape, _) => Text,
                 (Csi, 0x40..=0x7e) => {
                     if b == b'm' {
