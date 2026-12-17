@@ -1,6 +1,13 @@
 /** Blog posts, newest first: listed on /blog/, in the sitemap and in llms.txt. */
 export const POSTS = [
   {
+    href: '/blog/coding-agents/',
+    title: 'Running several coding agents, and keeping up',
+    date: '2026-12-16',
+    summary:
+      'A worktree for each task, one board that shows who needs you, your tests before your eyes, and a queue for the rest: how to run Claude Code, Codex and others side by side in Swarm without losing track.',
+  },
+  {
     href: '/blog/why-lua/',
     title: 'Why Swarm speaks Lua',
     date: '2026-12-16',

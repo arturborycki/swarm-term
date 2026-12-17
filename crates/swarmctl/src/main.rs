@@ -1512,7 +1512,7 @@ pub(crate) async fn type_when_ready(client: &Client, id: &str, cmd: &str, app_wa
 pub(crate) async fn history_text(client: &Client, id: &str) -> Result<String> {
     let mut att = client.attach(id, AttachMode::History, None, true).await?;
     let end = att.live_from;
-    let mut text = TextFilter::default();
+    let mut text = TextFilter { marks: true, ..Default::default() };
     let mut out = Vec::new();
     let mut at = att.replay_from;
     while at < end {
@@ -1527,7 +1527,7 @@ pub(crate) async fn history_text(client: &Client, id: &str) -> Result<String> {
         }
     }
     let _ = att.detach().await;
-    Ok(String::from_utf8_lossy(&out).into_owned())
+    Ok(last_written(&String::from_utf8_lossy(&out)))
 }
 
 fn plural(n: usize) -> &'static str {
@@ -1653,13 +1653,17 @@ struct TextFilter {
     state: FilterState,
     /// The start of a UTF-8 character cut off at the end of the last chunk.
     carry: Vec<u8>,
+    /// Mark where a line is written over (as progress bars do) with a `\r`, for `last_written`.
+    marks: bool,
+    /// After a `\r` that nothing followed yet.
+    returned: bool,
 }
 
 #[derive(Default, Clone, Copy, PartialEq)]
 enum FilterState {
     #[default]
     Text,
-    /// After ESC.
+    /// After ESC, and the intermediate bytes of a sequence such as `ESC ( B`.
     Escape,
     /// In a CSI sequence (`ESC [`), until its final byte.
     Csi,
@@ -1677,14 +1681,21 @@ impl TextFilter {
         for &b in bytes {
             self.state = match (self.state, b) {
                 (Text, 0x1b) => Escape,
-                (Text, b'\r') => Text,
+                (Text, b'\r') => {
+                    self.returned = self.marks;
+                    Text
+                }
                 (Text, b) if b >= 0x20 || b == b'\n' || b == b'\t' => {
+                    if std::mem::take(&mut self.returned) && b != b'\n' {
+                        out.push(b'\r');
+                    }
                     out.push(b);
                     Text
                 }
                 (Text, _) => Text,
                 (Escape, b'[') => Csi,
                 (Escape, b']' | b'P' | b'_' | b'^' | b'X') => Str,
+                (Escape, 0x20..=0x2f) => Escape,
                 (Escape, _) => Text,
                 (Csi, 0x40..=0x7e) => Text,
                 (Csi, _) => Csi,
@@ -1729,8 +1740,13 @@ impl TextFilter {
     }
 }
 
+/// Text with marks, as it stands in the end: of a line written over, what came last.
+fn last_written(text: &str) -> String {
+    text.split('\n').map(|l| l.rsplit('\r').next().unwrap_or(l)).collect::<Vec<_>>().join("\n")
+}
+
 fn push_safe(out: &mut String, text: &str) {
-    out.extend(text.chars().filter(|&c| c == '\n' || c == '\t' || !swarm_proto::is_unsafe_char(c)));
+    out.extend(text.chars().filter(|&c| c == '\n' || c == '\t' || c == '\r' || !swarm_proto::is_unsafe_char(c)));
 }
 
 async fn find(client: &Client, query: &str) -> Result<SessionInfo> {
@@ -2302,7 +2318,7 @@ async fn reattach(client: &Client, id: &str, from: u64, readonly: bool) -> Resul
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_duration, screen_lines, TextFilter};
+    use super::{last_written, parse_duration, screen_lines, TextFilter};
     use std::time::Duration;
 
     #[test]
@@ -2337,6 +2353,15 @@ mod tests {
         out.extend(f.feed(b"6f6f6b\x1b"));
         out.extend(f.feed(b"\\done \x1b]0;title\x07!\n"));
         assert_eq!(String::from_utf8(out).unwrap(), "green\nhook:done !\n");
+    }
+
+    #[test]
+    fn text_filter_knows_character_sets_and_lines_written_over() {
+        let mut f = TextFilter { marks: true, ..Default::default() };
+        let mut out = f.feed(b"\x1b[31mFAILED\x1b(B\x1b[m. 1\r\nBuilding 1/3\rBuilding 2/3\r");
+        out.extend(f.feed(b"\x1b[K    Finished\r\n"));
+        assert_eq!(last_written(&String::from_utf8(out).unwrap()), "FAILED. 1\n    Finished\n");
+        assert_eq!(TextFilter::default().feed(b"a\rb\r\n"), b"ab\n");
     }
 
     #[test]

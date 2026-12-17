@@ -8,10 +8,11 @@ over SSH. Close the window, quit the app, lose Wi-Fi or update Swarm: your
 agents, shells, builds and servers keep running, and the tabs reattach with
 their output.
 
-![Swarm: a local zsh session beside a session on a Linux server running btm, in one split window](site/src/assets/shots/01-splits.png)
+![Swarm: an agent's session, the agent board with its Review, Keep, Create PR, Discard and Reply buttons, and the agent's diff, in one window](site/src/assets/shots/01-review.png)
 
-**See it:** [a one-minute demo](https://swarm-term.com/blog/why-lua/), with the
-story of why Swarm is scripted in Lua.
+**See it:** [a demo and how to run several agents at
+once](https://swarm-term.com/blog/coding-agents/). There's also [why Swarm is
+scripted in Lua](https://swarm-term.com/blog/why-lua/).
 
 **Download:** [swarm-term.com](https://swarm-term.com) or
 [Releases](https://github.com/arturborycki/swarm-term/releases). macOS 13

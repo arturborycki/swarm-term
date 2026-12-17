@@ -78,14 +78,28 @@ const howTo = {
     <a href="/docs/#remote">remote hosts docs</a>.
   </p>
 
-  <h2>Watching several agents</h2>
+  <h2>Running several agents</h2>
   <p>
-    Run one agent per session and keep them in sidebar groups, by host or by project. To watch a few at once, right-click
-    a session and choose <strong>Open in Split</strong>, or drag it onto the open session: local and remote agents can
-    sit side by side.
+    <strong>File → New Agent…</strong> (⌃⌘A) starts an agent on a task in its own git worktree, branch and tab, so
+    several can work in one repository at once. <strong>View → Agent Board</strong> lists them all beside your sessions:
+    who is working, who needs you and who is done. From the board you can approve a permission, reply, run your tests on
+    an agent's work, review it and merge it. <a href="/blog/coding-agents/">Running several coding agents</a> shows the
+    whole way, with a video.
   </p>
   <p>
-    From any other terminal, <code>swarmctl ls</code> lists the sessions and <code>swarmctl attach &lt;name&gt;</code>{' '}
+    To watch a few at once, right-click a session and choose <strong>Open in Split</strong>, or drag it onto the open
+    session: local and remote agents can sit side by side.
+  </p>
+
+  <h2>After a reboot</h2>
+  <p>
+    A restart ends every program, agents included. With <code>swarmctl daemon restore on</code>, Claude Code and Codex
+    come back in the conversation they were in, once they're <a href="/docs/#agent-setup">set up</a>.
+  </p>
+
+  <h2>From another terminal</h2>
+  <p>
+    <code>swarmctl ls</code> lists the sessions and <code>swarmctl attach &lt;name&gt;</code>{' '}
     opens one (add <code>--host</code> for a server). <code>swarmctl dump &lt;name&gt;</code> prints everything the session
     has kept, which is handy for saving an agent's full transcript.
   </p>

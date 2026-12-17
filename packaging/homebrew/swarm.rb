@@ -7,7 +7,7 @@ cask "swarm" do
 
   url "https://github.com/arturborycki/swarm-term/releases/download/v#{version}/Swarm-#{version}.dmg"
   name "Swarm"
-  desc "Terminal with persistent sessions, locally and over SSH"
+  desc "Terminal for coding agents, with persistent sessions"
   homepage "https://swarm-term.com/"
 
   livecheck do
