@@ -9,8 +9,13 @@ struct SwarmApp: App {
         WindowGroup {
             MainView()
                 .environment(model)
-                .preferredColorScheme(.dark)
+                .environment(model.settings)
+                .environment(model.workspace)
+                .preferredColorScheme(model.settings.theme.isLight ? .light : .dark)
+                .overlay { Cover(hidden: phase != .active) }
+                .environment(model)
         }
+        .commands { AppCommands(model: model) }
         .onChange(of: phase) { _, now in
             switch now {
             case .background: model.enteredBackground()
@@ -21,57 +26,75 @@ struct SwarmApp: App {
     }
 }
 
-/// The app's state: the device key, the hosts, and the host that's open.
-@MainActor @Observable
-final class AppModel {
-    let store = HostStore()
-    private(set) var key: DeviceKey?
-    private(set) var keyError: String?
-    private(set) var open: HostConnection?
+/// Hides sessions in the app switcher, and until the user unlocks the app if they chose that.
+struct Cover: View {
+    let hidden: Bool
+    @Environment(AppModel.self) private var model
 
-    /// How long a connection is kept after the app leaves the screen, for quick switches. iOS
-    /// gives about 30 seconds.
-    private static let grace = Duration.seconds(15)
-    private var leaving: Task<Void, Never>?
-
-    init() {
-        do {
-            key = try DeviceKey.load()
-        } catch {
-            keyError = error.localizedDescription
+    var body: some View {
+        if model.lock.locked {
+            ZStack {
+                Rectangle().fill(.background).ignoresSafeArea()
+                ContentUnavailableView {
+                    Label("Swarm is locked", systemImage: "lock.fill")
+                } description: {
+                    if let why = model.lock.refused { Text(why) }
+                } actions: {
+                    Button("Unlock") { Task { await model.lock.unlock() } }.buttonStyle(.borderedProminent)
+                }
+            }
+        } else if hidden {
+            ZStack {
+                Rectangle().fill(.background).ignoresSafeArea()
+                Image(systemName: "terminal").font(.largeTitle).foregroundStyle(.secondary)
+            }
+            .accessibilityHidden(true)
         }
     }
+}
 
-    func select(_ host: Host?) {
-        if let host, open?.host == host { return }
-        open?.close()
-        open = nil
-        guard let host, let key else { return }
-        open = HostConnection(host: host, key: key) { [store] in store.save($0) }
-    }
+/// The shortcuts of a hardware keyboard. All use Cmd, which terminals don't; holding it lists them.
+struct AppCommands: Commands {
+    let model: AppModel
 
-    func enteredBackground() {
-        guard let open, leaving == nil else { return }
-        var task = UIBackgroundTaskIdentifier.invalid
-        let end = {
-            UIApplication.shared.endBackgroundTask(task)
-            task = .invalid
+    var body: some Commands {
+        let space = model.workspace
+        let open = model.place.session != nil
+        CommandGroup(replacing: .newItem) {
+            Button("New Session") { model.newSession() }.keyboardShortcut("n")
+            Button("New Agent…") { model.sheet = .newAgent(nil) }.keyboardShortcut("n", modifiers: [.command, .shift])
         }
-        task = UIApplication.shared.beginBackgroundTask(withName: "Let go of sessions") { [weak self] in
-            // Less time than expected: now.
-            self?.leaving?.cancel()
+        CommandMenu("Go") {
+            Button("Go to Anything…") { model.sheet = .search }.keyboardShortcut("p")
+            Button("Find in All Sessions…") { model.sheet = .search }.keyboardShortcut("f", modifiers: [.command, .shift])
+            Button("Agents") { model.place = .agents }.keyboardShortcut("a", modifiers: [.command, .shift])
+            Divider()
+            ForEach(Array(model.allSessions.prefix(9).enumerated()), id: \.element.ref) { i, item in
+                Button(item.session.name) { model.open(item.ref) }.keyboardShortcut(KeyEquivalent(Character("\(i + 1)")))
+            }
         }
-        leaving = Task {
-            try? await Task.sleep(for: Self.grace)
-            if UIApplication.shared.applicationState == .background { await open.suspend() }
-            leaving = nil
-            end()
+        CommandMenu("Session") {
+            Group {
+                Button("Find…") { model.focusedTerminal?.finding = true }.keyboardShortcut("f")
+                Button("Write a Message…") { model.focusedTerminal?.composing.toggle() }.keyboardShortcut("e")
+                Button("Changes") { space.toggleChanges() }.keyboardShortcut("g", modifiers: [.command, .shift])
+                Divider()
+                Button("Split Right…") { model.sheet = .split(.right) }.keyboardShortcut("d")
+                Button("Split Down…") { model.sheet = .split(.down) }.keyboardShortcut("d", modifiers: [.command, .shift])
+                Button("Next Pane") { space.step(1) }.keyboardShortcut("]")
+                Button("Previous Pane") { space.step(-1) }.keyboardShortcut("[")
+                Button("Close Pane") { model.closePane() }.keyboardShortcut("w")
+                Divider()
+                Button("Previous Prompt") { model.focusedTerminal?.jump(up: true) }.keyboardShortcut(.upArrow)
+                Button("Next Prompt") { model.focusedTerminal?.jump(up: false) }.keyboardShortcut(.downArrow)
+                Button("Copy Last Output") { model.focusedTerminal?.copyLastOutput() }.keyboardShortcut("c", modifiers: [.command, .shift])
+            }
+            .disabled(!open)
         }
-    }
-
-    func becameActive() {
-        leaving?.cancel()
-        guard let open else { return }
-        Task { await open.resume() }
+        CommandGroup(after: .toolbar) {
+            Button("Bigger Text") { model.settings.fontSize += 1 }.keyboardShortcut("+")
+            Button("Smaller Text") { model.settings.fontSize -= 1 }.keyboardShortcut("-")
+            Button("Normal Text Size") { model.settings.fontSize = Settings.normalSize }.keyboardShortcut("0")
+        }
     }
 }

@@ -143,6 +143,11 @@ impl server::Handler for Login {
             .env_clear()
             .env("HOME", home)
             .env("PATH", "/usr/bin:/bin")
+            .env("SHELL", "/bin/sh")
+            .env("SWARM_CONFIG", home.join("init.lua"))
+            // Commits need an author, and the user's own git settings have no say here.
+            .envs(["AUTHOR", "COMMITTER"].into_iter().flat_map(|w| [(format!("GIT_{w}_NAME"), "t"), (format!("GIT_{w}_EMAIL"), "t@t")]))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("SWARM_RUNTIME_DIR", home.join("run"))
             .env("SWARM_STATE_DIR", home.join("state"))
             .current_dir(home)
@@ -181,6 +186,28 @@ impl server::Handler for Login {
         if let Some(stdin) = self.stdin.get_mut(&id) {
             let _ = stdin.write_all(data).await;
         }
+        Ok(())
+    }
+
+    async fn channel_eof(&mut self, id: ChannelId, _: &mut Session) -> Result<(), russh::Error> {
+        self.stdin.remove(&id);
+        Ok(())
+    }
+
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        host: &str,
+        port: u32,
+        _: &str,
+        _: u32,
+        reply: server::ChannelOpenHandle,
+        _: &mut Session,
+    ) -> Result<(), russh::Error> {
+        assert_eq!(host, "localhost");
+        let Ok(mut to) = tokio::net::TcpStream::connect(("127.0.0.1", port as u16)).await else { return Ok(()) };
+        reply.accept().await;
+        tokio::spawn(async move { tokio::io::copy_bidirectional(&mut channel.into_stream(), &mut to).await });
         Ok(())
     }
 

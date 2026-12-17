@@ -13,25 +13,100 @@ final class TerminalController {
         case ended(String)
     }
 
-    let id: String
+    let ref: SessionRef
     let view: SessionTerminalView
     private(set) var state: State = .attaching
-
-    private var connection: Connection?
-    private var terminal: Terminal?
-    private var feed: Feed?
-    private var shown: UInt64?
-    private var size: (cols: UInt16, rows: UInt16)?
-    private var resizing: Task<Void, Never>?
-
-    init(id: String) {
-        self.id = id
-        view = SessionTerminalView(frame: .zero, font: .monospacedSystemFont(ofSize: 14, weight: .regular))
-        view.terminalDelegate = self
-        view.nativeBackgroundColor = .black
-        view.nativeForegroundColor = UIColor(white: 0.9, alpha: 1)
-        view.laidOut = { [weak self] cols, rows in self?.laidOut(cols, rows) }
+    /// Only looking: the session keeps its size, and nothing is typed.
+    var watching = false {
+        didSet { if watching != oldValue, let connection, terminal != nil { attach(to: connection) } }
     }
+    /// The search bar, and the box for writing a message, are open.
+    var finding = false
+    var composing = false
+    /// Files on their way to the host.
+    private(set) var uploads = 0
+
+    // Not observed: the view's own update reads and changes these.
+    @ObservationIgnored private weak var host: HostConnection?
+    private let settings: Settings
+    @ObservationIgnored private var connection: Connection?
+    @ObservationIgnored private var terminal: Terminal?
+    @ObservationIgnored private var feed: Feed?
+    @ObservationIgnored private var shown: UInt64?
+    @ObservationIgnored private var size: (cols: UInt16, rows: UInt16)?
+    @ObservationIgnored private var resizing: Task<Void, Never>?
+    @ObservationIgnored private var applied: (theme: Theme, size: Double)?
+    @ObservationIgnored private var pinched = 0.0
+
+    init(ref: SessionRef, settings: Settings, host: HostConnection) {
+        self.ref = ref
+        self.settings = settings
+        self.host = host
+        view = SessionTerminalView(frame: .zero, font: .monospacedSystemFont(ofSize: settings.fontSize, weight: .regular))
+        view.terminalDelegate = self
+        view.laidOut = { [weak self] cols, rows in self?.laidOut(cols, rows) }
+        view.answered = { [weak self] data in self?.terminal?.input(data: data) }
+        view.pastedImages = { [weak self] images in self?.send(images) }
+        view.addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(pinch)))
+        show(theme: settings.theme, size: settings.fontSize)
+    }
+
+    /// Dresses the view as the settings say.
+    func show(theme: Theme, size: Double) {
+        if applied?.theme != theme { theme.apply(to: view) }
+        if applied?.size != size { view.font = .monospacedSystemFont(ofSize: size, weight: .regular) }
+        applied = (theme, size)
+    }
+
+    @objc private func pinch(_ gesture: UIPinchGestureRecognizer) {
+        if gesture.state == .began { pinched = settings.fontSize }
+        if gesture.state == .changed { settings.fontSize = pinched * gesture.scale }
+    }
+
+    // MARK: Doing things with it
+
+    func type(_ data: Data) {
+        if !watching { terminal?.input(data: data) }
+    }
+
+    /// Shows the prompt before or after what's on screen. Needs a shell that marks its prompts.
+    func jump(up: Bool) {
+        if let row = up ? view.previousSemanticPromptRow() : view.nextSemanticPromptRow() {
+            view.scrollTo(row: row)
+        } else if !up {
+            view.scroll(toPosition: 1)
+        }
+    }
+
+    var hasPrompts: Bool { view.semanticCommandOutputRows() != nil || view.previousSemanticPromptRow() != nil }
+
+    func copyLastOutput() {
+        guard view.selectSemanticCommandOutput(), let text = view.getSelection() else {
+            host?.ask(Question(title: "Nothing to copy", text: "The shell hasn’t marked any command’s output here. Swarm’s shell integration does that."))
+            return
+        }
+        UIPasteboard.general.string = text
+        view.selectNone()
+    }
+
+    /// Puts files on the host and types their paths, as a drop on a terminal does.
+    func send(_ files: [Upload]) {
+        guard let host, !watching else { return }
+        uploads += files.count
+        Task {
+            for file in files {
+                do {
+                    let path = try await host.call { try await $0.upload(data: file.data, ending: file.ending) }
+                    view.pasteText(path.forShell + " ")
+                } catch {
+                    host.ask(Question(title: "The file wasn’t sent", text: explain(error)))
+                }
+                uploads -= 1
+            }
+        }
+    }
+
+    // MARK: Attaching
 
     func attach(to connection: Connection) {
         if case .ended = state { return }
@@ -62,7 +137,7 @@ final class TerminalController {
         Task {
             do {
                 let made = try await connection.attach(
-                    id: id, cols: size.cols, rows: size.rows, resumeFrom: shown, listener: feed)
+                    id: ref.id, cols: size.cols, rows: size.rows, resumeFrom: shown, watch: watching, listener: feed)
                 guard self.feed === feed else { return made.detach() }
                 terminal = made
                 state = .live
@@ -102,7 +177,9 @@ final class TerminalController {
 
 extension TerminalController: TerminalViewDelegate {
     func send(source: TerminalView, data: ArraySlice<UInt8>) {
-        terminal?.input(data: Data(data))
+        let data = Data(data)
+        type(data)
+        host?.typed(ref, data)
     }
 
     func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
@@ -113,10 +190,37 @@ extension TerminalController: TerminalViewDelegate {
     func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
     func scrolled(source: TerminalView, position: Double) {}
     func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}
-    /// Links, and the clipboard for programs on the host, wait until the app can ask first.
-    func requestOpenLink(source: TerminalView, request: TerminalLinkRequest) {}
-    func clipboardCopy(source: TerminalView, content: Data) {}
+
+    /// A link's text can say one thing and lead to another, so its address is shown first.
+    func requestOpenLink(source: TerminalView, request: TerminalLinkRequest) {
+        var text = request.link
+        if !text.contains("://"), text.hasPrefix("localhost:") || text.hasPrefix("127.0.0.1:") { text = "http://" + text }
+        guard let url = URL(string: text), let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme), let name = url.host() else { return }
+        if ["localhost", "127.0.0.1", "0.0.0.0", "::1"].contains(name), scheme == "http" {
+            // The host's own, so it opens beside the terminal.
+            host?.openLocal(ref, url)
+            return
+        }
+        host?.ask(Question(title: "Open this link?", text: url.absoluteString, action: "Open") { UIApplication.shared.open(url) })
+    }
+
+    /// A program on the host wants to put text on the clipboard (OSC 52).
+    func clipboardCopy(source: TerminalView, content: Data) {
+        guard let text = String(data: content, encoding: .utf8), !text.isEmpty else { return }
+        let start = text.count > 300 ? text.prefix(300) + "…" : text[...]
+        host?.ask(Question(title: "Copy this from the session?", text: String(start), action: "Copy") { UIPasteboard.general.string = text })
+    }
+
+    /// Never given out: it may hold a password.
     func clipboardRead(source: TerminalView) -> Data? { nil }
+}
+
+extension String {
+    /// A path as a shell takes it.
+    var forShell: String {
+        let plain = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "/._-+@:,=%"))
+        return unicodeScalars.allSatisfy { plain.contains($0) } ? self : "'" + replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
 }
 
 /// Feeds an attachment's output to the view, on the attachment's thread: it waits while the view
@@ -175,6 +279,9 @@ private final class Feed: TerminalListener, @unchecked Sendable {
 /// had its answer, and a second one would arrive as typing.
 final class SessionTerminalView: TerminalView {
     var laidOut: ((Int, Int) -> Void)?
+    /// The terminal's own answer to a program, which isn't typing.
+    var answered: (@MainActor (Data) -> Void)?
+    var pastedImages: (([Upload]) -> Void)?
 
     private let replaying = Flag()
 
@@ -185,18 +292,29 @@ final class SessionTerminalView: TerminalView {
         laidOut?(size.cols, size.rows)
     }
 
-    /// Parses `data` before it returns. Any thread, one at a time.
+    /// Parses `data` before it returns. Any thread but the main one, one at a time.
     nonisolated func show(_ data: Data, replay: Bool) {
         replaying.value = replay
         feed(byteArray: [UInt8](data)[...])
         replaying.value = false
     }
 
-    /// The terminal's own answers (typing doesn't come this way), sent while it parses.
     nonisolated override func send(source: SwiftTerm.Terminal, data: ArraySlice<UInt8>) {
+        // Pasted text comes this way too, on the main thread; answers are given while parsing.
+        if Thread.isMainThread { return super.send(source: source, data: data) }
         // The session's shim answers status queries itself.
         if replaying.value || data.starts(with: Array("\u{1b}]7501;".utf8)) { return }
-        super.send(source: source, data: data)
+        let data = Data(data)
+        Task { @MainActor in answered?(data) }
+    }
+
+    override func paste(_ sender: Any?) {
+        // Text first: a copied web page often has both.
+        if !UIPasteboard.general.hasStrings, let images = UIPasteboard.general.images, !images.isEmpty {
+            pastedImages?(images.compactMap(Upload.init(image:)))
+        } else {
+            super.paste(sender)
+        }
     }
 
     private final class Flag: @unchecked Sendable {

@@ -1,79 +1,156 @@
 import SwiftUI
 
-struct MainView: View {
-    @Environment(AppModel.self) private var model
-    @State private var host: Host.ID?
-    @State private var session: String?
-    @State private var editing: Host?
-    @State private var showKey = false
-    @State private var columns = NavigationSplitViewVisibility.doubleColumn
+extension HostConnection {
+    /// How it is, in a few words.
+    var summary: String {
+        switch state {
+        case .off: "Not connected"
+        case .connecting, .suspended: "Connecting…"
+        case .connected: "No sessions"
+        case .waiting: "Can’t reach it"
+        case .failed: "Can’t connect"
+        case .askTrust: "New host: check its key"
+        case .needsKey: "Set up this host"
+        case .needsDaemon: "Install swarmd"
+        case .settingUp: "Setting up…"
+        }
+    }
 
-    var body: some View {
-        NavigationSplitView(columnVisibility: $columns) {
-            HostList(selection: $host, editing: $editing, showKey: $showKey)
-        } content: {
-            if let open = model.open {
-                SessionList(connection: open, selection: $session)
-            } else {
-                // The host list starts hidden (portrait has no room for it), so this says where to begin.
-                ContentUnavailableView {
-                    Label("No host open", systemImage: "server.rack")
-                } actions: {
-                    if !model.store.hosts.isEmpty { Button("Show Hosts") { columns = .all } }
-                    Button("Add Host") { editing = Host() }
-                }
-            }
-        } detail: {
-            if let open = model.open, let session {
-                TerminalScreen(connection: open, id: session)
-                    .id(session)
-            } else {
-                ContentUnavailableView("No session open", systemImage: "terminal")
-            }
+    var symbol: String {
+        switch state {
+        case .off, .connected: "circle"
+        case .connecting, .suspended, .settingUp: "ellipsis.circle"
+        case .waiting: "wifi.exclamationmark"
+        case .failed: "exclamationmark.triangle"
+        case .askTrust: "lock.shield"
+        case .needsKey: "key"
+        case .needsDaemon: "square.and.arrow.down"
         }
-        .onChange(of: host) { _, id in
-            session = nil
-            model.select(model.store.hosts.first { $0.id == id })
-            // In portrait the host list covers the sessions, and the question about a new host's key.
-            if id != nil { columns = .doubleColumn }
+    }
+
+    var needsUser: Bool {
+        switch state {
+        case .askTrust, .needsKey, .needsDaemon, .failed: true
+        default: false
         }
-        .onChange(of: session) { _, id in
-            if id != nil { columns = .detailOnly }
-        }
-        .sheet(item: $editing) { HostEditor(host: $0, saved: { saved in
-            if saved.id == host { model.select(saved) }
-        }) }
-        .sheet(isPresented: $showKey) { KeyView() }
     }
 }
 
-struct HostList: View {
+/// A host: how it's connected, and what can be changed there.
+struct HostPage: View {
+    let connection: HostConnection
     @Environment(AppModel.self) private var model
-    @Binding var selection: Host.ID?
-    @Binding var editing: Host?
-    @Binding var showKey: Bool
+    @State private var info: HostInfo?
+    @State private var ports: [PortInfo] = []
+    @State private var working: String?
 
     var body: some View {
-        List(selection: $selection) {
-            ForEach(model.store.hosts) { host in
-                VStack(alignment: .leading) {
-                    Text(host.title)
-                    Text(host.detail).font(.caption).foregroundStyle(.secondary)
-                }
-                .contextMenu { Button("Edit", systemImage: "pencil") { editing = host } }
-                .swipeActions {
-                    Button("Delete", role: .destructive) {
-                        if selection == host.id { selection = nil }
-                        model.store.remove(host)
+        Group {
+            if connection.state == .connected { page } else { ConnectionStatus(connection: connection) }
+        }
+        .navigationTitle(connection.host.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button("New Session", systemImage: "plus") { model.newSession(on: connection.id) }.disabled(connection.state != .connected)
+                Menu("More", systemImage: "ellipsis.circle") {
+                    Button("Edit…", systemImage: "pencil") { model.sheet = .host(connection.host) }
+                    if connection.state != .off { Button("Disconnect", systemImage: "xmark.circle") { connection.close() } }
+                    Button("Remove Host…", systemImage: "trash", role: .destructive) {
+                        model.ask(Question(title: "Remove \(connection.host.title)?", text: "Its sessions keep running. This iPad’s key stays in "
+                            + "~/.ssh/authorized_keys there until you remove it.", action: "Remove", role: .destructive) { model.remove(connection.host) })
                     }
-                    Button("Edit") { editing = host }
                 }
             }
         }
-        .navigationTitle("Hosts")
-        .toolbar {
-            Button("Add Host", systemImage: "plus") { editing = Host() }
-            Button("This iPad’s Key", systemImage: "key") { showKey = true }
+    }
+
+    private var page: some View {
+        Form {
+            Section {
+                LabeledContent("Address", value: connection.host.detail)
+                if let d = connection.daemon {
+                    LabeledContent("Name", value: d.hostname)
+                    LabeledContent("swarmd", value: d.version.split(separator: "+").first.map(String.init) ?? d.version)
+                }
+                if let info {
+                    LabeledContent("System", value: info.system)
+                    LabeledContent("Uptime", value: info.uptime)
+                }
+                LabeledContent("Sessions", value: "\(connection.sessions.count)")
+            }
+            if let info {
+                Section {
+                    if let on = info.atLogin { toggle("Start swarmd at login", on) { .atLogin(on: $0) } }
+                    if let on = info.restore { toggle("Bring sessions back after a reboot", on) { .restore(on: $0) } }
+                }
+                if !info.agents.isEmpty {
+                    Section {
+                        ForEach(info.agents, id: \.self) { Text($0) }
+                        Button("Have Them Report to Swarm") { change("Changing the agents’ settings…", .agentHooks) }
+                    } header: { Text("Coding agents") } footer: {
+                        Text("Agents that report show when they’re working, waiting or done. This adds hooks to their settings on the host.")
+                    }
+                }
+            } else {
+                Section { HStack { ProgressView(); Text("Asking the host…").foregroundStyle(.secondary) } }
+            }
+            if !ports.isEmpty {
+                Section("Servers") {
+                    ForEach(ports, id: \.self) { p in
+                        Button("\(String(p.port))  \(p.program)", systemImage: "globe") {
+                            let ref = SessionRef(host: connection.id, id: p.session)
+                            model.open(ref)
+                            model.workspace.side = .browser(ref, URL(string: "http://localhost:\(p.port)/"))
+                        }
+                    }
+                }
+            }
+            Section {
+                if let version = info?.update {
+                    Button("Update swarmd to \(version)…") {
+                        model.ask(Question(title: "Update swarmd on \(connection.host.title)?", text: "The host downloads \(version) from Swarm’s releases on "
+                            + "GitHub, checks it and restarts swarmd. Sessions keep running.", action: "Update") {
+                            leave("Updating swarmd…") { try await $0.updateDaemon() }
+                        })
+                    }
+                }
+                Button("Restart swarmd…") {
+                    model.ask(Question(title: "Restart swarmd on \(connection.host.title)?", text: "Every app connected to it, here and elsewhere, reconnects. "
+                        + "Sessions keep running.", action: "Restart") { leave("Restarting swarmd…") { try await $0.restartDaemon() } })
+                }
+            }
+            if let working { Section { HStack { ProgressView(); Text(working) } } }
+        }
+        .disabled(working != nil)
+        .task { await load() }
+        .refreshable { await load() }
+    }
+
+    private func load() async {
+        ports = (try? await connection.call { try await $0.ports() }) ?? []
+        do { info = try await connection.call { try await $0.hostInfo() } } catch { model.failed("The host didn’t say how it is", error) }
+    }
+
+    private func toggle(_ title: String, _ on: Bool, _ what: @escaping (Bool) -> HostChange) -> some View {
+        Toggle(title, isOn: .init(get: { on }, set: { change("Changing it…", what($0)) }))
+    }
+
+    private func change(_ doing: String, _ what: HostChange) {
+        working = doing
+        Task {
+            do { try await connection.call { try await $0.changeHost(change: what) } } catch { model.failed("Not changed", error) }
+            await load()
+            working = nil
+        }
+    }
+
+    /// For what ends the connection: it comes back by itself.
+    private func leave(_ doing: String, _ work: @escaping (Connection) async throws -> Void) {
+        working = doing
+        Task {
+            do { try await connection.call(work) } catch { model.failed("Not done", error) }
+            working = nil
         }
     }
 }
@@ -83,7 +160,6 @@ struct HostEditor: View {
     @Environment(\.dismiss) private var dismiss
     @State var host: Host
     @State private var port = ""
-    let saved: (Host) -> Void
 
     private var valid: Bool {
         !host.address.isEmpty && !host.user.isEmpty && UInt16(port) ?? 0 > 0
@@ -103,6 +179,11 @@ struct HostEditor: View {
                 .multilineTextAlignment(.leading)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
+                Section {
+                    Toggle("Keep connected", isOn: $host.keepsConnected)
+                } footer: {
+                    Text("Connects whenever Swarm is open, so its agents can reach you. Otherwise, connect from the host’s page.")
+                }
                 if host.trustedKey != nil {
                     Section {
                         Button("Forget Host Key", role: .destructive) { host.trustedKey = nil }
@@ -121,8 +202,7 @@ struct HostEditor: View {
                         host.port = UInt16(port) ?? 22
                         // A key belongs to an address.
                         if moved == true { host.trustedKey = nil }
-                        model.store.save(host)
-                        saved(host)
+                        model.save(host)
                         dismiss()
                     }
                     .disabled(!valid)
@@ -170,77 +250,7 @@ struct KeyView: View {
     }
 }
 
-struct SessionList: View {
-    let connection: HostConnection
-    @Binding var selection: String?
-
-    var body: some View {
-        List(selection: $selection) {
-            let waiting = connection.sessions.filter(\.waits)
-            if !waiting.isEmpty {
-                Section("Waiting for you") { rows(waiting) }
-            }
-            Section(waiting.isEmpty ? "" : "Sessions") { rows(connection.sessions.filter { !$0.waits }) }
-        }
-        .overlay { ConnectionStatus(connection: connection) }
-        .navigationTitle(connection.host.title)
-        .toolbar {
-            Button("New Session", systemImage: "plus") {
-                Task { if let id = await connection.newSession() { selection = id } }
-            }
-            .disabled(connection.state != .connected)
-        }
-        .refreshable { await connection.refresh() }
-    }
-
-    private func rows(_ sessions: [Session]) -> some View {
-        ForEach(sessions, id: \.id) { SessionRow(session: $0).tag($0.id) }
-    }
-}
-
-extension Session {
-    var waits: Bool { program?.state == .blocked }
-}
-
-struct SessionRow: View {
-    let session: Session
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline) {
-            // A shape and a color, never color alone.
-            Image(systemName: mark.0).foregroundStyle(mark.1).accessibilityLabel(mark.2)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(session.name).lineLimit(1)
-                // The end of a path says the most.
-                Text(detail).font(.caption).foregroundStyle(.secondary)
-                    .lineLimit(session.program == nil ? 1 : 2)
-                    .truncationMode(session.program == nil ? .head : .tail)
-            }
-        }
-    }
-
-    private var mark: (String, Color, String) {
-        if !session.running { return ("circle", .secondary, "Exited") }
-        switch session.program?.state {
-        case .blocked: return ("exclamationmark.circle.fill", .orange, "Waiting for you")
-        case .working: return ("circle.lefthalf.filled", .blue, "Working")
-        case .done: return ("checkmark.circle.fill", .green, "Done")
-        case .error: return ("xmark.octagon.fill", .red, "Failed")
-        case .idle, nil: return ("circle.fill", .secondary, "Running")
-        }
-    }
-
-    private var detail: String {
-        if !session.running { return session.exitCode.map { "exited \($0)" } ?? "ended" }
-        if let program = session.program {
-            let said = program.message ?? program.waitsFor ?? ""
-            return [program.app, said].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: ": ")
-        }
-        return [session.foreground, session.cwd].compactMap { $0 }.joined(separator: " · ")
-    }
-}
-
-/// Covers the list with what's wrong, or the question to answer, when not connected.
+/// What's wrong, or the question to answer, when not connected.
 struct ConnectionStatus: View {
     let connection: HostConnection
     @State private var askPassword = false
@@ -251,9 +261,13 @@ struct ConnectionStatus: View {
     var body: some View {
         switch connection.state {
         case .connected:
-            if connection.sessions.isEmpty { ContentUnavailableView("No sessions", systemImage: "terminal") }
+            EmptyView()
+        case .off:
+            message("Not connected", "server.rack", connection.host.detail) {
+                Button("Connect") { connection.connect() }.buttonStyle(.borderedProminent)
+            }
         case .connecting, .suspended:
-            if connection.sessions.isEmpty { ProgressView("Connecting…") }
+            ProgressView("Connecting…").frame(maxWidth: .infinity, maxHeight: .infinity)
         case .settingUp(let what):
             ProgressView(what).frame(maxWidth: .infinity, maxHeight: .infinity).background(.background)
         case .needsKey(let canUsePassword, let note):
@@ -320,44 +334,4 @@ struct ConnectionStatus: View {
         }
         .background(.background)
     }
-}
-
-struct TerminalScreen: View {
-    let connection: HostConnection
-    let id: String
-
-    var body: some View {
-        let terminal = connection.terminal(for: id)
-        TerminalHost(view: terminal.view)
-            .padding(.horizontal, 6)
-            .background(.black)
-            .overlay(alignment: .top) {
-                if let note = note(terminal) {
-                    Text(note).font(.callout).padding(8).background(.thinMaterial, in: .capsule).padding()
-                }
-            }
-            .navigationTitle(connection.sessions.first { $0.id == id }?.name ?? "Session")
-            .navigationBarTitleDisplayMode(.inline)
-    }
-
-    private func note(_ terminal: TerminalController) -> String? {
-        if case .ended(let why) = terminal.state { return why }
-        switch connection.state {
-        case .connected: return terminal.state == .attaching ? "Opening…" : nil
-        case .connecting, .suspended: return "Reconnecting…"
-        case .waiting(let reason): return "Reconnecting… (\(reason))"
-        case .failed, .askTrust, .needsKey, .needsDaemon, .settingUp: return "Not connected"
-        }
-    }
-}
-
-struct TerminalHost: UIViewRepresentable {
-    let view: SessionTerminalView
-
-    func makeUIView(context: Context) -> SessionTerminalView {
-        Task { @MainActor in _ = view.becomeFirstResponder() }
-        return view
-    }
-
-    func updateUIView(_ view: SessionTerminalView, context: Context) {}
 }

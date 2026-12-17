@@ -124,10 +124,10 @@ async fn a_session_from_start_to_resume() {
     let target = trusted().await;
     let conn = open(key(), target.clone()).await.unwrap();
     println!("{:?}", conn.daemon());
-    let made = conn.create_shell(80, 24).await.unwrap();
+    let made = conn.create_shell(80, 24, None, None).await.unwrap();
 
     let first = Arc::new(Screen::default());
-    let term = conn.attach(made.id.clone(), 100, 30, None, first.clone()).await.unwrap();
+    let term = conn.attach(made.id.clone(), 100, 30, None, false, first.clone()).await.unwrap();
     term.input(b"stty size; echo one-$((20+3))\n".to_vec());
     first.wait("output", |s| s.count("one-23") == 1 && s.count("30 100") == 1).await;
     term.resize(70, 20);
@@ -148,7 +148,7 @@ async fn a_session_from_start_to_resume() {
     let conn = open(key(), target).await.unwrap();
     assert!(conn.sessions().await.unwrap().iter().any(|s| s.id == made.id && s.running));
     let second = Arc::new(Screen::default());
-    let term = conn.attach(made.id.clone(), 100, 30, Some(offset), second.clone()).await.unwrap();
+    let term = conn.attach(made.id.clone(), 100, 30, Some(offset), false, second.clone()).await.unwrap();
     second.wait("what was missed", |s| s.count("two-42") == 1).await;
     assert_eq!(*second.resets.lock().unwrap(), 0);
     assert_eq!(second.count("one-23"), 0, "resuming sent what was already shown");
@@ -181,9 +181,9 @@ async fn a_dropped_link_is_noticed_at_once() {
     let _host = HOST.lock().await;
     let events = Arc::new(Events::default());
     let conn = open_with(key(), trusted().await, events.clone()).await.unwrap();
-    let made = conn.create_shell(80, 24).await.unwrap();
+    let made = conn.create_shell(80, 24, None, None).await.unwrap();
     let screen = Arc::new(Screen::default());
-    let term = conn.attach(made.id, 80, 24, None, screen.clone()).await.unwrap();
+    let term = conn.attach(made.id, 80, 24, None, false, screen.clone()).await.unwrap();
     // Ends the bridges to this daemon, told from any other by the folder in their environment.
     term.input(b"for p in $(pgrep -f 'swarmd bridge'); do grep -qz \"^SWARM_RUNTIME_DIR=$SWARM_RUNTIME_DIR$\" /proc/$p/environ && kill $p; done; exit\n".to_vec());
     let start = Instant::now();

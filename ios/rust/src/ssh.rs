@@ -4,6 +4,9 @@
 //! comes here: the app signs what it's given (with the Secure Enclave), and this puts the result
 //! in SSH's format. Sessions are only ever opened with the key. A password is used for one thing,
 //! when the user types it: putting the key on a host that doesn't have it yet.
+//!
+//! The same connection also runs scripts of the app's own on the host and reaches its ports. What
+//! comes from the user or the host goes to a script as arguments, never into its text.
 
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
@@ -16,6 +19,7 @@ use russh::keys::{Algorithm, EcdsaCurve, HashAlg, PublicKey, PublicKeyOrCertific
 use russh::{ChannelMsg, Disconnect, MethodKind, MethodSet};
 use swarm_client::Client;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::net::TcpListener;
 
 use crate::{ConnectError, KeySigner, Target};
 
@@ -28,10 +32,11 @@ const INSTALL_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The release to install on hosts that have no `swarmd`, with the SHA-256 of its archives
 /// (as in `site/src/site.ts`).
-const RELEASES: &str = "https://github.com/arturborycki/swarm-term/releases/download/v0.1.19";
-const VERSION: &str = "0.1.19";
-const SHA256_X86_64: &str = "53c26f250d2a8ce5a3f671fc66634ab2a77a8ad2138123fa9c1bd52a260c0199";
-const SHA256_AARCH64: &str = "43fdbc91e3d9e1f5a54020bac10b9ae487d96be054387f7c83bbb3b14f228e85";
+const RELEASES: &str = "https://github.com/arturborycki/swarm-term/releases/download/v0.2.0";
+pub const VERSION: &str = "0.2.0";
+const SHA256_X86_64: &str = "1dbf294cc6beb96b996c776a48de62820457316c812eaeae08db670e0c43c8fc";
+const SHA256_AARCH64: &str = "97ce5dc6755a83859f512637796b78122d58e5a34da0cd72700e2667ad8c7b44";
+const INSTALL_ARGS: [&str; 4] = [RELEASES, VERSION, SHA256_X86_64, SHA256_AARCH64];
 
 /// The device key as an OpenSSH public key. `x963` is the uncompressed P-256 point
 /// (`0x04 ‖ x ‖ y`), as CryptoKit exports it.
@@ -149,7 +154,7 @@ fn host_key_algorithms(trusted: Option<&PublicKey>) -> Vec<Algorithm> {
 /// A logged-in SSH connection whose `swarmd bridge` answered.
 pub struct Link {
     pub client: Client,
-    ssh: Handle<HostCheck>,
+    ssh: Arc<Handle<HostCheck>>,
 }
 
 /// Connects and checks the host's key. Nobody is logged in yet.
@@ -262,8 +267,8 @@ async fn login_with_password(ssh: &mut Handle<HostCheck>, user: &str, password: 
 
 const MORE_THAN_PASSWORD: &str = "the host asks for more than a password";
 
-/// `'…'` for a shell.
-fn quoted(s: &str) -> String {
+/// `'…'` for a POSIX shell.
+pub fn quoted(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
@@ -285,32 +290,81 @@ fn sh_command(script: &str, args: &[&str]) -> String {
     command
 }
 
-/// Runs a script on the host and waits for it to end well.
-async fn run_script(ssh: &Handle<HostCheck>, script: &str, args: &[&str]) -> Result<(), ConnectError> {
-    let mut channel = ssh.channel_open_session().await.map_err(lost)?;
-    channel.exec(true, sh_command(script, args)).await.map_err(lost)?;
-    let (mut said, mut status) = (Vec::new(), None);
-    while let Some(msg) = channel.wait().await {
-        match msg {
-            ChannelMsg::ExtendedData { data, .. } => {
-                let room = MAX_STDERR.saturating_sub(said.len()).min(data.len());
-                said.extend_from_slice(&data[..room]);
-            }
-            ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
-            _ => {}
-        }
+/// What a script on the host left.
+pub struct Output {
+    pub status: Option<u32>,
+    pub out: Vec<u8>,
+    err: Vec<u8>,
+    /// There was more output than asked for.
+    pub cut: bool,
+}
+
+impl Output {
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.out).into_owned()
     }
-    if status == Some(0) {
-        return Ok(());
-    }
-    let said = String::from_utf8_lossy(&said).trim().to_string();
-    Err(ConnectError::SetupFailed {
-        reason: match status {
+
+    /// Why it failed: its own words, if it had any.
+    fn why(&self) -> String {
+        let said = String::from_utf8_lossy(&self.err).trim().to_string();
+        match self.status {
             _ if !said.is_empty() => said,
             Some(code) => format!("the host's command failed ({code})"),
             None => "the connection was lost".into(),
-        },
-    })
+        }
+    }
+}
+
+async fn run(ssh: &Handle<HostCheck>, script: &str, args: &[&str], stdin: Option<Vec<u8>>, limit: usize) -> Result<Output, russh::Error> {
+    let channel = ssh.channel_open_session().await?;
+    channel.exec(true, sh_command(script, args)).await?;
+    let (mut from_host, to_host) = channel.split();
+    let mut ran = Output { status: None, out: Vec::new(), err: Vec::new(), cut: false };
+    let feed = async {
+        if let Some(data) = stdin {
+            to_host.data(&data[..]).await?;
+        }
+        to_host.eof().await
+    };
+    let read = async {
+        while let Some(msg) = from_host.wait().await {
+            match msg {
+                ChannelMsg::Data { data } => {
+                    let room = limit.saturating_sub(ran.out.len()).min(data.len());
+                    ran.out.extend_from_slice(&data[..room]);
+                    if room < data.len() {
+                        ran.cut = true;
+                        break;
+                    }
+                }
+                ChannelMsg::ExtendedData { data, .. } => {
+                    let room = MAX_STDERR.saturating_sub(ran.err.len()).min(data.len());
+                    ran.err.extend_from_slice(&data[..room]);
+                }
+                ChannelMsg::ExitStatus { exit_status } => ran.status = Some(exit_status),
+                _ => {}
+            }
+        }
+    };
+    // A script that ends without reading its input says why itself.
+    {
+        tokio::pin!(read);
+        tokio::select! {
+            _ = &mut read => {}
+            _ = feed => read.await,
+        }
+    }
+    let _ = to_host.close().await;
+    Ok(ran)
+}
+
+/// Runs a script while setting up a host, and waits for it to end well.
+async fn run_script(ssh: &Handle<HostCheck>, script: &str, args: &[&str]) -> Result<(), ConnectError> {
+    let ran = run(ssh, script, args, None, 4096).await.map_err(lost)?;
+    if ran.status == Some(0) {
+        return Ok(());
+    }
+    Err(ConnectError::SetupFailed { reason: ran.why() })
 }
 
 /// Puts the key line `line` on the host, logging in with `password` this once.
@@ -331,8 +385,7 @@ pub async fn add_key(target: &Target, password: &str, line: &str) -> Result<(), 
 /// Has the host download `swarmd` and install it for the user.
 pub async fn install_daemon(target: &Target, x963: &[u8], signer: Arc<dyn KeySigner>) -> Result<(), ConnectError> {
     let ssh = login(target, x963, signer).await?;
-    let args = [RELEASES, VERSION, SHA256_X86_64, SHA256_AARCH64];
-    let done = tokio::time::timeout(INSTALL_TIMEOUT, run_script(&ssh, include_str!("install.sh"), &args))
+    let done = tokio::time::timeout(INSTALL_TIMEOUT, run_script(&ssh, include_str!("install.sh"), &INSTALL_ARGS))
         .await
         .unwrap_or_else(|_| Err(ConnectError::SetupFailed { reason: "the download took too long".into() }));
     let _ = ssh.disconnect(Disconnect::ByApplication, "", "").await;
@@ -345,7 +398,54 @@ impl Link {
         let client = tokio::time::timeout(STEP_TIMEOUT, bridge(&ssh))
             .await
             .unwrap_or_else(|_| Err(ConnectError::NoDaemon { reason: "swarmd didn't answer".into() }))?;
-        Ok(Link { client, ssh })
+        Ok(Link { client, ssh: Arc::new(ssh) })
+    }
+
+    /// Runs `script` with `sh` on the host, `args` as its arguments and `stdin` as its input.
+    /// Fails if it exits with anything but 0, with what it said. Past `limit` its output is cut.
+    pub async fn run(&self, script: &str, args: &[&str], stdin: Option<Vec<u8>>, limit: usize, within: Duration) -> anyhow::Result<Output> {
+        let work = run(&self.ssh, script, args, stdin, limit);
+        let ran = tokio::time::timeout(within, work).await.map_err(|_| anyhow::anyhow!("the host took too long"))??;
+        match ran.status {
+            _ if ran.cut => Ok(ran),
+            Some(0) => Ok(ran),
+            _ => Err(anyhow::anyhow!(ran.why())),
+        }
+    }
+
+    /// Installs or updates `swarmd` for the user, over this connection.
+    pub async fn install(&self) -> anyhow::Result<()> {
+        self.run(include_str!("install.sh"), &INSTALL_ARGS, None, 4096, INSTALL_TIMEOUT).await?;
+        Ok(())
+    }
+
+    /// Listens on this device's loopback address and passes each connection on to `port` of the
+    /// host's. Asks for the same number, since pages often name their own port.
+    pub async fn forward(&self, port: u16) -> std::io::Result<(u16, tokio::task::JoinHandle<()>)> {
+        let listener = match TcpListener::bind(("127.0.0.1", port)).await {
+            Ok(l) => l,
+            Err(_) => TcpListener::bind(("127.0.0.1", 0)).await?,
+        };
+        let local = listener.local_addr()?.port();
+        let ssh = self.ssh.clone();
+        let task = tokio::spawn(async move {
+            // Dropped with this task, and the connections with it.
+            let mut open = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    Some(_) = open.join_next() => {}
+                    conn = listener.accept() => {
+                        let Ok((mut conn, _)) = conn else { break };
+                        let ssh = ssh.clone();
+                        open.spawn(async move {
+                            let Ok(channel) = ssh.channel_open_direct_tcpip("localhost", port.into(), "127.0.0.1", 0).await else { return };
+                            let _ = tokio::io::copy_bidirectional(&mut conn, &mut channel.into_stream()).await;
+                        });
+                    }
+                }
+            }
+        });
+        Ok((local, task))
     }
 
     /// Ends the connection; attachments report it as closed.

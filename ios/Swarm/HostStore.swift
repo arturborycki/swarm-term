@@ -9,7 +9,13 @@ struct Host: Codable, Identifiable, Hashable {
     var user = ""
     /// The key the user trusted, as an OpenSSH public key line.
     var trustedKey: String?
+    /// Connect whenever the app is open. Missing in files from before there was a choice.
+    var connects: Bool?
 
+    var keepsConnected: Bool {
+        get { connects ?? true }
+        set { connects = newValue }
+    }
     var title: String { name.isEmpty ? address : name }
     var detail: String { "\(user)@\(address)" + (port == 22 ? "" : ":\(port)") }
 }

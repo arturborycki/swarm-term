@@ -2,13 +2,15 @@ import Foundation
 import Observation
 import UIKit
 
-/// A host the app is connected to, or trying to be, with its sessions and open terminals.
+/// A host with its connection, sessions and open terminals.
 ///
 /// iOS suspends the app soon after it leaves the screen, and its connection with it. So the app
 /// lets go by itself first, and connects again when it comes back; the sessions don't notice.
 @MainActor @Observable
-final class HostConnection {
+final class HostConnection: Identifiable {
     enum State: Equatable {
+        /// The user connects to this host only when they need it.
+        case off
         case connecting
         case connected
         /// Trying again by itself; why the last try failed.
@@ -32,7 +34,14 @@ final class HostConnection {
     private(set) var sessions: [Session] = []
     private(set) var daemon: Daemon?
 
+    /// What the app does when a terminal wants something.
+    @ObservationIgnored var ask: (Question) -> Void = { _ in }
+    @ObservationIgnored var typed: (SessionRef, Data) -> Void = { _, _ in }
+    @ObservationIgnored var openLocal: (SessionRef, URL) -> Void = { _, _ in }
+
+    nonisolated let id: Host.ID
     private let key: DeviceKey
+    private let settings: Settings
     private let trusted: (Host) -> Void
     private var connection: Connection?
     /// Filled in while a view is being drawn, so not observed.
@@ -42,11 +51,23 @@ final class HostConnection {
     private var refreshing = false
     private var refreshAgain = false
 
-    init(host: Host, key: DeviceKey, trusted: @escaping (Host) -> Void) {
+    init(host: Host, key: DeviceKey, settings: Settings, trusted: @escaping (Host) -> Void) {
+        id = host.id
         self.host = host
         self.key = key
+        self.settings = settings
         self.trusted = trusted
-        connect()
+        if host.keepsConnected { connect() } else { state = .off }
+    }
+
+    func renamed(_ host: Host) {
+        self.host = host
+    }
+
+    /// Calls the host, or fails at once when it isn't connected.
+    func call<T>(_ work: (Connection) async throws -> T) async throws -> T {
+        guard let connection, state == .connected else { throw SwarmError.Failed(reason: "\(host.title) isn’t connected.") }
+        return try await work(connection)
     }
 
     func connect() {
@@ -91,8 +112,13 @@ final class HostConnection {
                 connectedAt = .now
                 events.connection = made
                 daemon = made.daemon()
+                // Before the state, so that nobody sees a connected host without sessions.
+                if let listed = try? await made.sessions() { sessions = listed }
+                if Task.isCancelled {
+                    await made.close()
+                    return
+                }
                 state = .connected
-                await refresh()
                 for terminal in terminals.values {
                     terminal.attach(to: made)
                 }
@@ -192,9 +218,11 @@ final class HostConnection {
         await old?.close()
     }
 
-    /// Ends the connection for good. The sessions keep running.
+    /// Ends the connection until the user asks for it again. The sessions keep running.
     func close() {
         work?.cancel()
+        state = .off
+        sessions = []
         work = Task { await drop() }
     }
 
@@ -240,19 +268,18 @@ final class HostConnection {
             refreshAgain = false
             guard let connection, let listed = try? await connection.sessions() else { return }
             if listed != sessions { sessions = listed }
+            // Terminals of sessions that are gone, unless one still shows how it ended.
+            for (id, terminal) in terminals where !listed.contains(where: { $0.id == id }) && terminal.view.window == nil {
+                terminal.release()
+                terminals[id] = nil
+            }
         } while refreshAgain
     }
 
-    func newSession() async -> String? {
-        guard let made = try? await connection?.createShell(cols: 80, rows: 24) else { return nil }
-        await refresh()
-        return made.id
-    }
-
-    /// The terminal for a session, kept while the host is open so that coming back to it is instant.
+    /// The terminal for a session, kept so that coming back to it is instant.
     func terminal(for id: String) -> TerminalController {
         if let open = terminals[id] { return open }
-        let made = TerminalController(id: id)
+        let made = TerminalController(ref: SessionRef(host: host.id, id: id), settings: settings, host: self)
         terminals[id] = made
         if let connection { made.attach(to: connection) }
         return made

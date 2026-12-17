@@ -1,6 +1,6 @@
 # Installs swarmd for this user: $1 is where the archives are, $2 the version, $3 and $4 the
-# SHA-256 of the x86_64 and aarch64 ones. Run on a host by `install_daemon`, which is only
-# offered where swarmd is missing.
+# SHA-256 of the x86_64 and aarch64 ones. Run on a host where swarmd is missing, or to
+# update the copy this installed.
 set -eu
 case "$(uname -s) $(uname -m)" in
 "Linux x86_64") arch=x86_64 sum=$3 ;;

@@ -4,6 +4,15 @@
 <dict>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Swarm connects to your hosts on this network over SSH.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Take a photo to send to a program or agent on a host.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Opens Swarm when you chose to lock it.</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

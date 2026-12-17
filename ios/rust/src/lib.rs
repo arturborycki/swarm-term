@@ -5,6 +5,9 @@
 //! decides when to connect again, and attaches from the last output it showed to get only what it
 //! missed.
 
+mod agents;
+mod diff;
+mod host;
 mod ssh;
 
 use std::sync::Arc;
@@ -13,6 +16,10 @@ use std::time::Duration;
 use swarm_client::swarm_proto::{AttachMode, CreateOpts, ProgramStatus, SessionInfo, SessionState, Size, StatusState};
 use swarm_client::{Attachment, Client, EolMarkFilter, StreamEvent};
 use tokio::sync::mpsc;
+
+pub use agents::{Agent, Changes, Diff, Look, Merged, NewAgent, Repository};
+pub use diff::{DiffFile, DiffLine, FileChange, LineKind};
+pub use host::{Found, Forward, HostChange, HostInfo, PortInfo};
 
 uniffi::setup_scaffolding!();
 
@@ -114,6 +121,18 @@ pub enum ProgramState {
     Blocked,
 }
 
+impl From<StatusState> for ProgramState {
+    fn from(state: StatusState) -> Self {
+        match state {
+            StatusState::Idle => ProgramState::Idle,
+            StatusState::Working => ProgramState::Working,
+            StatusState::Done => ProgramState::Done,
+            StatusState::Error => ProgramState::Error,
+            StatusState::Blocked => ProgramState::Blocked,
+        }
+    }
+}
+
 /// What the program in a session says about itself (a coding agent, usually).
 #[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
 pub struct Program {
@@ -138,12 +157,42 @@ pub struct Session {
     /// Other clients attached now, by name.
     pub clients: Vec<String>,
     pub program: Option<Program>,
+    pub agent: Option<Agent>,
+    /// Sessions with the same group are shown together, here and in the Mac app.
+    pub group: Option<String>,
+    /// Short texts scripts on the host put on the session.
+    pub badge: Option<String>,
+    pub segments: Vec<String>,
+}
+
+/// Text scripts set, on one line and not too long.
+fn label(text: &str, max: usize) -> Option<String> {
+    let clean: String = text.trim().chars().filter(|c| !c.is_control()).collect();
+    let mut short: String = clean.chars().take(max).collect();
+    if clean.chars().count() > max {
+        short.push('…');
+    }
+    (!short.is_empty()).then_some(short)
+}
+
+/// The name given to a session, else its folder's, else its program's: as the Mac app has it.
+fn display_name(info: &SessionInfo) -> String {
+    let folder = info.cwd.as_deref().and_then(|c| c.trim_end_matches('/').rsplit('/').next()).filter(|f| !f.is_empty() && *f != "~");
+    match (info.name.as_deref().filter(|n| !n.is_empty()), folder) {
+        (Some(name), _) => name.into(),
+        (None, Some(folder)) => folder.into(),
+        (None, None) => info.display_name().into(),
+    }
 }
 
 impl Session {
     fn new(info: SessionInfo, status: Option<&ProgramStatus>) -> Session {
         Session {
-            name: info.display_name().to_string(),
+            agent: agents::agent(&info, status),
+            name: display_name(&info),
+            group: info.ui.get("group").and_then(|g| label(g, 60)),
+            badge: info.ui.get("badge").and_then(|b| label(b, 24)),
+            segments: info.ui.iter().filter(|(k, _)| k.strip_prefix("segment.").is_some_and(|n| !n.contains('.'))).filter_map(|(_, v)| label(v, 40)).collect(),
             running: info.is_running(),
             exit_code: match info.state {
                 SessionState::Exited { code, .. } => code,
@@ -169,13 +218,7 @@ fn program(status: &ProgramStatus) -> Option<Program> {
         .max_by_key(|r| (r.state == StatusState::Blocked, r.id.is_empty(), r.updated_ms))?;
     Some(Program {
         app: r.app.clone(),
-        state: match r.state {
-            StatusState::Idle => ProgramState::Idle,
-            StatusState::Working => ProgramState::Working,
-            StatusState::Done => ProgramState::Done,
-            StatusState::Error => ProgramState::Error,
-            StatusState::Blocked => ProgramState::Blocked,
-        },
+        state: r.state.into(),
         waits_for: r.kind.map(|k| k.as_str().to_string()),
         progress: r.progress,
         message: r.msg.clone(),
@@ -297,25 +340,29 @@ impl Connection {
         Ok(sessions)
     }
 
-    /// Starts a login shell in a new session.
-    pub async fn create_shell(&self, cols: u16, rows: u16) -> Result<Session, SwarmError> {
-        let opts = CreateOpts { size: Size { cols, rows }, ..Default::default() };
+    /// Starts a login shell in a new session, in folder `cwd` and group `group` if given.
+    pub async fn create_shell(&self, cols: u16, rows: u16, cwd: Option<String>, group: Option<String>) -> Result<Session, SwarmError> {
+        let mut opts = CreateOpts { size: Size { cols, rows }, cwd, ..Default::default() };
+        opts.ui.extend(group.map(|g| ("group".to_string(), g)));
         Ok(Session::new(self.link.client.create(opts).await?, None))
     }
 
     /// Attaches to session `id` and gives it this size. `resume_from` is the end of the
-    /// last output an earlier attachment gave a terminal that still shows it.
+    /// last output an earlier attachment gave a terminal that still shows it. `watch`: only
+    /// show it, without typing or resizing.
     pub async fn attach(
         &self,
         id: String,
         cols: u16,
         rows: u16,
         resume_from: Option<u64>,
+        watch: bool,
         listener: Arc<dyn TerminalListener>,
     ) -> Result<Arc<Terminal>, SwarmError> {
-        let size = Size { cols, rows };
+        // Someone who only watches has no say in the size.
+        let size = (!watch).then_some(Size { cols, rows });
         let mode = resume_from.map_or(AttachMode::Full, AttachMode::ResumeFrom);
-        let att = self.link.client.attach(&id, mode, Some(size), false).await?;
+        let att = self.link.client.attach(&id, mode, size, watch).await?;
         let (commands, inbox) = mpsc::unbounded_channel();
         let run = Run { client: self.link.client.clone(), id, size, shown: att.replay_from, listener };
         let reset = resume_from != Some(att.replay_from);
@@ -364,7 +411,8 @@ impl Terminal {
 struct Run {
     client: Client,
     id: String,
-    size: Size,
+    /// `None`: only watching.
+    size: Option<Size>,
     /// The end of the output received so far.
     shown: u64,
     listener: Arc<dyn TerminalListener>,
@@ -398,7 +446,7 @@ impl Run {
                     Some(StreamEvent::Lagged { resume_at }) => {
                         self.flush(&mut marks);
                         let from = resume_at.min(self.shown);
-                        match self.client.attach(&self.id, AttachMode::ResumeFrom(from), Some(self.size), false).await {
+                        match self.client.attach(&self.id, AttachMode::ResumeFrom(from), self.size, self.size.is_none()).await {
                             Ok(again) => {
                                 if again.replay_from != from {
                                     self.listener.on_reset();
@@ -419,9 +467,10 @@ impl Run {
                 },
                 command = inbox.recv() => {
                     let sent = match command {
+                        Some(Command::Input(_) | Command::Resize(_)) if self.size.is_none() => Ok(()),
                         Some(Command::Input(data)) => att.input(data).await,
                         Some(Command::Resize(size)) => {
-                            self.size = size;
+                            self.size = Some(size);
                             att.resize(size).await
                         }
                         Some(Command::Detach) | None => {
