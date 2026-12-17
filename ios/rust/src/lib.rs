@@ -35,8 +35,17 @@ pub enum ConnectError {
     UnknownHostKey { host_key: String, fingerprint: String },
     #[error("the host's key has changed: {fingerprint}")]
     HostKeyChanged { fingerprint: String },
+    /// `password`: the host takes passwords too, so [`add_key`] can put the key there.
     #[error("the host doesn't accept this iPad's key")]
-    NotAuthorized,
+    NotAuthorized { password: bool },
+    #[error("wrong password")]
+    WrongPassword,
+    /// [`add_key`] or [`install_daemon`] couldn't do its work on the host.
+    #[error("{reason}")]
+    SetupFailed { reason: String },
+    /// [`install_daemon`] can put it there.
+    #[error("swarmd isn't installed on the host")]
+    DaemonMissing,
     #[error("swarmd didn't start on the host: {reason}")]
     NoDaemon { reason: String },
     #[error("key: {reason}")]
@@ -189,6 +198,20 @@ pub fn authorized_key(x963: Vec<u8>, comment: String) -> Result<String, ConnectE
     ssh::public_key(&x963, &comment)?
         .to_openssh()
         .map_err(|e| ConnectError::BadKey { reason: e.to_string() })
+}
+
+/// Adds the device key `x963` to the user's `authorized_keys` on `target`, logging in with
+/// `password` this once. The host's key has to be trusted already. `comment` ends the key's line.
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn add_key(target: Target, password: String, x963: Vec<u8>, comment: String) -> Result<(), ConnectError> {
+    ssh::add_key(&target, &password, &authorized_key(x963, comment)?).await
+}
+
+/// Installs `swarmd` for the user on a Linux `target` that has none: the host downloads the
+/// release, which must have the hash known here. Ask the user first.
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn install_daemon(target: Target, x963: Vec<u8>, signer: Arc<dyn KeySigner>) -> Result<(), ConnectError> {
+    ssh::install_daemon(&target, &x963, signer).await
 }
 
 /// Connects to `target` and its `swarmd`, starting the daemon if it isn't running.

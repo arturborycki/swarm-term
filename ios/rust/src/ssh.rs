@@ -2,17 +2,18 @@
 //!
 //! iOS can't run the system `ssh`, so this replaces `Client::connect_ssh`. The private key never
 //! comes here: the app signs what it's given (with the Secure Enclave), and this puts the result
-//! in SSH's format. Only public key authentication is offered.
+//! in SSH's format. Sessions are only ever opened with the key. A password is used for one thing,
+//! when the user types it: putting the key on a host that doesn't have it yet.
 
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use russh::client::{self, Handle};
+use russh::client::{self, AuthResult, Handle, KeyboardInteractiveAuthResponse};
 use russh::keys::agent::AgentIdentity;
 use russh::keys::ssh_key::public::{EcdsaPublicKey, KeyData};
 use russh::keys::{Algorithm, EcdsaCurve, HashAlg, PublicKey, PublicKeyOrCertificate};
-use russh::{ChannelMsg, Disconnect};
+use russh::{ChannelMsg, Disconnect, MethodKind, MethodSet};
 use swarm_client::Client;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
@@ -22,6 +23,15 @@ use crate::{ConnectError, KeySigner, Target};
 const STEP_TIMEOUT: Duration = Duration::from_secs(15);
 /// Most of the remote command's error output that is kept.
 const MAX_STDERR: usize = 4096;
+/// How long installing `swarmd` may take, its download included.
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The release to install on hosts that have no `swarmd`, with the SHA-256 of its archives
+/// (as in `site/src/site.ts`).
+const RELEASES: &str = "https://github.com/arturborycki/swarm-term/releases/download/v0.1.19";
+const VERSION: &str = "0.1.19";
+const SHA256_X86_64: &str = "53c26f250d2a8ce5a3f671fc66634ab2a77a8ad2138123fa9c1bd52a260c0199";
+const SHA256_AARCH64: &str = "43fdbc91e3d9e1f5a54020bac10b9ae487d96be054387f7c83bbb3b14f228e85";
 
 /// The device key as an OpenSSH public key. `x963` is the uncompressed P-256 point
 /// (`0x04 ‖ x ‖ y`), as CryptoKit exports it.
@@ -142,61 +152,196 @@ pub struct Link {
     ssh: Handle<HostCheck>,
 }
 
+/// Connects and checks the host's key. Nobody is logged in yet.
+async fn reach(target: &Target) -> Result<Handle<HostCheck>, ConnectError> {
+    let trusted = match &target.trusted_host_key {
+        Some(line) => Some(
+            PublicKey::from_openssh(line).map_err(|e| ConnectError::BadKey { reason: format!("trusted host key: {e}") })?,
+        ),
+        None => None,
+    };
+    let config = client::Config {
+        preferred: russh::Preferred {
+            key: Cow::Owned(host_key_algorithms(trusted.as_ref())),
+            ..russh::Preferred::DEFAULT
+        },
+        // A dead link is noticed within about 15 seconds.
+        keepalive_interval: Some(Duration::from_secs(5)),
+        keepalive_max: 2,
+        nodelay: true,
+        ..Default::default()
+    };
+    let seen = Arc::new(Mutex::new(None));
+    let check = HostCheck { trusted: trusted.clone(), seen: seen.clone() };
+    let connecting = client::connect(Arc::new(config), (target.host.as_str(), target.port), check);
+    match tokio::time::timeout(STEP_TIMEOUT, connecting).await {
+        Ok(Ok(ssh)) => Ok(ssh),
+        Err(_) => Err(ConnectError::Unreachable { reason: "the host didn't answer".into() }),
+        Ok(Err(e)) => {
+            let seen = seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+            Err(match seen {
+                Some(key) if trusted.as_ref().is_none_or(|t| t.key_data() != key.key_data()) => {
+                    let host_key = key.to_openssh().unwrap_or_default();
+                    let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
+                    match trusted {
+                        None => ConnectError::UnknownHostKey { host_key, fingerprint },
+                        Some(_) => ConnectError::HostKeyChanged { fingerprint },
+                    }
+                }
+                // Restricted to the trusted key's kind, so a host without one has new keys.
+                None if trusted.is_some() && matches!(e, russh::Error::NoCommonAlgo { .. }) => {
+                    ConnectError::HostKeyChanged { fingerprint: "a different kind of key".into() }
+                }
+                _ => ConnectError::Unreachable { reason: e.to_string() },
+            })
+        }
+    }
+}
+
+fn takes_passwords(methods: &MethodSet) -> bool {
+    methods.contains(&MethodKind::Password) || methods.contains(&MethodKind::KeyboardInteractive)
+}
+
+/// Logs in with the device key.
+async fn login(target: &Target, x963: &[u8], signer: Arc<dyn KeySigner>) -> Result<Handle<HostCheck>, ConnectError> {
+    let key = public_key(x963, "")?;
+    let mut ssh = reach(target).await?;
+    let mut signer = DeviceSigner(signer);
+    // Outside the timeout's reach when the key asks for Face ID: the server has its own limit.
+    match ssh.authenticate_publickey_with(target.user.clone(), key, None, &mut signer).await {
+        Ok(AuthResult::Success) => Ok(ssh),
+        Ok(AuthResult::Failure { remaining_methods, .. }) => {
+            Err(ConnectError::NotAuthorized { password: takes_passwords(&remaining_methods) })
+        }
+        Err(SignFailure::Key(reason)) => Err(ConnectError::BadKey { reason }),
+        Err(SignFailure::Link) => Err(ConnectError::Unreachable { reason: "the connection was lost".into() }),
+    }
+}
+
+fn lost(e: russh::Error) -> ConnectError {
+    ConnectError::Unreachable { reason: e.to_string() }
+}
+
+/// Logs in with a password, as the `password` method or as the answer to the server's question
+/// (`keyboard-interactive`, all that some servers offer).
+async fn login_with_password(ssh: &mut Handle<HostCheck>, user: &str, password: &str) -> Result<(), ConnectError> {
+    let AuthResult::Failure { remaining_methods: offered, .. } = ssh.authenticate_none(user).await.map_err(lost)? else {
+        return Ok(());
+    };
+    if offered.contains(&MethodKind::Password) {
+        return match ssh.authenticate_password(user, password).await.map_err(lost)? {
+            AuthResult::Success => Ok(()),
+            AuthResult::Failure { partial_success: true, .. } => Err(ConnectError::SetupFailed { reason: MORE_THAN_PASSWORD.into() }),
+            AuthResult::Failure { .. } => Err(ConnectError::WrongPassword),
+        };
+    }
+    if !offered.contains(&MethodKind::KeyboardInteractive) {
+        return Err(ConnectError::NotAuthorized { password: false });
+    }
+    let mut answered = false;
+    let mut step = ssh.authenticate_keyboard_interactive_start(user, None).await.map_err(lost)?;
+    loop {
+        let prompts = match step {
+            KeyboardInteractiveAuthResponse::Success => return Ok(()),
+            KeyboardInteractiveAuthResponse::Failure { .. } => return Err(ConnectError::WrongPassword),
+            KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => prompts,
+        };
+        // The password answers one hidden question. Anything else asks for something we don't have.
+        let answers = match prompts.as_slice() {
+            [] => vec![],
+            [one] if !one.echo && !answered => {
+                answered = true;
+                vec![password.to_string()]
+            }
+            [one] if !one.echo && one.prompt.to_lowercase().contains("password") => return Err(ConnectError::WrongPassword),
+            _ => return Err(ConnectError::SetupFailed { reason: MORE_THAN_PASSWORD.into() }),
+        };
+        step = ssh.authenticate_keyboard_interactive_respond(answers).await.map_err(lost)?;
+    }
+}
+
+const MORE_THAN_PASSWORD: &str = "the host asks for more than a password";
+
+/// `'…'` for a shell.
+fn quoted(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// Runs `swarmd` with the script's arguments: the copy installed for the user, the one on `PATH`,
+/// and on a Mac also Homebrew's and the one in the app, which ssh's short `PATH` doesn't have.
+const FIND_SWARMD: &str = r#"for p in "$HOME/.local/share/swarm/bin/swarmd" "$(command -v swarmd)" \
+    /opt/homebrew/bin/swarmd /usr/local/bin/swarmd \
+    /Applications/Swarm.app/Contents/MacOS/swarmd "$HOME/Applications/Swarm.app/Contents/MacOS/swarmd"
+do [ -x "$p" ] && exec "$p" "$@"; done
+echo "swarmd isn't installed" >&2; exit 127"#;
+
+/// A command that runs `script` with `sh`, whatever the user's own shell is.
+fn sh_command(script: &str, args: &[&str]) -> String {
+    let mut command = format!("exec /bin/sh -c {} swarm", quoted(script));
+    for arg in args {
+        command += " ";
+        command += &quoted(arg);
+    }
+    command
+}
+
+/// Runs a script on the host and waits for it to end well.
+async fn run_script(ssh: &Handle<HostCheck>, script: &str, args: &[&str]) -> Result<(), ConnectError> {
+    let mut channel = ssh.channel_open_session().await.map_err(lost)?;
+    channel.exec(true, sh_command(script, args)).await.map_err(lost)?;
+    let (mut said, mut status) = (Vec::new(), None);
+    while let Some(msg) = channel.wait().await {
+        match msg {
+            ChannelMsg::ExtendedData { data, .. } => {
+                let room = MAX_STDERR.saturating_sub(said.len()).min(data.len());
+                said.extend_from_slice(&data[..room]);
+            }
+            ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
+            _ => {}
+        }
+    }
+    if status == Some(0) {
+        return Ok(());
+    }
+    let said = String::from_utf8_lossy(&said).trim().to_string();
+    Err(ConnectError::SetupFailed {
+        reason: match status {
+            _ if !said.is_empty() => said,
+            Some(code) => format!("the host's command failed ({code})"),
+            None => "the connection was lost".into(),
+        },
+    })
+}
+
+/// Puts the key line `line` on the host, logging in with `password` this once.
+pub async fn add_key(target: &Target, password: &str, line: &str) -> Result<(), ConnectError> {
+    // Without a trusted key, `reach` fails: a password never goes to a host that wasn't checked.
+    let mut ssh = reach(target).await?;
+    let work = async {
+        login_with_password(&mut ssh, &target.user, password).await?;
+        run_script(&ssh, include_str!("add-key.sh"), &[line]).await
+    };
+    let done = tokio::time::timeout(STEP_TIMEOUT * 2, work)
+        .await
+        .unwrap_or_else(|_| Err(ConnectError::Unreachable { reason: "the host didn't answer".into() }));
+    let _ = ssh.disconnect(Disconnect::ByApplication, "", "").await;
+    done
+}
+
+/// Has the host download `swarmd` and install it for the user.
+pub async fn install_daemon(target: &Target, x963: &[u8], signer: Arc<dyn KeySigner>) -> Result<(), ConnectError> {
+    let ssh = login(target, x963, signer).await?;
+    let args = [RELEASES, VERSION, SHA256_X86_64, SHA256_AARCH64];
+    let done = tokio::time::timeout(INSTALL_TIMEOUT, run_script(&ssh, include_str!("install.sh"), &args))
+        .await
+        .unwrap_or_else(|_| Err(ConnectError::SetupFailed { reason: "the download took too long".into() }));
+    let _ = ssh.disconnect(Disconnect::ByApplication, "", "").await;
+    done
+}
+
 impl Link {
     pub async fn open(target: &Target, x963: &[u8], signer: Arc<dyn KeySigner>) -> Result<Link, ConnectError> {
-        let key = public_key(x963, "")?;
-        let trusted = match &target.trusted_host_key {
-            Some(line) => Some(
-                PublicKey::from_openssh(line).map_err(|e| ConnectError::BadKey { reason: format!("trusted host key: {e}") })?,
-            ),
-            None => None,
-        };
-        let config = client::Config {
-            preferred: russh::Preferred {
-                key: Cow::Owned(host_key_algorithms(trusted.as_ref())),
-                ..russh::Preferred::DEFAULT
-            },
-            // A dead link is noticed within about 15 seconds.
-            keepalive_interval: Some(Duration::from_secs(5)),
-            keepalive_max: 2,
-            nodelay: true,
-            ..Default::default()
-        };
-        let seen = Arc::new(Mutex::new(None));
-        let check = HostCheck { trusted: trusted.clone(), seen: seen.clone() };
-        let connecting = client::connect(Arc::new(config), (target.host.as_str(), target.port), check);
-        let mut ssh = match tokio::time::timeout(STEP_TIMEOUT, connecting).await {
-            Ok(Ok(ssh)) => ssh,
-            Err(_) => return Err(ConnectError::Unreachable { reason: "the host didn't answer".into() }),
-            Ok(Err(e)) => {
-                let seen = seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-                return Err(match seen {
-                    Some(key) if trusted.as_ref().is_none_or(|t| t.key_data() != key.key_data()) => {
-                        let host_key = key.to_openssh().unwrap_or_default();
-                        let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
-                        match trusted {
-                            None => ConnectError::UnknownHostKey { host_key, fingerprint },
-                            Some(_) => ConnectError::HostKeyChanged { fingerprint },
-                        }
-                    }
-                    // Restricted to the trusted key's kind, so a host without one has new keys.
-                    None if trusted.is_some() && matches!(e, russh::Error::NoCommonAlgo { .. }) => {
-                        ConnectError::HostKeyChanged { fingerprint: "a different kind of key".into() }
-                    }
-                    _ => ConnectError::Unreachable { reason: e.to_string() },
-                });
-            }
-        };
-
-        let mut signer = DeviceSigner(signer);
-        // Outside the timeout's reach when the key asks for Face ID: the server has its own limit.
-        match ssh.authenticate_publickey_with(target.user.clone(), key, None, &mut signer).await {
-            Ok(r) if r.success() => {}
-            Ok(_) => return Err(ConnectError::NotAuthorized),
-            Err(SignFailure::Key(reason)) => return Err(ConnectError::BadKey { reason }),
-            Err(SignFailure::Link) => return Err(ConnectError::Unreachable { reason: "the connection was lost".into() }),
-        }
-
+        let ssh = login(target, x963, signer).await?;
         let client = tokio::time::timeout(STEP_TIMEOUT, bridge(&ssh))
             .await
             .unwrap_or_else(|_| Err(ConnectError::NoDaemon { reason: "swarmd didn't answer".into() }))?;
@@ -212,9 +357,8 @@ impl Link {
 
 /// Runs `swarmd bridge` on the host and speaks the protocol over its stdin and stdout.
 async fn bridge(ssh: &Handle<HostCheck>) -> Result<Client, ConnectError> {
-    let lost = |e: russh::Error| ConnectError::Unreachable { reason: e.to_string() };
     let channel = ssh.channel_open_session().await.map_err(lost)?;
-    channel.exec(true, swarm_client::remote_swarmd_command("bridge")).await.map_err(lost)?;
+    channel.exec(true, sh_command(FIND_SWARMD, &["bridge"])).await.map_err(lost)?;
 
     let (ours, theirs) = tokio::io::duplex(256 * 1024);
     let (rd, wr) = tokio::io::split(ours);
@@ -232,7 +376,11 @@ async fn bridge(ssh: &Handle<HostCheck>) -> Result<Client, ConnectError> {
         }
         Err(e) => {
             // The command's own words come first, and may arrive just after its output ended.
-            let _ = tokio::time::timeout(Duration::from_secs(1), pump).await;
+            let status = tokio::time::timeout(Duration::from_secs(1), pump).await.ok().and_then(Result::ok).flatten();
+            // What a shell exits with when there's no such command.
+            if status == Some(127) {
+                return Err(ConnectError::DaemonMissing);
+            }
             let said = stderr.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let said = String::from_utf8_lossy(&said).trim().to_string();
             Err(ConnectError::NoDaemon { reason: if said.is_empty() { e.to_string() } else { said } })
@@ -240,10 +388,12 @@ async fn bridge(ssh: &Handle<HostCheck>) -> Result<Client, ConnectError> {
     }
 }
 
-/// Carries bytes between the SSH channel and the protocol until either side ends.
-async fn pump(channel: russh::Channel<client::Msg>, theirs: DuplexStream, stderr: Arc<Mutex<Vec<u8>>>) {
+/// Carries bytes between the SSH channel and the protocol until either side ends. Returns the
+/// command's exit status, if it ended.
+async fn pump(channel: russh::Channel<client::Msg>, theirs: DuplexStream, stderr: Arc<Mutex<Vec<u8>>>) -> Option<u32> {
     let (mut from_host, to_host) = channel.split();
     let (mut from_client, mut to_client) = tokio::io::split(theirs);
+    let mut status = None;
     let up = async {
         let mut buf = vec![0u8; 32 * 1024];
         while let Ok(n @ 1..) = from_client.read(&mut buf).await {
@@ -266,6 +416,7 @@ async fn pump(channel: russh::Channel<client::Msg>, theirs: DuplexStream, stderr
                     let room = MAX_STDERR.saturating_sub(said.len()).min(data.len());
                     said.extend_from_slice(&data[..room]);
                 }
+                ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
                 ChannelMsg::Close => break,
                 _ => {}
             }
@@ -273,6 +424,7 @@ async fn pump(channel: russh::Channel<client::Msg>, theirs: DuplexStream, stderr
     };
     tokio::select! { _ = up => {}, _ = down => {} }
     let _ = to_client.shutdown().await;
+    status
 }
 
 #[cfg(test)]

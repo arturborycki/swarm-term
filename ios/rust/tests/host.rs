@@ -164,7 +164,7 @@ async fn wrong_keys_are_refused() {
     let _host = HOST.lock().await;
     let target = trusted().await;
     let stranger = SigningKey::from_slice(&[0x43; 32]).unwrap();
-    assert!(matches!(open(stranger, target.clone()).await, Err(ConnectError::NotAuthorized)));
+    assert!(matches!(open(stranger, target.clone()).await, Err(ConnectError::NotAuthorized { .. })));
 
     let x963 = key().verifying_key().to_sec1_point(false).as_bytes().to_vec();
     // The same kind of key and another kind.

@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import Security
+import UIKit
 
 /// This iPad's SSH key: P-256, made in the Secure Enclave, which signs with it and never gives it
 /// out. The Keychain item holds only a blob that this device's Secure Enclave can use.
@@ -21,6 +22,9 @@ final class DeviceKey: KeySigner, @unchecked Sendable {
     var inSecureEnclave: Bool {
         if case .enclave = kind { true } else { false }
     }
+
+    /// Ends the key's line on a host, so a lost iPad's can be found and removed.
+    @MainActor static var comment: String { "Swarm on \(UIDevice.current.name)" }
 
     /// The uncompressed public point, as the Rust side takes it.
     var x963: Data {

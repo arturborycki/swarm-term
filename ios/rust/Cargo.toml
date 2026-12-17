@@ -36,6 +36,7 @@ uniffi = { version = "0.33", features = ["tokio"] }
 
 [dev-dependencies]
 p256 = { version = "0.14", features = ["ecdsa"] }
+tokio = { version = "1", features = ["process"] }
 
 [profile.release]
 lto = "thin"

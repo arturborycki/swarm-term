@@ -1,6 +1,6 @@
 # Swarm for iPad — Design
 
-Status: draft with a working prototype in `ios/` (2026-12-16). Section 11 says what the prototype does and what was checked.
+Status: draft with a working prototype in `ios/` (2026-12-16). Section 11 says what the prototype does and what was checked. How the Mac app's features map to the iPad: [IPAD-FEATURES.md](IPAD-FEATURES.md).
 
 ## 1. Goal
 
@@ -74,10 +74,18 @@ The build leaves out SHA-1, CBC and compression. Bindings are made by UniFFI (MP
 - Without a Secure Enclave the key is an ordinary one in the Keychain, and the app says so.
 - If reading the Keychain fails, the app reports it and doesn't make a new key.
 - A new iPad means a new key. For a lost one, remove its line from `authorized_keys`; the line ends with the device's name.
-- Passwords are never asked for or accepted, and there is no agent forwarding.
+- Sessions are only ever opened with the key, and there is no agent forwarding. A password is used for one thing: putting the key on a host (below).
 - *First release:* an option to ask for Face ID or the passcode for each connection (`.userPresence`). The signer already runs where it may wait.
 
-**Getting the key onto a host.** The app shows the line for `~/.ssh/authorized_keys` to copy or share. A narrower line also works (tested) and is what the app should offer by default:
+**Getting the key onto a host.** An iPad has no shell to copy the key with, so a host that refuses the key gets a *Set up this host* screen:
+- If the host takes passwords, the user types theirs once. The app logs in with it, adds the key's line to `~/.ssh/authorized_keys` (once, leaving the rest of the file as it is), and connects with the key. Both of SSH's ways to ask are handled: `password`, and `keyboard-interactive` with one hidden question. A host that asks for more, such as a code, is told apart and not supported.
+- The password goes only to a host whose key the user trusted. It isn't stored, logged or tried again by itself. It stays in memory until Swift and Rust free it, which neither promises to do by overwriting.
+- If the host takes only keys, the screen says so and offers the line to copy or share, to be added from a computer that can log in.
+- A host where `authorized_keys` was written and the key is still refused gets its own explanation (another key file, key kinds not allowed, permissions).
+
+**Installing `swarmd`.** If the login works and `swarmd` is missing, the app offers to install it, and asks first. The Linux host downloads the release from GitHub itself; the app knows the SHA-256 of both archives, and nothing is installed unless it matches. It goes to `~/.local/share/swarm/bin`, for that user only. The version and hashes are in `ios/rust/src/ssh.rs` and have to be raised with each release. On a Mac, `swarmd` is found in Homebrew's folders and inside `Swarm.app`.
+
+A narrower key line also works (tested), and is right for a host that should offer sessions only:
 
 ```
 restrict,command="exec $HOME/.local/share/swarm/bin/swarmd bridge" ecdsa-sha2-nistp256 AAAA… Swarm on iPad
@@ -111,7 +119,8 @@ iOS suspends an app soon after it leaves the screen; with `beginBackgroundTask` 
 | Back later | Connects, then attaches each open terminal with `ResumeFrom(last offset shown)`: only the missed output is sent |
 | That output left the 16 MB buffer | The daemon replays from the oldest safe point; the app resets the terminal first |
 | Link lost while on screen | Noticed at once if the connection closes, within about 15 seconds if it goes silent; reconnects, with pauses growing from 1 to 30 seconds while the host can't be reached |
-| Key refused, host key wrong, no `swarmd` | Stops and explains. Trying again wouldn't help |
+| Key refused, no `swarmd` | Stops and offers to set the host up |
+| Host key wrong | Stops and explains. Trying again wouldn't help |
 
 Two things to respect:
 - **Servers punish failed connections.** OpenSSH 9.8 and later shut an address out for 15 seconds or more after a few connections that don't log in. The first look at a host key is such a connection. The app makes one, then waits for the user, and never retries refused logins by itself.
@@ -181,11 +190,11 @@ None is needed for the prototype. New requests go at the end of the enums, and o
 | Phase | Contains | Leaves out |
 |---|---|---|
 | **0. Prototype** (built) | Device key, host key checks, hosts, session list with status, new session, attach, type, resize, resume after suspension and lost links | Everything below |
-| **1. TestFlight** | Agent cards with approve, stop and reply; rename and end sessions; our own key row and Cmd shortcuts; text size and themes; copy and paste, links and OSC 52 with a question first; Face ID option; privacy cover; reopening where you were; the `restrict` key line by default; license screen; app icon; VoiceOver pass; tests of the Swift side | Notifications, several windows |
+| **1. TestFlight** | Agent cards with approve, stop and reply; rename and end sessions; our own key row and Cmd shortcuts; text size and themes; copy and paste, links and OSC 52 with a question first; Face ID option; privacy cover; reopening where you were; license screen; app icon; VoiceOver pass; tests of the Swift side | Notifications, several windows |
 | **2. App Store** | Shorter replay; search in all sessions (`Request::Search`); hosts by QR code; several windows; jump hosts; iPhone layout; demo host and export paperwork | Push |
-| **3. Push** | Relay, notifications, widgets or Live Activities for waiting agents | Local sessions, Mac app features such as blocks: not planned |
+| **3. Push** | Relay, notifications, widgets or Live Activities for waiting agents | Local sessions: not possible on iPadOS |
 
-Installing `swarmd` on a host from the iPad isn't planned: the app would have to carry server binaries. It shows the install command instead (phase 1).
+These phases cover the app itself. The Mac app's features are ordered in IPAD-FEATURES.md section 5; its phase 1 goes with phase 1 here.
 
 ## 11. The prototype
 
@@ -201,9 +210,13 @@ In the app: copy the key, pass it to `test-host.sh authorize '<line>'`, add the 
 
 - In the iPhone 17 Simulator (iOS 27.0): the key made through the Secure Enclave API; the fingerprint question; the list with a waiting agent; attaching with replay; typing; rotation resizing the session (46×24 to 86×6 and back); letting go 15 seconds after leaving, and resuming with the output printed meanwhile; `htop` drawn on a fresh attach; a killed SSH connection replaced within seconds; no stray input from replayed queries.
 - In the iPad Pro 11-inch Simulator (iOS 27.2), portrait and landscape: adding a host; one, two and three columns, with the terminal resized to match each time (96×45 in portrait, 140×18 in landscape with the keyboard, confirmed by the host); `htop` redrawn at each size; letting go in the background and resuming.
-- `cargo test -- --ignored` in `ios/rust` covers the same path without a screen, plus an unknown key, a changed host key and a host key of another kind.
+- In the same iPad Simulator, against `cargo run --example password-host` (an SSH server on this Mac with a made-up password and an empty home folder): a host that doesn't know the key; the password; the key added; `swarmd` missing, the install refused with a reason on a Mac; then a session on macOS's `swarmd`.
+- `cargo test` in `ios/rust` covers the password setup without a screen: both ways to ask, a wrong password, a host that wants more or takes only keys, a host that isn't trusted. The install script was run in the OrbStack machine with a home folder of its own and local archives, with a right and a wrong hash.
+- `cargo test -- --ignored` covers the rest of the path without a screen, plus an unknown key, a changed host key and a host key of another kind.
 
 **Not checked yet:**
+- Installing `swarmd` from GitHub's real release (the addresses answer, and the hashes match the ones GitHub lists).
+- Setup against OpenSSH's own password login; the test server is russh's.
 - Split View and resized windows on the iPad, and other iPad sizes.
 - Building with `Swarm.xcodeproj`. Trusting the build plugin is the user's decision, so the app that ran was compiled from the same sources with `swiftc`, leaving the plugin out. The Xcode project resolves its packages, but its build has not run to the end.
 - A real device: Secure Enclave hardware, real suspension, mobile networks, a hardware keyboard.

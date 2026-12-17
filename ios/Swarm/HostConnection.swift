@@ -18,6 +18,13 @@ final class HostConnection {
         /// Needs the user: what went wrong.
         case failed(String)
         case askTrust(key: String, fingerprint: String)
+        /// The host doesn't have this iPad's key. `password`: it would take a password to add it.
+        /// `note`: why the last try to add it failed.
+        case needsKey(password: Bool, note: String?)
+        /// Logged in, but there's no `swarmd`. `note`: why installing it failed.
+        case needsDaemon(note: String?)
+        /// Doing one of those two.
+        case settingUp(String)
     }
 
     private(set) var host: Host
@@ -68,13 +75,12 @@ final class HostConnection {
     }
 
     /// Connects, trying again with longer and longer pauses while the host can't be reached.
-    private func run() async {
+    private func run(addedKey: Bool = false) async {
         await drop()
         var pause = 1.0
         while !Task.isCancelled {
             state = .connecting
             do {
-                let target = Target(host: host.address, port: host.port, user: host.user, trustedHostKey: host.trustedKey)
                 let events = Events(self)
                 let made = try await Swarm.connect(target: target, x963: key.x963, signer: key, listener: events)
                 if Task.isCancelled {
@@ -99,6 +105,17 @@ final class HostConnection {
             } catch ConnectError.UnknownHostKey(let hostKey, let fingerprint) {
                 if !Task.isCancelled { state = .askTrust(key: hostKey, fingerprint: fingerprint) }
                 return
+            } catch ConnectError.NotAuthorized(let password) {
+                // The file was written, so it isn't where this server looks, or it won't read it.
+                let note = addedKey
+                    ? "The key was added to ~/.ssh/authorized_keys, but the host still refuses it. Its SSH settings may not allow "
+                        + "keys of this kind, or the permissions of the home folder or ~/.ssh may be too open."
+                    : nil
+                if !Task.isCancelled { state = .needsKey(password: password && !addedKey, note: note) }
+                return
+            } catch ConnectError.DaemonMissing {
+                if !Task.isCancelled { state = .needsDaemon(note: nil) }
+                return
             } catch {
                 // Trying again wouldn't help, and servers shut out clients that keep failing.
                 if !Task.isCancelled { state = .failed(Self.explain(error)) }
@@ -107,15 +124,58 @@ final class HostConnection {
         }
     }
 
+    private var target: Target {
+        Target(host: host.address, port: host.port, user: host.user, trustedHostKey: host.trustedKey)
+    }
+
+    // MARK: Setting up a host
+
+    /// Adds this iPad's key to the host, logging in with `password` this once, then connects.
+    /// The password isn't kept.
+    func addKey(password: String) {
+        state = .settingUp("Adding this iPad’s key…")
+        work?.cancel()
+        work = Task {
+            do {
+                try await Swarm.addKey(target: target, password: password, x963: key.x963, comment: DeviceKey.comment)
+            } catch {
+                if Task.isCancelled { return }
+                state = switch error as? ConnectError {
+                case .WrongPassword: .needsKey(password: true, note: "The host didn’t accept that user and password.")
+                case .NotAuthorized: .needsKey(password: false, note: nil)
+                case .HostKeyChanged, .UnknownHostKey: .failed(Self.explain(error))
+                default: .needsKey(password: true, note: Self.explain(error))
+                }
+                return
+            }
+            if !Task.isCancelled { await run(addedKey: true) }
+        }
+    }
+
+    /// Has the host download and install `swarmd`, then connects.
+    func installDaemon() {
+        state = .settingUp("Installing swarmd on the host…")
+        work?.cancel()
+        work = Task {
+            do {
+                try await Swarm.installDaemon(target: target, x963: key.x963, signer: key)
+            } catch {
+                if !Task.isCancelled { state = .needsDaemon(note: Self.explain(error)) }
+                return
+            }
+            if !Task.isCancelled { await run() }
+        }
+    }
+
     private static func explain(_ error: Error) -> String {
         switch error as? ConnectError {
         case .HostKeyChanged(let fingerprint):
             "This host's key isn't the one you trusted (now \(fingerprint.unhyphenated)). Someone may be intercepting the "
                 + "connection, or the host was reinstalled. If you know it was, forget the old key in the host's settings."
-        case .NotAuthorized:
-            "The host doesn't accept this iPad's key. Add the key to ~/.ssh/authorized_keys on the host."
         case .NoDaemon(let reason):
-            "swarmd didn't start on the host. Is it installed there?\n\(reason)"
+            "swarmd didn't start on the host.\n\(reason)"
+        case .Unreachable(let reason), .SetupFailed(let reason):
+            reason
         case .BadKey(let reason):
             "This iPad's key can't be used: \(reason)"
         default:

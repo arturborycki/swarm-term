@@ -147,7 +147,7 @@ struct KeyView: View {
     var body: some View {
         NavigationStack {
             Form {
-                if let key = model.key, let line = try? authorizedKey(x963: key.x963, comment: "Swarm on \(UIDevice.current.name)") {
+                if let key = model.key, let line = try? authorizedKey(x963: key.x963, comment: DeviceKey.comment) {
                     Section {
                         Text(line.unhyphenated).font(.footnote.monospaced()).accessibilityLabel(line)
                         Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = line }
@@ -243,6 +243,10 @@ struct SessionRow: View {
 /// Covers the list with what's wrong, or the question to answer, when not connected.
 struct ConnectionStatus: View {
     let connection: HostConnection
+    @State private var askPassword = false
+    @State private var askInstall = false
+    @State private var showKey = false
+    @State private var password = ""
 
     var body: some View {
         switch connection.state {
@@ -250,6 +254,46 @@ struct ConnectionStatus: View {
             if connection.sessions.isEmpty { ContentUnavailableView("No sessions", systemImage: "terminal") }
         case .connecting, .suspended:
             if connection.sessions.isEmpty { ProgressView("Connecting…") }
+        case .settingUp(let what):
+            ProgressView(what).frame(maxWidth: .infinity, maxHeight: .infinity).background(.background)
+        case .needsKey(let canUsePassword, let note):
+            let how: String? = canUsePassword
+                ? "\(connection.host.title) doesn’t know this iPad yet. Enter \(connection.host.user)’s password there once, and Swarm "
+                    + "adds this iPad’s key. The password isn’t saved."
+                : note != nil ? nil : "\(connection.host.title) doesn’t know this iPad yet, and takes no passwords. Add this iPad’s key to "
+                    + "~/.ssh/authorized_keys there from a computer that can log in."
+            message("Set up this host", "key", [note, how].compactMap { $0 }.joined(separator: "\n\n")) {
+                if canUsePassword {
+                    Button("Enter Password…") { askPassword = true }.buttonStyle(.borderedProminent)
+                }
+                Button("Show This iPad’s Key") { showKey = true }
+                Button("Try Again") { connection.connect() }
+            }
+            .alert("Password for \(connection.host.user) on \(connection.host.title)", isPresented: $askPassword) {
+                SecureField("Password", text: $password).textContentType(.password)
+                Button("Cancel", role: .cancel) { password = "" }
+                Button("Add Key") {
+                    let typed = password
+                    password = ""
+                    if !typed.isEmpty { connection.addKey(password: typed) }
+                }
+            } message: {
+                Text("Used once, to add this iPad’s key.")
+            }
+            .sheet(isPresented: $showKey) { KeyView() }
+        case .needsDaemon(let note):
+            let what = "You’re logged in, but swarmd, which keeps your sessions running, isn’t installed on \(connection.host.title)."
+            message("Install swarmd?", "square.and.arrow.down", [note, what].compactMap { $0 }.joined(separator: "\n\n")) {
+                Button("Install…") { askInstall = true }.buttonStyle(.borderedProminent)
+                Button("Try Again") { connection.connect() }
+            }
+            .alert("Install swarmd on \(connection.host.title)?", isPresented: $askInstall) {
+                Button("Cancel", role: .cancel) {}
+                Button("Install") { connection.installDaemon() }
+            } message: {
+                Text("The host downloads it from Swarm’s releases on GitHub and checks it, then puts it in ~/.local/share/swarm for "
+                    + "\(connection.host.user) only. It needs no administrator rights.")
+            }
         case .waiting(let reason):
             message("Can’t reach the host", "wifi.exclamationmark", reason) {
                 Button("Try Now") { connection.connect() }
@@ -302,7 +346,7 @@ struct TerminalScreen: View {
         case .connected: return terminal.state == .attaching ? "Opening…" : nil
         case .connecting, .suspended: return "Reconnecting…"
         case .waiting(let reason): return "Reconnecting… (\(reason))"
-        case .failed, .askTrust: return "Not connected"
+        case .failed, .askTrust, .needsKey, .needsDaemon, .settingUp: return "Not connected"
         }
     }
 }
