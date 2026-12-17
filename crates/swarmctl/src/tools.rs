@@ -289,13 +289,70 @@ pub async fn ask_cmd(host: &Option<String>, session: Option<String>, lines: Opti
 pub const AGENT_SCRIPT: &str = r#"
 local o = swarm.json.decode(swarm.args[1])
 if swarm.host then error("swarmctl agent starts agents on this machine", 0) end
+local kinds = {}
+for kind in (o.agent or "claude"):gmatch("[^,]+") do kinds[#kinds + 1] = kind end
+if o.queue then
+  local id = swarm.agent.queue{ agent = kinds, cwd = o.cwd, name = o.name, prompt = o.task, here = o.here }
+  if o.json then return { queued = id } end
+  return print("queued as task " .. id .. " (the agent board starts it, or swarmctl queue run)")
+end
+local function failed(e) error((tostring(e):gsub("^.-swarm%.agent%.%a+: ", "")), 0) end
+if #kinds > 1 then
+  if o.here then failed("several agents on one task each need a worktree: leave out --here") end
+  local ok, all = pcall(swarm.agent.race, { agents = kinds, cwd = o.cwd, name = o.name, prompt = o.task })
+  if not ok then failed(all) end
+  if o.focus then swarm.focus(all[1].id) end
+  local out = {}
+  for i, s in ipairs(all) do
+    local m = s.meta
+    out[i] = { session = s.id, name = s.name, worktree = m["agent.worktree"], branch = m["agent.branch"] }
+    if not o.json then print(s.name .. " works in " .. m["agent.worktree"] .. " on " .. m["agent.branch"]) end
+  end
+  if o.json then return out end
+  return
+end
 local name = o.name or swarm.agent.name_for(o.task, not o.here and o.cwd or nil)
-local ok, s = pcall(swarm.agent.start, { agent = o.agent, cwd = o.cwd, name = name, worktree = not o.here and name or nil, prompt = o.task })
-if not ok then error((tostring(s):gsub("^.-swarm%.agent%.start: ", "")), 0) end
+local ok, s = pcall(swarm.agent.start, { agent = kinds[1], cwd = o.cwd, name = name, worktree = not o.here and name or nil, prompt = o.task })
+if not ok then failed(s) end
 if o.focus then swarm.focus(s.id) end
 local m = s.meta
 if o.json then return { session = s.id, name = s.name, worktree = m["agent.worktree"], branch = m["agent.branch"] } end
 print(m["agent.worktree"] and s.name .. " works in " .. m["agent.worktree"] .. " on " .. m["agent.branch"] or "started " .. s.name)
+"#;
+
+/// The Lua behind `swarmctl queue`.
+pub const QUEUE_SCRIPT: &str = r#"
+local cmd, a, b = swarm.args[1], swarm.args[2], swarm.args[3]
+if swarm.host then error("swarmctl queue is for agents on this machine", 0) end
+local function line(t) return (t.prompt:gsub("%s+", " ")) end
+if cmd == "ls" then
+  local l = swarm.agent.queued()
+  if a == "json" then return l end
+  if #l == 0 then print("no tasks waiting (swarmctl agent --queue TASK)") end
+  for _, t in ipairs(l) do print(t.id, t.agent, t.cwd, line(t) .. (t.error and " (not started: " .. t.error .. ")" or "")) end
+elseif cmd == "add" then
+  local o = swarm.json.decode(b)
+  local n = 0
+  for l in (a .. "\n"):gmatch("([^\n]*)\n") do
+    l = l:match("^%s*(.-)%s*$")
+    if l ~= "" and l:sub(1, 1) ~= '#' then swarm.agent.queue{ prompt = l, agent = o.agent, cwd = o.cwd } n = n + 1 end
+  end
+  print("queued " .. n .. (n == 1 and " task" or " tasks"))
+elseif cmd == "rm" then
+  if not swarm.agent.unqueue(a) then error("no task " .. a .. " in the queue", 0) end
+elseif cmd == "start" then
+  local s, why = swarm.agent.start_queued(a)
+  if not s then error(why, 0) end
+elseif cmd == "run" then
+  -- Until every task has been started; the agents go on.
+  while true do
+    swarm.agent.run_queue()
+    local left = 0
+    for _, t in ipairs(swarm.agent.queued()) do if t.error then print("not started: " .. line(t) .. ": " .. t.error) else left = left + 1 end end
+    if left == 0 then break end
+    swarm.wait("agent", nil, 5)
+  end
+end
 "#;
 
 /// Ends this process as Ctrl-C does once the one that started it is gone, however it went.

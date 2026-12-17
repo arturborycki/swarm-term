@@ -2567,3 +2567,226 @@ fn a_program_comes_back_after_a_reboot_as_it_said() {
     let gone = "swarm.send{ session = 'p', text = 'quit', enter = true } for _ = 1, 80 do if not swarm.session('p').meta.resume then return true end swarm.sleep(.1) end";
     assert_eq!(lua(&env, gone), true);
 }
+
+/// Lua that starts `agent` in a worktree `name`, and commits files in one.
+fn agent_helpers(repo: &Path, agent: &str) -> String {
+    format!(
+        r#"
+local repo = "{repo}"
+local function start(name, o)
+  o = o or {{}}
+  o.agent, o.cwd, o.worktree = o.agent or "{agent}", repo, name
+  local s = swarm.agent.start(o)
+  assert(swarm.agent.wait{{ session = s.id, state = {{ "done", "working" }}, timeout = 15 }})
+  return s, s.meta["agent.worktree"]
+end
+local function commit(dir, file, text)
+  local r = swarm.exec(string.format("printf '%s\n' > %s && git add . && git -c user.name=t -c user.email=t@t commit -qm 'add %s'", text, file, file), {{ cwd = dir }})
+  assert(r.ok, r.stderr)
+end
+"#,
+        repo = repo.display()
+    )
+}
+
+#[test]
+fn an_agents_work_is_checked_before_it_is_merged() {
+    let env = Env::new();
+    let repo = git_repo(&env, "repo");
+    let script = env.script(
+        "check.lua",
+        &(agent_helpers(&repo, &finished_agent(&env, "done"))
+            + r#"
+local s, wt = start("one", { check = "echo port $PORT; grep good a.txt || { echo 'no good'; exit 3; }", port = 4567 })
+commit(wt, "a.txt", "bad")
+print("unchecked", select(2, swarm.agent.merge(s)), swarm.agent.checked(s))
+local c = assert(swarm.agent.check(s))
+print("failed", c.ok, c.summary, swarm.agent.checked(s).output)
+print("refused", select(2, swarm.agent.merge(s)))
+swarm.exec("echo good > a.txt", { cwd = wt })
+print("stale", swarm.agent.checked(s).current)
+print("again", swarm.agent.check(s).summary)
+-- The same files, committed: still what was checked. Its index wasn't touched.
+print("index", (swarm.exec("git status --porcelain", { cwd = wt }).stdout:gsub("\n", "")))
+commit(wt, "a.txt", "good")
+print("current", swarm.agent.checked(s).current)
+print("merged", assert(swarm.agent.merge(s)).into)
+
+local two, wt2 = start("two", { check = "false" })
+commit(wt2, "b.txt", "x")
+print("anyway", assert(swarm.agent.merge(two, { unchecked = true })).into)
+print("none", select(2, swarm.agent.check((start("three")))):match("^[^:]*"))
+"#),
+    );
+    assert_eq!(
+        env.run(&["do", &script]).ok().out(),
+        "unchecked\tits check hasn't run (swarm.agent.check, or unchecked = true)\tnil\nfailed\tfalse\tfailed (exit 3)\tport 4567\nno good\n\
+         refused\tits check failed (exit 3)\nstale\tfalse\nagain\tpassed\nindex\t M a.txt\ncurrent\ttrue\nmerged\tmain\nanyway\tmain\nnone\tno check is set\n"
+    );
+}
+
+#[test]
+fn a_pull_request_is_opened_and_updated() {
+    let env = Env::new();
+    let repo = git_repo(&env, "repo");
+    let root = env.dir.path();
+    let git = |args: &[&str], dir: &Path| assert!(Command::new("git").args(args).current_dir(dir).output().unwrap().status.success(), "{args:?}");
+    git(&["init", "-q", "--bare", "remote.git"], root);
+    git(&["remote", "add", "origin", root.join("remote.git").to_str().unwrap()], &repo);
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("gh"), format!("#!/bin/sh\nfor a in \"$@\"; do printf '<%s>' \"$a\"; done >> {}/gh.log\necho 'Creating pull request'\necho https://example.com/o/r/pull/7\n", root.display())).unwrap();
+    std::fs::set_permissions(bin.join("gh"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let script = env.script(
+        "pr.lua",
+        &(agent_helpers(&repo, &finished_agent(&env, "done"))
+            + r#"
+local s, wt = start("fix", { prompt = "Fix it; $(touch pwned)\nand 'more' \\n of `it`" })
+local args = swarm.exec({ "ps", "-o", "args=", "-p", tostring(swarm.exec({ "pgrep", "-f", "agent-done.Fix it" }).stdout:match("%d+")) }).stdout
+print(args:find("Fix it; $(touch pwned)", 1, true) ~= nil, args:find("and 'more' \\n of `it`", 1, true) ~= nil)
+print("none", select(2, swarm.agent.pr(s)))
+commit(wt, "a.txt", "1") commit(wt, "b.txt", "2")
+local pr = assert(swarm.agent.pr(s))
+print(pr.url, pr.base, pr.updated, swarm.session(s.id).meta["agent.pr"])
+commit(wt, "c.txt", "3")
+pr = assert(swarm.agent.pr(s))
+print(pr.url, pr.updated, (swarm.exec("git log --format=%s swarm/fix | head -1", { cwd = repo .. "/../remote.git" }).stdout:gsub("\n", "")))
+"#),
+    );
+    let mut cmd = env.swarmctl(&["do", &script]);
+    cmd.env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()));
+    assert_eq!(
+        Run(cmd.output().unwrap()).ok().out(),
+        "true\ttrue\nnone\tnothing to open a pull request for\nhttps://example.com/o/r/pull/7\tmain\tfalse\thttps://example.com/o/r/pull/7\nhttps://example.com/o/r/pull/7\ttrue\tadd c.txt\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("gh.log")).unwrap(),
+        "<pr><create><--head><swarm/fix><--base><main><--title><Fix it; $(touch pwned)><--body><- add a.txt\n- add b.txt>"
+    );
+}
+
+#[test]
+fn several_agents_on_one_task_and_the_best_is_kept() {
+    let env = Env::new();
+    let repo = git_repo(&env, "repo");
+    let (a, b) = (finished_agent(&env, "done"), finished_agent(&env, "working"));
+    let script = env.script(
+        "race.lua",
+        &(agent_helpers(&repo, &a)
+            + &format!(
+                r#"
+local all = swarm.agent.race{{ agents = {{ "{a}", "{b}", "{a}" }}, cwd = repo, name = "x", prompt = "do it" }}
+local names = {{}}
+for i, s in ipairs(all) do names[i] = s.name assert(swarm.agent.wait{{ session = s.id, state = {{ "done", "working" }}, timeout = 15 }}) end
+print(table.concat(names, " "), #swarm.agent.rivals(all[1]))
+commit(all[1].meta["agent.worktree"], "same.txt", "a")
+commit(all[2].meta["agent.worktree"], "same.txt", "b")
+local other, wt = start("other")
+commit(wt, "same.txt", "o")
+-- Only agents on another task are in each other's way.
+for id, l in pairs(swarm.agent.overlaps()) do if id == other.id then table.sort(l, function(x, y) return x.name < y.name end) print(#l, l[1].name, l[1].files[1]) end end
+print(#swarm.agent.overlaps()[all[1].id])
+local done = assert(swarm.agent.keep(all[1]))
+table.sort(done.discarded)
+print(done.into, table.concat(done.discarded, " "), #swarm.sessions(), swarm.exec({{ "cat", "same.txt" }}, {{ cwd = repo }}).stdout)
+"#
+            )),
+    );
+    assert_eq!(env.run(&["do", &script]).ok().out(), "x-agent-done x-agent-working x-agent-done-2\t2\n2\tx-agent-done\tsame.txt\n1\nmain\tx-agent-done-2 x-agent-working\t1\ta\n\n");
+}
+
+#[test]
+fn queued_tasks_start_as_agents_finish() {
+    let env = Env::new();
+    let repo = git_repo(&env, "repo");
+    let (busy, done) = (finished_agent(&env, "working"), finished_agent(&env, "done"));
+    std::fs::write(env.dir.path().join("config/swarm/init.lua"), "swarm.set('agents.limit', 2)\n").or_else(|_| {
+        std::fs::create_dir_all(env.dir.path().join("config/swarm"))?;
+        std::fs::write(env.dir.path().join("config/swarm/init.lua"), "swarm.set('agents.limit', 2)\n")
+    }).unwrap();
+    let run = |args: &[&str]| {
+        let mut cmd = env.swarmctl(args);
+        cmd.current_dir(&repo);
+        Run(cmd.output().unwrap())
+    };
+    assert!(run(&["agent", "--queue", "-a", &busy, "first thing"]).ok().out().starts_with("queued as task 1 "));
+    let tasks = env.dir.path().join("tasks.txt").display().to_string();
+    std::fs::write(&tasks, "# a comment\nsecond thing\n\n  third thing  \n").unwrap();
+    assert_eq!(run(&["queue", "add", &tasks, "-a", &busy]).ok().out(), "queued 2 tasks\n");
+    assert_eq!(run(&["--json", "queue"]).ok().json().as_array().unwrap().iter().map(|t| t["prompt"].as_str().unwrap().to_string()).collect::<Vec<_>>(), ["first thing", "second thing", "third thing"]);
+    // Two start; the third waits for one of them.
+    let script = env.script(
+        "queue.lua",
+        r#"
+print(swarm.agent.run_queue(), #swarm.agent.queued())
+for _ = 1, 100 do local n = 0 for _, a in ipairs(swarm.agent.list()) do if a.state == "working" then n = n + 1 end end if n == 2 then break end swarm.sleep(0.1) end
+print(swarm.agent.run_queue(), #swarm.agent.queued())
+swarm.agent.discard("first-thing")
+print(swarm.agent.run_queue(), #swarm.agent.queued(), swarm.session("third-thing") ~= nil)
+"#,
+    );
+    assert_eq!(env.run(&["do", "--all", &script]).ok().out(), "2\t1\n0\t1\n1\t0\ttrue\n");
+    // One that can't start says why and stays; its number isn't used again.
+    assert!(run(&["agent", "--queue", "-a", &done, "-n", "third-thing", "again"]).ok().out().contains("task 4"));
+    assert!(run(&["queue", "start", "4"]).err().contains("exists already"));
+    assert!(run(&["queue"]).ok().out().contains("(not started: the branch swarm/third-thing exists already"));
+    run(&["queue", "rm", "4"]).ok();
+    assert!(run(&["queue", "rm", "4"]).err().contains("no task 4"));
+    assert!(run(&["agent", "--queue", "-a", &done, "more"]).ok().out().contains("task 5"));
+    run(&["queue", "start", "5"]).ok();
+    assert!(run(&["queue"]).ok().out().starts_with("no tasks waiting"));
+}
+
+#[test]
+fn the_board_checks_replies_and_says_what_failed() {
+    let env = Env::new();
+    let repo = git_repo(&env, "repo");
+    // It reads what it's told, as an agent does, and is done again after each line.
+    let agent = env.dir.path().join("reader");
+    std::fs::write(&agent, "#!/bin/sh\nsay() { printf '\\033]7501;state=%s:app=codex\\033\\\\' $1 > /dev/tty; }\nsay done\nwhile read l; do echo \"got: $l\"; say done; done\n").unwrap();
+    std::fs::set_permissions(&agent, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let script = env.script(
+        "start.lua",
+        &(agent_helpers(&repo, agent.to_str().unwrap()) + "local s, wt = start('fix', { check = 'echo boom; exit 1' }) commit(wt, 'a.txt', 'x')"),
+    );
+    env.run(&["do", &script]).ok();
+    let rt = runtime();
+    let app = env.client(&rt);
+    let mut msgs = rt.block_on(app.subscribe_app(true, false)).unwrap();
+    let mut board = env.spawn(&["board"], &[]);
+    let mut shown = |ids: &str| {
+        rt.block_on(async {
+            loop {
+                let m = tokio::time::timeout(Duration::from_secs(20), msgs.recv()).await.unwrap_or_else(|_| panic!("no panel with {ids}")).unwrap();
+                let a: Value = serde_json::from_str(&m.args).unwrap();
+                let buttons: Vec<&str> = a["items"][0]["buttons"].as_array().map(|b| b.iter().map(|b| b["id"].as_str().unwrap()).collect()).unwrap_or_default();
+                if m.name == "panel.set" && buttons.join(" ") == ids {
+                    return a["items"][0].clone();
+                }
+            }
+        })
+    };
+    let item = shown("failures review merge discard reply");
+    assert_eq!(item["detail"], "done · 1 commit, 1 file +1 −0 · check failed (exit 1)");
+    assert_eq!(item["buttons"][4]["input"], "Message to fix");
+    let click = |button: &str, text: Option<&str>| {
+        let args = serde_json::json!({ "panel": "agents", "item": item["id"], "button": button, "input": text }).to_string();
+        let msg = swarm_proto::AppMsg { kind: swarm_proto::AppMsgKind::Event, name: "panel".into(), session: None, app: None, args };
+        rt.block_on(app.send_app(msg)).unwrap();
+    };
+    click("reply", Some("use $(touch pwned)\u{1b}[31m; tabs"));
+    env.run(&["do", "--all", "-e", "assert(swarm.wait_for{ session = 'fix', text = 'got: use $(touch pwned)[31m; tabs', timeout = 10 })"]).ok();
+    click("failures", None);
+    env.run(&["do", "--all", "-e", "assert(swarm.wait_for{ session = 'fix', text = 'boom', timeout = 10 })"]).ok();
+    click("merge", None);
+    let asked = shown("merge! cancel");
+    assert!(asked["detail"].as_str().unwrap().ends_with("Its check didn't pass."), "{asked}");
+    click("merge!", None);
+    let start = Instant::now();
+    while !repo.join("a.txt").exists() {
+        assert!(start.elapsed() < Duration::from_secs(10), "not merged");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = board.kill();
+    let _ = board.wait();
+}

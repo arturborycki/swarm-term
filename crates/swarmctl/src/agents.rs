@@ -138,6 +138,125 @@ pub fn run_hook(agent: &str, arg: Option<&str>) {
         }
     }
     remember_resume(agent, &event);
+    remember_usage(agent, &event);
+}
+
+/// What an agent used, from its own record of the conversation: the tokens in its context now,
+/// the size of that where it says, and those it wrote and read in all.
+#[derive(serde::Serialize, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub model: Option<String>,
+    pub context: u64,
+    pub window: Option<u64>,
+    pub output: u64,
+    pub input: u64,
+    pub cached: u64,
+}
+
+/// From a Claude Code transcript (JSON lines). A message takes several lines, each with the
+/// message's usage so far: its last one counts.
+pub fn claude_usage(transcript: impl std::io::BufRead) -> Option<Usage> {
+    let mut messages: std::collections::HashMap<String, [u64; 3]> = Default::default();
+    let mut u = Usage::default();
+    for line in transcript.lines().map_while(Result::ok) {
+        // Most lines are something else, and can be long.
+        if !line.contains("\"usage\"") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+        let (Some(id), Some(usage)) = (v.pointer("/message/id").and_then(Value::as_str), v.pointer("/message/usage")) else { continue };
+        if v["type"] != "assistant" {
+            continue;
+        }
+        let n = |k: &str| usage.get(k).and_then(Value::as_u64).unwrap_or(0);
+        let (input, cached) = (n("input_tokens") + n("cache_creation_input_tokens"), n("cache_read_input_tokens"));
+        messages.insert(id.to_string(), [input, cached, n("output_tokens")]);
+        // A helper agent has a context of its own.
+        if v["isSidechain"] != true && input + cached > 0 {
+            u.context = input + cached + n("output_tokens");
+            u.model = v.pointer("/message/model").and_then(Value::as_str).map(str::to_string);
+        }
+    }
+    for [input, cached, output] in messages.values() {
+        u.input += input;
+        u.cached += cached;
+        u.output += output;
+    }
+    (u.output > 0).then_some(u)
+}
+
+/// From a Codex session file (JSON lines), which counts as it goes.
+pub fn codex_usage(rollout: impl std::io::BufRead) -> Option<Usage> {
+    let mut last = None;
+    for line in rollout.lines().map_while(Result::ok).filter(|l| l.contains("token_count")) {
+        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+        if let Some(info) = v.pointer("/payload/info").filter(|i| i.is_object()) {
+            last = Some(info.clone());
+        }
+    }
+    let info = last?;
+    let n = |p: &str| info.pointer(p).and_then(Value::as_u64).unwrap_or(0);
+    let cached = n("/total_token_usage/cached_input_tokens");
+    Some(Usage {
+        model: None,
+        context: n("/last_token_usage/total_tokens"),
+        window: info.get("model_context_window").and_then(Value::as_u64),
+        output: n("/total_token_usage/output_tokens"),
+        input: n("/total_token_usage/input_tokens").saturating_sub(cached),
+        cached,
+    })
+}
+
+/// The file Codex keeps conversation `id` in: `<codex home>/sessions/<y>/<m>/<d>/rollout-…-<id>.jsonl`.
+fn codex_rollout(id: &str) -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("CODEX_HOME").map(std::path::PathBuf::from).or_else(|| Some(std::path::PathBuf::from(std::env::var_os("HOME")?).join(".codex")))?;
+    let newest_first = |dir: &Path| {
+        let mut all: Vec<_> = std::fs::read_dir(dir).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+        all.sort();
+        all.reverse();
+        all
+    };
+    let end = format!("-{id}.jsonl");
+    let days = newest_first(&home.join("sessions")).into_iter().flat_map(|y| newest_first(&y)).flat_map(|m| newest_first(&m));
+    days.take(60).flat_map(|d| newest_first(&d)).find(|f| f.file_name().is_some_and(|n| n.to_string_lossy().ends_with(&end)))
+}
+
+/// Session metadata: what the agent used as of its last turn, and that it has ended one.
+const META_USAGE: &str = "agent.usage";
+const META_TURNS: &str = "agent.turns";
+
+/// When a turn ends, puts what the agent used so far in the session's metadata.
+fn remember_usage(agent: &str, event: &Value) {
+    if !ends_turn(agent, event) {
+        return;
+    }
+    let Ok(session) = std::env::var("SWARM_SESSION_ID") else { return };
+    let open = |p: &Path| std::fs::File::open(p).ok().map(std::io::BufReader::new);
+    let usage = match agent {
+        "claude" => event.get("transcript_path").and_then(Value::as_str).and_then(|p| claude_usage(open(Path::new(p))?)),
+        _ => resume_info(agent, event).and_then(|(id, _, _)| codex_usage(open(&codex_rollout(&id)?)?)),
+    };
+    let mut ui = std::collections::BTreeMap::from([(META_TURNS.to_string(), "1".to_string())]);
+    if let Some(text) = usage.and_then(|u| serde_json::to_string(&u).ok()) {
+        ui.insert(META_USAGE.to_string(), text);
+    }
+    let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+    rt.block_on(async {
+        let fut = async {
+            let client = swarm_client::Client::connect_local("swarmctl agent-hook").await?;
+            client.set_meta(&session, swarm_proto::MetaUpdate { name: None, ui }).await
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), fut).await;
+    });
+}
+
+/// Whether the event says that the agent's turn has ended.
+fn ends_turn(agent: &str, event: &Value) -> bool {
+    match agent {
+        "claude" => event.get("hook_event_name").and_then(Value::as_str) == Some("Stop"),
+        "codex" => event.get("type").and_then(Value::as_str) == Some("agent-turn-complete"),
+        _ => false,
+    }
 }
 
 /// The agent's last reply, from its turn-ended event: Codex sends it along; Claude
@@ -186,12 +305,7 @@ pub fn last_text_in_transcript(path: &Path) -> Option<String> {
 
 /// Saves what scripts read with `swarm.agent.last_reply`: `<runtime dir>/agent-<session>.json`.
 fn remember_reply(agent: &str, event: &Value) {
-    let ended_turn = match agent {
-        "claude" => event.get("hook_event_name").and_then(Value::as_str) == Some("Stop"),
-        "codex" => event.get("type").and_then(Value::as_str) == Some("agent-turn-complete"),
-        _ => false,
-    };
-    if !ended_turn {
+    if !ends_turn(agent, event) {
         return;
     }
     let Ok(session) = std::env::var("SWARM_SESSION_ID") else { return };
@@ -676,3 +790,31 @@ pub(crate) fn base64(data: &[u8]) -> String {
 #[cfg(test)]
 #[path = "agents_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+    #[test]
+    fn usage_counts_each_message_once() {
+        let line = |id: &str, side: bool, input: u64, cached: u64, out: u64| {
+            serde_json::json!({ "type": "assistant", "isSidechain": side, "message": { "id": id, "model": "m", "usage": {
+                "input_tokens": 2, "cache_creation_input_tokens": input, "cache_read_input_tokens": cached, "output_tokens": out } } })
+            .to_string()
+        };
+        // A message comes in several lines; a helper's doesn't fill this conversation's context.
+        let text = [line("a", false, 100, 0, 5), line("a", false, 100, 0, 50), "not json \"usage\"".into(), line("b", false, 10, 100, 20), line("c", true, 900, 0, 7)].join("\n");
+        let u = claude_usage(text.as_bytes()).unwrap();
+        assert_eq!((u.context, u.output, u.input, u.cached, u.model.as_deref()), (132, 77, 1016, 100, Some("m")));
+        assert_eq!(claude_usage("{}".as_bytes()), None);
+
+        let count = |total: u64, last: u64| {
+            serde_json::json!({ "type": "event_msg", "payload": { "type": "token_count", "info": { "model_context_window": 1000,
+                "total_token_usage": { "input_tokens": total, "cached_input_tokens": 40, "output_tokens": 9, "total_tokens": total + 9 },
+                "last_token_usage": { "total_tokens": last } } } })
+            .to_string()
+        };
+        let text = [count(50, 59), "{\"payload\":{\"type\":\"token_count\",\"info\":null}}".into(), count(90, 200)].join("\n");
+        let u = codex_usage(text.as_bytes()).unwrap();
+        assert_eq!((u.context, u.window, u.output, u.input, u.cached), (200, Some(1000), 9, 50, 40));
+    }
+}

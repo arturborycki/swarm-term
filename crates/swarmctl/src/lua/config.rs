@@ -269,10 +269,13 @@ pub const ARG_TYPES: &[&str] = &["string", "number", "integer", "boolean", "obje
 /// warnings, so one file works with older and newer versions.
 pub enum SettingType {
     Bool,
+    /// A whole number, from 1 to this.
+    UpTo(i64),
     OneOf(&'static [&'static str]),
 }
 
 pub const SETTINGS: &[(&str, SettingType, &str)] = &[
+    ("agents.limit", SettingType::UpTo(50), "how many agents work at once before queued tasks wait"),
     (
         "keys.prefix",
         SettingType::OneOf(&["off", "ctrl-b", "ctrl-a"]),
@@ -431,11 +434,13 @@ impl Config {
             Some((_, ty, _)) => {
                 let ok = match ty {
                     SettingType::Bool => value.is_boolean(),
+                    SettingType::UpTo(max) => value.as_i64().is_some_and(|n| (1..=*max).contains(&n)),
                     SettingType::OneOf(values) => value.as_str().is_some_and(|v| values.contains(&v)),
                 };
                 if !ok {
                     let want = match ty {
                         SettingType::Bool => "true or false".to_string(),
+                        SettingType::UpTo(max) => format!("a whole number from 1 to {max}"),
                         SettingType::OneOf(v) => format!("one of {}", v.join(", ")),
                     };
                     self.error(source, format!("swarm.set: {key} takes {want}, not {value}"));
