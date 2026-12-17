@@ -57,10 +57,18 @@ pub struct Watcher {
     changes: broadcast::Receiver<(String, ProgramStatus)>,
 }
 
+/// How long the daemon has for its first answer, over ssh too.
+const ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 impl Watcher {
     pub async fn start(client: &Client) -> Result<Watcher> {
-        // Asked first: a daemon too old for status fails here, not mid-stream.
-        let statuses = client.status().await?.into_iter().collect();
+        // Asked first: a daemon too old for status fails here, not mid-stream. A very old one
+        // doesn't even answer.
+        let Ok(statuses) = tokio::time::timeout(ANSWER_TIMEOUT, client.status()).await else {
+            let d = client.daemon();
+            bail!("swarmd {} on {} doesn't answer; it may be too old for swarmctl {}: connect to it from the app, which updates it", d.version, d.hostname, swarm_proto::VERSION);
+        };
+        let statuses = statuses?.into_iter().collect();
         let changes = client.subscribe_status().await?;
         let events = client.subscribe().await?;
         let infos = client.list().await?.into_iter().map(|s| (s.id.clone(), s)).collect();

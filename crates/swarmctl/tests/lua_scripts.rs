@@ -2276,3 +2276,294 @@ fn the_board_command_shows_the_panel_until_its_parent_ends() {
     let gone: Value = serde_json::from_str(&next().args).unwrap();
     assert_eq!((&gone["name"], gone.get("title").is_none_or(Value::is_null)), (&Value::from("agents"), true), "{gone}");
 }
+
+/// Reports `state` as Codex would, then waits.
+fn finished_agent(env: &Env, state: &str) -> String {
+    let path = env.dir.path().join(format!("agent-{state}"));
+    std::fs::write(&path, format!("#!/bin/sh\nprintf '\\033]7501;state={state}:app=codex\\033\\\\' > /dev/tty\nsleep 60\n")).unwrap();
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    path.display().to_string()
+}
+
+#[test]
+fn an_agents_work_is_merged_or_discarded() {
+    let env = Env::new();
+    let repo = git_repo(&env, "repo");
+    let (done, busy) = (finished_agent(&env, "done"), finished_agent(&env, "working"));
+    let script = env.script(
+        "merge.lua",
+        &format!(
+            r#"
+local repo = "{repo}"
+local function start(name, agent)
+  local s = swarm.agent.start{{ agent = agent or "{done}", cwd = repo, worktree = name }}
+  assert(swarm.agent.wait{{ session = s.id, state = {{ "done", "working" }}, timeout = 15 }})
+  return s, s.meta["agent.worktree"]
+end
+local function commit(dir, file, text)
+  local r = swarm.exec(string.format("printf '%s\n' > %s && git add . && git -c user.name=t -c user.email=t@t commit -qm %s", text, file, file), {{ cwd = dir }})
+  assert(r.ok, r.stderr)
+end
+local function main() return swarm.exec({{ "git", "log", "--format=%s" }}, {{ cwd = repo }}).stdout:gsub("\n", " ") end
+
+local s, wt = start("one")
+print("none", swarm.agent.changes(s).summary, select(2, swarm.agent.merge(s)))
+swarm.exec("echo x > loose", {{ cwd = wt }})
+print("loose", swarm.agent.changes(s).summary, (select(2, swarm.agent.merge(s)):gsub(" in .*", "")))
+commit(wt, "a.txt", "one")
+local c = swarm.agent.changes(s)
+print("changes", c.commits, c.files, c.added, c.removed, #c.uncommitted, c.base)
+
+-- Not into a branch that isn't the one it came from.
+swarm.exec("git switch -qc other", {{ cwd = repo }})
+print("other", select(2, swarm.agent.merge(s)):find("is on other, not main", 1, true) ~= nil)
+swarm.exec("git switch -q main", {{ cwd = repo }})
+local r = assert(swarm.agent.merge(s))
+print("merged", r.merged, r.into, r.branch_deleted, r.left, swarm.session(s.id), swarm.exec({{ "test", "-e", wt }}).ok, main())
+
+-- A conflict leaves the repository and the agent as they were.
+local two, wt2 = start("two")
+commit(wt2, "a.txt", "theirs")
+commit(repo, "a.txt", "ours")
+print("conflict", select(2, swarm.agent.merge(two)), swarm.session(two.id) ~= nil)
+print("clean", swarm.exec({{ "git", "status", "--porcelain" }}, {{ cwd = repo }}).stdout == "", swarm.exec({{ "cat", "a.txt" }}, {{ cwd = repo }}).stdout)
+swarm.exec("echo loose > b.txt", {{ cwd = wt2 }})
+r = assert(swarm.agent.discard(two))
+print("discarded", r.branch_deleted, swarm.exec({{ "test", "-e", wt2 }}).ok, swarm.session(two.id))
+
+local three, wt3 = start("three", "{busy}")
+commit(wt3, "c.txt", "c")
+print("busy", (select(2, swarm.agent.merge(three))))
+"#,
+            repo = repo.display()
+        ),
+    );
+    assert_eq!(
+        env.run(&["do", &script]).ok().out(),
+        "none\tno changes\tnothing to merge\nloose\t1 file not committed\t1 file not committed\nchanges\t1\t2\t2\t0\t0\tmain\nother\ttrue\n\
+         merged\t1\tmain\ttrue\tnil\tnil\tfalse\ta.txt first \t2\nconflict\tconflicts in a.txt; nothing was merged\ttrue\nclean\ttrue\tours\n\n\
+         discarded\ttrue\tfalse\tnil\nbusy\tthree is still working\n"
+    );
+}
+
+#[test]
+fn the_board_reviews_merges_and_asks_first() {
+    let env = Env::new();
+    let repo = git_repo(&env, "repo");
+    let done = finished_agent(&env, "done");
+    let start = env.script(
+        "start.lua",
+        &format!(
+            r#"
+local s = swarm.agent.start{{ agent = "{done}", cwd = "{}", worktree = "fix" }}
+swarm.exec("echo hi > new.txt && git add . && git -c user.name=t -c user.email=t@t commit -qm new", {{ cwd = s.meta["agent.worktree"] }})
+assert(swarm.agent.wait{{ session = s.id, state = "done", timeout = 15 }})
+"#,
+            repo.display()
+        ),
+    );
+    env.run(&["do", &start]).ok();
+    let rt = runtime();
+    let app = env.client(&rt);
+    let mut msgs = rt.block_on(app.subscribe_app(true, false)).unwrap();
+    let mut board = env.spawn(&["board"], &[]);
+    // The next thing the board asks of the app that `fits`.
+    let mut next = |fits: &dyn Fn(&str, &Value) -> bool| {
+        rt.block_on(async {
+            loop {
+                let m = tokio::time::timeout(Duration::from_secs(15), msgs.recv()).await.unwrap().unwrap();
+                let args: Value = serde_json::from_str(&m.args).unwrap();
+                if fits(&m.name, &args) {
+                    return args;
+                }
+            }
+        })
+    };
+    let buttons = |a: &Value| a["items"][0]["buttons"].as_array().map(|b| b.iter().map(|b| b["id"].as_str().unwrap().to_string()).collect::<Vec<_>>().join(" ")).unwrap_or_default();
+    let shown = next(&|name, a| name == "panel.set" && buttons(a) == "review merge discard");
+    assert_eq!(shown["items"][0]["detail"], "done · 1 commit, 1 file +1 −0");
+    let item = shown["items"][0]["id"].clone();
+    let click = |button: &str| {
+        let args = serde_json::json!({ "panel": "agents", "item": item, "button": button }).to_string();
+        let msg = swarm_proto::AppMsg { kind: swarm_proto::AppMsgKind::Event, name: "panel".into(), session: None, app: None, args };
+        rt.block_on(app.send_app(msg)).unwrap();
+    };
+    click("review");
+    let review = next(&|name, _| name == "review.open");
+    assert_eq!((&review["base"], review["path"].as_str().unwrap().ends_with("repo-fix")), (&Value::from("main"), true));
+
+    // Both ask first, and can be called off.
+    click("discard");
+    let asked = next(&|name, a| name == "panel.set" && buttons(a) == "discard! cancel");
+    assert!(asked["items"][0]["detail"].as_str().unwrap().contains("for good"), "{asked}");
+    click("cancel");
+    next(&|name, a| name == "panel.set" && buttons(a) == "review merge discard");
+    assert!(!repo.join("new.txt").exists());
+    click("merge");
+    let asked = next(&|name, a| name == "panel.set" && buttons(a) == "merge! cancel");
+    assert!(asked["items"][0]["detail"].as_str().unwrap().starts_with("Merge 1 commit into main"), "{asked}");
+    click("merge!");
+    next(&|name, a| name == "panel.set" && a["items"][0]["detail"] == "merged into main");
+    assert!(repo.join("new.txt").exists());
+    let _ = board.kill();
+    let _ = board.wait();
+}
+
+#[test]
+fn an_agent_starts_from_the_command_line() {
+    let env = Env::new();
+    let repo = git_repo(&env, "repo");
+    let done = finished_agent(&env, "done");
+    let run = |args: &[&str]| {
+        let mut cmd = env.swarmctl(args);
+        cmd.current_dir(&repo);
+        Run(cmd.output().unwrap())
+    };
+    let dir = env.dir.path().display().to_string();
+    // Named after its task, and a second one on the same task gets a name of its own.
+    let r = run(&["agent", "-a", &done, "Please", "fix the login test, and make it fast!"]);
+    assert_eq!(r.ok().out(), format!("fix-login-test-make works in {dir}/repo-fix-login-test-make on swarm/fix-login-test-make\n"));
+    let r = run(&["--json", "agent", "-a", &done, "fix the login test, make it fast"]);
+    assert_eq!(r.ok().json()["branch"], "swarm/fix-login-test-make-2");
+    let r = run(&["agent", "-a", &done, "-n", "mine", "--here", "x"]);
+    assert_eq!(r.ok().out(), "started mine\n");
+    // A name that's taken is refused when it was asked for.
+    let r = run(&["agent", "-a", &done, "-n", "fix-login-test-make", "x"]);
+    assert!(r.err().starts_with("swarmctl: the branch swarm/fix-login-test-make exists already"), "{r:?}");
+    let r = run(&["agent", "-a", &done, "--cwd", "/usr", "x"]);
+    assert!(r.err().contains("/usr isn't in a git repository"), "{r:?}");
+}
+
+#[test]
+fn a_board_can_stay_out_of_sight_until_there_is_an_agent() {
+    let env = Env::new();
+    let done = finished_agent(&env, "done");
+    let rt = runtime();
+    let app = env.client(&rt);
+    let mut msgs = rt.block_on(app.subscribe_app(true, false)).unwrap();
+    let mut board = env.spawn(&["board", "--hide-empty"], &[]);
+    let mut next = |secs: f32| rt.block_on(async { tokio::time::timeout(Duration::from_secs_f32(secs), msgs.recv()).await.ok().map(|m| serde_json::from_str::<Value>(&m.unwrap().args).unwrap()) });
+    assert_eq!(next(2.0), None, "nothing to show");
+    env.run(&["do", "-e", &format!("swarm.agent.start{{ agent = '{done}', cwd = '/usr', name = 'a', open = false }}")]).ok();
+    assert_eq!(next(10.0).unwrap()["items"][0]["text"], "a");
+    env.run(&["do", "-e", "swarm.remove('a')"]).ok();
+    let gone = loop {
+        let a = next(10.0).unwrap();
+        if a.get("title").is_none_or(Value::is_null) {
+            break a;
+        }
+    };
+    assert_eq!(gone["name"], "agents");
+    let _ = board.kill();
+    let _ = board.wait();
+}
+
+#[test]
+fn an_action_in_a_file_that_isnt_trusted_says_so() {
+    let env = Env::new();
+    let file = env.dir.path().join("scripts/.swarm.lua");
+    std::fs::write(&file, "swarm.action{ name = 'hi', title = 'Hi', run = function() return 'hi' end }\n").unwrap();
+    let want = |why: &str| format!("no action named \"hi\": {} is {why}; read it, then run swarmctl project trust", file.display());
+    assert!(env.run(&["do", "hi"]).err().contains(&want("not trusted")), "{:?}", env.run(&["do", "hi"]));
+    env.run(&["project", "trust"]).ok();
+    assert_eq!(env.run(&["do", "hi"]).ok().json(), "hi");
+    std::fs::write(&file, "swarm.action{ name = 'hi', title = 'Hi', run = function() return 'ho' end }\n").unwrap();
+    assert!(env.run(&["do", "hi"]).err().contains(&want("changed since you trusted it")));
+}
+
+/// A daemon from long ago: it greets, answers what it knows, and is silent about the rest.
+#[test]
+fn a_daemon_that_is_too_old_is_an_error_not_a_wait() {
+    use swarm_proto::{ServerMsg, frame::{read_frame, write_frame}};
+    let dir = tempfile::Builder::new().prefix("swo").tempdir_in("/tmp").unwrap();
+    std::fs::create_dir_all(dir.path().join("run")).unwrap();
+    std::fs::set_permissions(dir.path().join("run"), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let rt = runtime();
+    let sock = dir.path().join("run/swarmd.sock");
+    let listener = { let _guard = rt.enter(); tokio::net::UnixListener::bind(&sock).unwrap() };
+    rt.spawn(async move {
+        loop {
+            let (s, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let (mut rd, mut wr) = s.into_split();
+                let _ = read_frame::<_, swarm_proto::ClientMsg>(&mut rd).await;
+                let hello = ServerMsg::Welcome { proto: swarm_proto::PROTOCOL_VERSION, daemon_version: "0.1.0".into(), hostname: "old".into(), os: "linux-x86_64".into() };
+                let _ = write_frame(&mut wr, &hello).await;
+                while let Ok(Some(_)) = read_frame::<_, swarm_proto::ClientMsg>(&mut rd).await {}
+            });
+        }
+    });
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_swarmctl"));
+    cmd.args(["events"]).stdin(Stdio::null());
+    Env::vars(&mut cmd, dir.path());
+    let began = std::time::Instant::now();
+    let r = Run(cmd.output().unwrap());
+    assert!(r.err().contains("swarmd 0.1.0 on old doesn't answer"), "{r:?}");
+    assert!(began.elapsed() < Duration::from_secs(20), "{:?}", began.elapsed());
+}
+
+/// Reports how to bring itself back as the specification's wrapper does, then waits for a line.
+const REPORTING_PROGRAM: &str = r#"#!/bin/sh
+args=$(for a in "$0" "$@"; do printf '%s' "$a" | base64 | tr -d '\n'; echo; done | paste -sd, -)
+tell() {
+  body=$(printf 'pid=%s:time=%s:argv=%s' "$$" "$(date +%s)" "$args")
+  mac=$(printf '%s:%s' "$body" "$OSC7577_TOKEN" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64)
+  printf '\033]7577;%s:mac=%s\033\\' "$body" "$mac" > /dev/tty
+}
+tell
+echo "up in $(pwd -P) with $# arguments:"; for a in "$@"; do echo "<$a>"; done
+while read line; do case $line in again) args="$args,bW9yZQ"; tell; echo told;; quit) exit;; esac; done
+"#;
+
+#[test]
+fn a_program_comes_back_after_a_reboot_as_it_said() {
+    let mut env = Env::new();
+    let root = env.dir.path().to_path_buf();
+    let keeper = root.join("keeper");
+    std::fs::write(&keeper, REPORTING_PROGRAM).unwrap();
+    std::fs::set_permissions(&keeper, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::create_dir_all(root.join("work")).unwrap();
+    env.run(&["daemon", "restore", "on"]).ok();
+    let lua = |env: &Env, code: &str| serde_json::from_str::<Value>(&env.run(&["do", "--all", "-e", code]).ok().out()).unwrap_or(Value::Null);
+    lua(&env, &format!("swarm.new{{ name = 'p', cwd = '{}/work', command = {{ '/bin/sh' }}, open = false }}", root.display()));
+    let start = format!("swarm.send{{ session = 'p', text = [['{}' 'two words' '$(touch pwned)' '; touch pwned']], enter = true }}", keeper.display());
+    lua(&env, &format!("{start} assert(swarm.wait_for{{ session = 'p', text = '; touch pwned>', timeout = 10 }})"));
+    let resume = |env: &Env| -> Vec<String> {
+        let found = "for _ = 1, 50 do local r = swarm.session('p').meta.resume if r then return swarm.json.decode(r) end swarm.sleep(.1) end return {}";
+        lua(env, found)["argv"].as_array().map(|a| a.iter().map(|v| v.as_str().unwrap().to_string()).collect()).unwrap_or_default()
+    };
+    let argv = [keeper.to_str().unwrap(), "two words", "$(touch pwned)", "; touch pwned"];
+    assert_eq!(resume(&env), argv);
+    assert!(env.run(&["on-reboot", "-s", "p"]).ok().out().contains("'$(touch pwned)'"));
+    // What is only shown in the session has no say in it.
+    lua(&env, "swarm.new{ name = 'q', command = { '/bin/sh' }, open = false } swarm.send{ session = 'q', text = [[printf '\\033]7577;pid=%s:time=%s:argv=dG9wCg:mac=%064d\\033\\\\' $$ $(date +%s) 0]], enter = true } swarm.sleep(1) assert(not swarm.session('q').meta.resume)");
+
+    // Its token still counts after the shim was replaced in place.
+    assert!(env.run(&["daemon", "upgrade-shims", "--force"]).ok().out().contains('p'));
+    lua(&env, "swarm.send{ session = 'p', text = 'again', enter = true } assert(swarm.wait_for{ session = 'p', text = 'told', timeout = 10 }) swarm.sleep(.5)");
+    assert_eq!(resume(&env).last().map(String::as_str), Some("more"));
+    std::thread::sleep(Duration::from_secs(3)); // The snapshot is written a moment later.
+
+    // "Reboot".
+    let _ = env.daemon.kill();
+    let _ = env.daemon.wait();
+    let _ = Command::new("pkill").args(["-9", "-f", &format!("runtime-dir {}", root.join("run").display())]).status();
+    std::thread::sleep(Duration::from_millis(500));
+    let mut daemon = Command::new(sibling("swarmd"));
+    daemon.arg("run").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    Env::vars(&mut daemon, &root);
+    env.daemon = daemon.spawn().unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    let screen = lua(&env, "assert(swarm.wait_for{ session = 'p', text = '<more>', timeout = 15 }) return swarm.capture('p').text");
+    let screen = screen.as_str().unwrap();
+    let real = std::fs::canonicalize(root.join("work")).unwrap();
+    let want = format!("up in {} with 4 arguments:\n<two words>\n<$(touch pwned)>\n<; touch pwned>\n<more>", real.display());
+    assert!(screen.contains(&want), "{screen}");
+    assert!(screen.contains("resuming: ") && !root.join("work/pwned").exists(), "{screen}");
+    assert_eq!(resume(&env).len(), 5, "it says how again");
+    assert_eq!(lua(&env, "return swarm.session('p').meta['resume.run'] == nil"), true);
+
+    // Quitting it leaves nothing to bring back.
+    let gone = "swarm.send{ session = 'p', text = 'quit', enter = true } for _ = 1, 80 do if not swarm.session('p').meta.resume then return true end swarm.sleep(.1) end";
+    assert_eq!(lua(&env, gone), true);
+}

@@ -146,6 +146,10 @@ pub fn recreate_opts(s: &SessionInfo) -> CreateOpts {
         ui.remove(key);
     }
     ui.insert("restored_from".into(), s.id.clone());
+    // What the program said brings it back, for `swarmctl resume-program` in the new session.
+    if let Some(record) = ui.remove(swarm_proto::META_RESUME).filter(|r| swarm_proto::ResumeRecord::decode(r).is_some()) {
+        ui.insert(swarm_proto::META_RESUME_RUN.into(), record);
+    }
     CreateOpts {
         command: if is_shell { s.command.clone() } else { Vec::new() },
         cwd: s.cwd.clone(),
@@ -154,6 +158,23 @@ pub fn recreate_opts(s: &SessionInfo) -> CreateOpts {
         name: s.name.clone(),
         ui,
     }
+}
+
+/// Set with [`swarm_proto::META_RESTART`] by a coding agent's hooks, rather than by the user.
+const META_RESTART_BY: &str = "restart.by";
+
+/// What to type into recreated session `s`: the command the user set to run again, else the one
+/// that resumes the program the way it reported itself, else the one a coding agent's hook set.
+/// The reported one isn't typed (its arguments must not reach a shell as text): the line is
+/// always the same, and `swarmctl` runs what is in the session's metadata.
+pub fn restart_line(s: &SessionInfo) -> Option<String> {
+    let set_by_user = s.ui.contains_key(swarm_proto::META_RESTART) && !s.ui.contains_key(META_RESTART_BY);
+    if !set_by_user && s.ui.contains_key(swarm_proto::META_RESUME_RUN) {
+        let beside = std::env::current_exe().ok().map(|p| p.with_file_name("swarmctl")).filter(|p| p.exists());
+        let swarmctl = beside.map_or("swarmctl".to_string(), |p| format!("'{}'", p.display().to_string().replace('\'', "'\\''")));
+        return Some(format!("{swarmctl} resume-program"));
+    }
+    restart_command(s)
 }
 
 /// The command to run again in recreated session `s`, if it has a valid one.
@@ -200,7 +221,7 @@ pub async fn start(registry: &Arc<Registry>, running: &[String]) {
             match registry.create(recreate_opts(&s)).await {
                 Ok(new) => {
                     tracing::info!(old = %s.id, new = %new.id, "restored session after restart");
-                    if let Some(cmd) = restart_command(&new) {
+                    if let Some(cmd) = restart_line(&new) {
                         tokio::spawn(run_again(registry.clone(), new.id.clone(), cmd));
                     }
                 }

@@ -18,6 +18,7 @@ mod cron;
 mod export;
 mod layout;
 mod mcp;
+mod program;
 mod resume;
 #[cfg(feature = "lua")]
 mod lua;
@@ -381,6 +382,28 @@ enum Cmd {
         #[command(subcommand)]
         cmd: tools::WorkspaceCmd,
     },
+    /// Start a coding agent on a task, in a git worktree of its own.
+    #[cfg(feature = "lua")]
+    Agent {
+        /// What it should do.
+        #[arg(required = true)]
+        task: Vec<String>,
+        /// A name for its tab, worktree and branch (made from the task by default).
+        #[arg(short, long)]
+        name: Option<String>,
+        /// claude (the default), codex, or another agent's command.
+        #[arg(short, long)]
+        agent: Option<String>,
+        /// The repository, or folder, to work in (the current one by default).
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Work in the folder itself instead of a worktree.
+        #[arg(long)]
+        here: bool,
+        /// Show its tab right away.
+        #[arg(long)]
+        focus: bool,
+    },
     /// Show the coding agents in a panel in the app, with buttons to approve and stop them,
     /// until Ctrl-C.
     #[cfg(feature = "lua")]
@@ -388,6 +411,9 @@ enum Cmd {
         /// End when the program that started it does (the app's View → Agent Board).
         #[arg(long, hide = true)]
         with_parent: bool,
+        /// No panel while there are no agents.
+        #[arg(long)]
+        hide_empty: bool,
     },
     /// A Lua prompt connected to your sessions, for trying things out.
     #[cfg(feature = "lua")]
@@ -404,6 +430,10 @@ enum Cmd {
         /// The event as JSON (Codex passes it here; Claude Code on standard input).
         event: Option<String>,
     },
+    /// Typed into a session that came back after a reboot: runs the program that was in it, as
+    /// the program said to.
+    #[command(hide = true)]
+    ResumeProgram,
     /// Run by `swarm.agent.start`: prepares a worktree in the agent's session, shown as the
     /// agent's state.
     #[command(hide = true)]
@@ -596,6 +626,11 @@ fn main() {
         agents::run_hook(agent, event.as_deref());
         return;
     }
+    if let Some(Cmd::ResumeProgram) = &cli.cmd {
+        let Err(e) = program::resume() else { return };
+        eprintln!("swarmctl: {e:#}");
+        std::process::exit(1);
+    }
     if let Some(Cmd::AgentSetup { agent, command }) = &cli.cmd {
         std::process::exit(agents::run_setup(agent, command));
     }
@@ -727,14 +762,35 @@ async fn run(cli: Cli) -> Result<i32> {
         Cmd::Test { failed, format, command } => return tools::test_cmd(*failed, format.as_deref(), command, cli.json).await,
         Cmd::Secrets { cmd } => return tools::secrets_cmd(cmd, cli.json).await,
         Cmd::Ask { session, lines, model, question } => return tools::ask_cmd(&cli.host, session.clone(), *lines, model.clone(), question).await,
-        Cmd::Board { with_parent } => {
+        Cmd::Agent { task, name, agent, cwd, here, focus } => {
+            // Where it was run, which the session's own folder needn't be.
+            let cwd = cwd.clone().or_else(|| std::env::current_dir().ok().map(|d| d.display().to_string()));
+            let o = serde_json::json!({
+                "task": task.join(" "), "name": name, "agent": agent, "cwd": cwd, "here": here, "focus": focus, "json": cli.json,
+            });
+            let req = DoRequest {
+                script: None,
+                args: vec![o.to_string()],
+                eval: Some(tools::AGENT_SCRIPT.into()),
+                json_args: None,
+                origin: "api".into(),
+                keybinding: None,
+                session: None,
+                all: true,
+                run_for: None,
+                fail_fast: false,
+                json: cli.json,
+            };
+            return do_cmd(&cli.host, req).await;
+        }
+        Cmd::Board { with_parent, hide_empty } => {
             if *with_parent {
                 tools::end_with_parent();
             }
             let req = DoRequest {
                 script: None,
                 args: Vec::new(),
-                eval: Some("swarm.agent.board()".into()),
+                eval: Some(format!("swarm.agent.board{{ hide_empty = {hide_empty} }}")),
                 json_args: None,
                 origin: "api".into(),
                 keybinding: None,
@@ -899,12 +955,19 @@ async fn run(cli: Cli) -> Result<i32> {
             };
             let info = match value {
                 Some(v) => {
-                    let ui = BTreeMap::from([(swarm_proto::META_RESTART.to_string(), v)]);
+                    let mut ui = BTreeMap::from([(swarm_proto::META_RESTART.to_string(), v.clone()), (agents::META_RESTART_BY.to_string(), String::new())]);
+                    if v.is_empty() {
+                        ui.insert(swarm_proto::META_RESUME.to_string(), String::new());
+                    }
                     client.set_meta(&s.id, MetaUpdate { name: None, ui }).await?
                 }
                 None => s,
             };
-            match info.ui.get(swarm_proto::META_RESTART) {
+            // As the daemon chooses: the user's command, the program's own, then a hook's.
+            let set = info.ui.get(swarm_proto::META_RESTART);
+            let by_user = set.filter(|_| !info.ui.contains_key(agents::META_RESTART_BY)).cloned();
+            let own = info.ui.get(swarm_proto::META_RESUME).and_then(|r| swarm_proto::ResumeRecord::decode(r)).map(|r| r.shown());
+            match by_user.or(own).or(set.cloned()) {
                 Some(cmd) => println!("after a reboot, {} runs: {cmd}", info.display_name()),
                 None => println!("after a reboot, {} comes back as a shell", info.display_name()),
             }
@@ -1177,9 +1240,9 @@ async fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         // Handled before connecting.
-        Cmd::Agents { .. } | Cmd::AgentHook { .. } | Cmd::AgentSetup { .. } | Cmd::Up { .. } | Cmd::Do { .. } | Cmd::Config { .. } | Cmd::Actions | Cmd::Service { .. } | Cmd::Project { .. } | Cmd::Guard { .. } | Cmd::Pkg { .. } | Cmd::Mcp => Ok(0),
+        Cmd::Agents { .. } | Cmd::AgentHook { .. } | Cmd::AgentSetup { .. } | Cmd::ResumeProgram | Cmd::Up { .. } | Cmd::Do { .. } | Cmd::Config { .. } | Cmd::Actions | Cmd::Service { .. } | Cmd::Project { .. } | Cmd::Guard { .. } | Cmd::Pkg { .. } | Cmd::Mcp => Ok(0),
         #[cfg(feature = "lua")]
-        Cmd::Test { .. } | Cmd::Secrets { .. } | Cmd::Ask { .. } | Cmd::Workspace { .. } | Cmd::Board { .. } | Cmd::Repl { .. } => Ok(0),
+        Cmd::Test { .. } | Cmd::Secrets { .. } | Cmd::Ask { .. } | Cmd::Workspace { .. } | Cmd::Agent { .. } | Cmd::Board { .. } | Cmd::Repl { .. } => Ok(0),
         Cmd::Daemon { cmd } => match cmd {
             DaemonCmd::Status | DaemonCmd::Start => {
                 client.ping().await?;
@@ -2519,7 +2582,13 @@ async fn do_cmd(host: &Option<String>, req: DoRequest) -> Result<i32> {
             let name = req.script.unwrap_or_default();
             report_config_errors(&cfg);
             let Some(action) = cfg.actions.get(&name) else {
-                return Err(Exit(2, format!("no action named {name:?} in {} (see swarmctl actions)", cfg.path)).into());
+                // It may well be in the project's file, which only loads once it's trusted.
+                let untrusted = std::env::current_dir().ok().and_then(|d| lua::project::untrusted(&d));
+                let hint = match untrusted {
+                    Some((file, why)) => format!("no action named {name:?}: {file} is {why}; read it, then run swarmctl project trust"),
+                    None => format!("no action named {name:?} in {} (see swarmctl actions)", cfg.path),
+                };
+                return Err(Exit(2, hint).into());
             };
             let mut args = lua::config::parse_cli_words(action, &req.args).map_err(|e| Exit(2, e))?;
             if let (Some(serde_json::Value::Object(extra)), Some(obj)) = (extra, args.as_object_mut()) {

@@ -136,7 +136,8 @@ active. `swarm.unbind("resize/left")` blocks the key in the mode, and
 | `pane.resize` | move this pane's divider in a `direction` |
 | `pane.zoom` | fill the tab with this pane, and back |
 | `pane.close`, `pane.rename`, `pane.find`, `pane.clear` | close, rename, search or clear this pane |
-| `pane.send_key` | press `key` (`ctrl+c`, `enter`, `alt+b`…) in this pane |
+| `pane.hints` | label the links, paths and commits on screen, to open or copy one by typing its letters |
+| `pane.send_key` | press `key` (`ctrl+c`, `enter`, `alt+b`…) in this pane, at the prompt too |
 | `session.new`, `session.switch` (`session.open`) | a new session; the session picker |
 | `host.connect` | Connect to Host |
 | `window.new`, `window.close` | a new window; close this one |
@@ -222,7 +223,7 @@ warnings, so one file works with older and newer versions.
 | `keys.prefix` | `"off"`, `"ctrl-b"`, `"ctrl-a"`: tmux-style prefix keys |
 | `keys.defaults` | `false` drops every default shortcut of the app |
 | `resume.defaults` | `false` turns off the built-in resume rules |
-| `resume.trust.<agent>` | `false` never resumes that agent; `true` turns its rule back on |
+| `resume.trust.<agent>` | `false` never resumes that agent, or any other program by its name; `true` turns its rule back on |
 | `resume.trust.<agent>.dir` | a folder (or list): resume only there and below |
 | `notify.via` | `"desktop"`, `"ntfy"`, `"webhook"`, or a list: where `swarm.notify` goes by default |
 | `notify.ntfy.topic`, `notify.ntfy.server`, `notify.ntfy.token` | the ntfy topic, server (`https://ntfy.sh` by default) and access token |
@@ -264,7 +265,13 @@ a change to these settings applies from the agent's next conversation.
 ```lua
 swarm.set("resume.trust.claude.dir", "~/code")   -- only in projects under ~/code
 swarm.set("resume.trust.codex", false)           -- never Codex
+swarm.set("resume.trust.nvim", false)            -- another program, by its name
 ```
+
+Programs that speak the Program Resume Protocol (OSC 7577) say themselves how
+to bring them back, and need no rule: an editor can name the session file to
+open again, for instance. The command they give wins over the rules above, and
+one you set yourself wins over both. The same settings allow or refuse them.
 
 ## Scripts
 
@@ -595,6 +602,10 @@ themselves.
 |---|---|
 | `swarm.agent.start{ agent, cwd, prompt, args, name, worktree, branch, base, path, group, meta, env, open, quiet }` | start `claude` (default), `codex` or another agent's command in a new session (group `agents`). With `worktree` (a name, or `true`) it first makes a git worktree beside the repository, `<repo>-<name>` on branch `swarm/<name>` (or `path`, `branch`, from `base`). The command line is typed into the shell once, not run again after a reboot. With `quiet = true` the session notifies only when the agent needs you or fails, not when it finishes. Returns the session. |
 | `swarm.agent.finish(s[, opts])` | end the agent's session and take its worktree away (see [Worktrees](#worktrees)) |
+| `swarm.agent.changes(s)` | what it did in its worktree: the branch, its base, commits and uncommitted files |
+| `swarm.agent.merge(s[, opts])` | merge its branch into the one it started from and finish it (see [Worktrees](#worktrees)) |
+| `swarm.agent.discard(s[, opts])` | end it and delete its worktree and branch, whatever is in them |
+| `swarm.agent.name_for(task[, cwd])` | a short name for a task, such as `fix-login-test`; with a folder (or `true`, this one), one not taken in that repository |
 | `swarm.agent.state([s])` | `agent`, `state`, `kind`, `msg`, or nil when no agent is there |
 | `swarm.agent.list()` | every session with an agent, with `cwd`, `worktree`, `branch` |
 | `swarm.agent.send(s, text)` / `{ session, text }` | type a message to the agent and press enter |
@@ -639,6 +650,17 @@ runs `teardown` and removes the worktree. It refuses while there are
 uncommitted changes, unless `force = true`, which throws them away. The branch
 goes only if its commits are merged; otherwise it stays. It returns
 `worktree`, `branch` and `branch_deleted`, or nil and why.
+
+`swarm.agent.merge(s)` first merges the branch into the one it started from, in
+the repository's own checkout, and never pushes. It refuses while the agent is
+working, has uncommitted files, or the checkout is on another branch, and undoes a merge that
+conflicts. `swarm.agent.discard(s)` throws the work away: worktree, branch
+and commits that were never merged. It doesn't ask, so ask first.
+
+From a shell, `swarmctl agent fix the login test` starts Claude Code on a task
+in a worktree and tab named after it (`--agent codex` for another agent,
+`--here` to work in the folder itself). **File → New Agent…** (⌃⌘A) does the
+same in the app.
 
 ### Other agents
 
@@ -908,9 +930,11 @@ click shows it) and up to four `buttons`: labels, or `{ id, label }`.
 for a key.
 
 `swarm.agent.board()` is a panel of the coding agents on this machine, with
-Approve and Stop buttons. **View → Agent Board** shows it without a script, and
-keeps it on until you turn it off; `swarmctl board` shows it until Ctrl-C. A
-script can also draw it, with a title of its own, say:
+buttons to approve and stop them, and to review, merge or discard what one did
+in its worktree. **View → Agent Board** shows it without a script, with one for
+each connected host that has agents, and keeps it on until you turn it off;
+`swarmctl board` shows it until Ctrl-C (`--hide-empty`: no panel while there are
+no agents). A script can also draw it, with a title of its own, say:
 
 ```lua
 -- ~/.config/swarm/scripts/board.lua; in init.lua:
@@ -965,7 +989,8 @@ swarm.action{ name = "test", title = "Run the tests",
 swarm.action{ name = "dev", title = "Start the dev layout", run = function() swarm.up("app-dev") end }
 ```
 
-It only loads once you trust it, since it runs code on your machine:
+It only loads once you trust it, since it runs code on your machine. Running
+one of its actions before that says so:
 
 ```
 swarmctl project status            # which file applies here, and whether it's trusted (--json)

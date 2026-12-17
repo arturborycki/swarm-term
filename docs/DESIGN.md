@@ -104,7 +104,7 @@ Sessions keep running and tabs reconnect. Checked: with the app updated, both th
 When `swarmd` starts, it asks each running session's shim which build it runs (`ShimRequest::Version`), and moves every shim from another build to its own `swarm-shim`, one at a time, without restarting the session. `swarmctl daemon upgrade-shims [--force]` does the same on demand and prints what happened to each session.
 
 **How.** The shim replaces its own program with the new one (`exec`), rather than passing the PTY to a separate process over a socket (`SCM_RIGHTS`, the original idea). With `exec` the process stays the same, so the shell is still its child and its exit code still comes through `waitpid`, which a new process couldn't do. The steps:
-- `swarmd` sends `ShimRequest::Upgrade { exe }`. The shim first runs `exe --accepts-handoff <version>`. It goes ahead only if the new program reads the handoff format it writes (`HANDOFF_VERSION`, now 2; programs read 1 and 2), and it doesn't for a session that has exited.
+- `swarmd` sends `ShimRequest::Upgrade { exe }`. The shim first runs `exe --accepts-handoff <version>`. It goes ahead only if the new program reads the handoff format it writes (`HANDOFF_VERSION`, now 3; programs read 1 to 3), and it doesn't for a session that has exited.
 - The shim stops its output reader between reads, so output it hasn't read stays in the PTY for the new program, and none is read and then lost. It waits until typed input already accepted has been written. It then holds the session's lock, so nothing changes from there on.
 - It writes its state to a file in the private runtime folder, then unlinks the file and keeps only the open descriptor. The state is the scrollback with its boundaries and command times, the saved `InitShell`/`Bootstrapped` hooks and block headers, and the screen as escape sequences. It clears close-on-exec on the PTY, the listening socket and that file, and `exec`s the new program with their numbers.
 - The new program keeps those descriptors, reads the state and serves on the same, still-listening socket. Connections made during the switch wait in the socket's queue. It rebuilds the screen from the saved sequences, and the output scanner by feeding it the output since the last prompt again, discarding what that finds.
@@ -125,6 +125,16 @@ Shims from before this change don't answer `Version`, so they're left alone (log
   - Sessions from before this change were skipped and kept running.
 
 **Protocol positions.** The wire format (postcard) writes an enum variant as its position, so a new request must go last: a daemon that put `SetSpill` before `Upgrade` was read by an older shim as `Upgrade` with an empty path, which that shim refused. `swarm-proto`'s `variants_keep_their_positions` test pins them now, and a shim refuses an upgrade to anything but an absolute path.
+
+### Programs that come back after a reboot (built 2026-12-16)
+
+With restore on, a session is recreated after a reboot as a fresh shell. What was running in it comes back too, chosen in this order: the command the user set (Run Again After Reboot), the one the program reported itself with the Program Resume Protocol (OSC 7577), then the one a coding agent's hook set.
+
+**Reports.** The shim gives each session's programs a random token (`OSC7577_TOKEN`), and a report ends with a SHA-256 over its text and the token. Text that is merely shown, such as a file, a log or a remote host's output, can't carry a valid one. The shim also checks the time (within 60 s, never before the last one for that process), and that the process belongs to the same user and descends from the session's shell. A valid report replaces that process's record, or removes it if the rest of the report is wrong. A record goes 3 s after its process ends. If several programs reported, the one that started the others counts.
+
+**Where it's kept.** In the session's metadata (`resume`), as a JSON argument list and folder, which the daemon's snapshot keeps. Another user watching a shared session doesn't get metadata. The token is in the shim and its programs only, and goes along in an in-place update (handoff format 3); it's in no snapshot or listing.
+
+**Running it.** The arguments never become shell text. The daemon types one fixed line into the new session's shell, `swarmctl resume-program`. That takes the command from the metadata, removing it first so that a failure isn't repeated after the next reboot, checks `resume.trust` from init.lua, shows what it runs and `exec`s it. Running under the shell gives the program the user's environment and makes it an ordinary job. A shim running as root gives no token, so root's sessions never do this.
 
 ### Scrollback beyond 16 MB (built 2026-11-02)
 

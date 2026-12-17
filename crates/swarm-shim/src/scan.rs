@@ -18,6 +18,8 @@ pub struct ScanEvents {
     pub hooks: Vec<WarpHook>,
     /// Program status reports, notifications, bells, prompts, in order.
     pub status: Vec<StatusSignal>,
+    /// Bodies of `OSC 7577` (see `resume.rs`).
+    pub resume: Vec<Vec<u8>>,
 }
 
 /// A Warp shell hook: its name (`InitShell`, `Bootstrapped`, `Precmd`, …) and
@@ -147,6 +149,10 @@ impl Perform for Collector {
                 } else {
                     StatusSignal::Report(params[1].to_vec())
                 });
+            }
+            // Program Resume Protocol. A body the parser cut off can't be verified.
+            b"7577" if params.len() == 2 && params[1].len() < OSC_BUF - 16 => {
+                self.events.resume.push(params[1].to_vec());
             }
             // ConEmu progress: OSC 9 ; 4 ; state ; progress.
             b"9" if params.get(1) == Some(&&b"4"[..]) => {

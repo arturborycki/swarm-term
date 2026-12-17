@@ -285,6 +285,19 @@ pub async fn ask_cmd(host: &Option<String>, session: Option<String>, lines: Opti
     Ok(0)
 }
 
+/// The Lua behind `swarmctl agent`: its options are the first argument, as JSON.
+pub const AGENT_SCRIPT: &str = r#"
+local o = swarm.json.decode(swarm.args[1])
+if swarm.host then error("swarmctl agent starts agents on this machine", 0) end
+local name = o.name or swarm.agent.name_for(o.task, not o.here and o.cwd or nil)
+local ok, s = pcall(swarm.agent.start, { agent = o.agent, cwd = o.cwd, name = name, worktree = not o.here and name or nil, prompt = o.task })
+if not ok then error((tostring(s):gsub("^.-swarm%.agent%.start: ", "")), 0) end
+if o.focus then swarm.focus(s.id) end
+local m = s.meta
+if o.json then return { session = s.id, name = s.name, worktree = m["agent.worktree"], branch = m["agent.branch"] } end
+print(m["agent.worktree"] and s.name .. " works in " .. m["agent.worktree"] .. " on " .. m["agent.branch"] or "started " .. s.name)
+"#;
+
 /// Ends this process as Ctrl-C does once the one that started it is gone, however it went.
 pub fn end_with_parent() {
     let parent = unsafe { libc::getppid() };

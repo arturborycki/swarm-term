@@ -24,12 +24,12 @@ use crate::spill::{Spill, SpillHandoff};
 
 /// Version of `HandoffState` this program writes. A program takes over a
 /// session only from a shim that writes a version it reads (`accepts`).
-pub const HANDOFF_VERSION: u32 = 2;
+pub const HANDOFF_VERSION: u32 = 3;
 
-/// Whether this program can read handoff format `version`: this one, and 1
-/// (the same state without the spill).
+/// Whether this program can read handoff format `version`: this one, 2 (the same state without
+/// program resume) and 1 (nor the spill).
 pub fn accepts(version: u32) -> bool {
-    matches!(version, 1 | 2)
+    matches!(version, 1..=HANDOFF_VERSION)
 }
 
 /// How far back output is fed again to rebuild the scanner's parser state.
@@ -48,6 +48,8 @@ struct HandoffState {
     next_client: u64,
     /// Spill-to-disk, with its key, if it's on (format 2).
     spill: Option<SpillHandoff>,
+    /// The token the session's programs have, and what they reported with it (format 3).
+    resume: Option<crate::resume::Resume>,
 }
 
 /// Format 1: format 2 without `spill`.
@@ -167,6 +169,7 @@ fn export(inner: &mut Inner) -> HandoffState {
         screen: ScreenState { rows, cols, alternate, contents },
         next_client: inner.next_client,
         spill: inner.spill.as_ref().map(|s| s.export()),
+        resume: inner.resume.clone(),
     }
 }
 
@@ -315,10 +318,17 @@ fn read_state(fd: RawFd) -> Result<HandoffState> {
                 screen: v1.screen,
                 next_client: v1.next_client,
                 spill: None,
+                resume: None,
             })
         }
+        // Format 2 is this one without its last field: one more byte says there is none.
+        2 => {
+            let mut bytes = bytes;
+            bytes.push(0);
+            postcard::from_bytes(&bytes).context("decode")
+        }
         HANDOFF_VERSION => postcard::from_bytes(&bytes).context("decode"),
-        other => bail!("handoff format {other} (this program reads 1 and {HANDOFF_VERSION})"),
+        other => bail!("handoff format {other} (this program reads up to {HANDOFF_VERSION})"),
     }
 }
 
@@ -345,6 +355,7 @@ fn import(state: HandoffState, scrollback: usize) -> Inner {
     inner.pending_precmd = state.pending_precmd;
     inner.headers = state.headers.into();
     inner.next_client = state.next_client;
+    inner.resume = state.resume;
     inner.info.clients.clear();
     inner.spill = state.spill.and_then(|h| match Spill::import(h) {
         Ok(s) => Some(s),

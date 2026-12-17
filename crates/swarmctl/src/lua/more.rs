@@ -542,7 +542,7 @@ swarm.secrets = raw.declare_secrets
 swarm.secrets_env = wrap("swarm.secrets_env", function(dir)
   local here = swarm.session()
   local env = {}
-  for name, ref in pairs(raw.secrets_for(dir or (here and here.cwd) or os.getenv("PWD") or "/")) do
+  for name, ref in pairs(raw.secrets_for(dir or (here and here.cwd) or raw.cwd() or "/")) do
     local v, why = raw.secret(ref)
     if not v then return nil, name .. ": " .. why end
     env[name] = v
@@ -756,7 +756,37 @@ swarm.agent.board = wrap("swarm.agent.board", function(o)
   local colors = { waiting = "yellow", working = "blue", done = "green", error = "red" }
   local words = { waiting = "needs you", working = "working", done = "done", error = "failed", idle = "idle" }
   local by_id, last = {}, nil
-  local function show()
+  local asking, notes, gone = {}, {}, {}
+  local program = {} -- what runs in a session while its agent works: the agent
+  local show
+  -- Buttons and details for an agent that stopped and has a worktree: what to do with its work.
+  local function work(a)
+    if not a.worktree or swarm.host or a.state == "working" or a.state == "waiting" then return nil end
+    local c = swarm.agent.changes(a.session_id)
+    if not c then return nil end
+    local ask = asking[a.session_id]
+    if ask == "merge" then
+      return "Merge " .. c.commits .. (c.commits == 1 and " commit" or " commits") .. " into " .. c.base .. ", then end the session and remove its worktree?",
+        { { id = "merge!", label = "Merge" }, { id = "cancel", label = "Cancel" } }
+    elseif ask == "discard" then
+      return "End the session and delete its worktree and branch for good? " .. (c.summary == "no changes" and "It changed nothing." or "Lost: " .. c.summary .. "."),
+        { { id = "discard!", label = "Discard" }, { id = "cancel", label = "Cancel" } }
+    end
+    if c.summary == "no changes" then
+      return c.summary, a.state ~= "idle" and { { id = "discard", label = "Discard…" } } or {}
+    end
+    local buttons = { { id = "review", label = "Review" } }
+    if #c.uncommitted > 0 then
+      -- Typed to the agent, so only while it's there to read it.
+      local s = swarm.session(a.session_id)
+      if a.state ~= "error" and s and s.foreground and s.foreground == program[a.session_id] then buttons[2] = { id = "commit", label = "Ask to Commit" } end
+    else
+      buttons[2] = { id = "merge", label = "Merge…" }
+    end
+    buttons[#buttons + 1] = { id = "discard", label = "Discard…" }
+    return c.summary, buttons, c
+  end
+  show = function()
     local items = {}
     by_id = {}
     for _, a in ipairs(swarm.agent.list()) do
@@ -765,10 +795,32 @@ swarm.agent.board = wrap("swarm.agent.board", function(o)
       -- Approve only where it's known which keys approve.
       if a.state == "waiting" and a.kind == "permission" and raw.agent_keys(a.agent) then buttons = { { id = "approve", label = "Approve" }, { id = "stop", label = "Stop" } }
       elseif a.state == "working" or a.state == "waiting" then buttons = { { id = "stop", label = "Stop" } } end
-      items[#items + 1] = { id = a.session_id, text = a.name, detail = (words[a.state] or a.state) .. (a.msg and (": " .. a.msg) or ""),
-                            color = colors[a.state], session = a.session_id, buttons = buttons }
+      if a.state == "working" or a.state == "done" then
+        local s = swarm.session(a.session_id)
+        program[a.session_id] = s and s.foreground
+      end
+      local detail = (words[a.state] or a.state) .. (a.msg and (": " .. a.msg) or "")
+      local did, offers = work(a)
+      -- Its result was seen, so it's idle: what it did is still there to take.
+      if did and a.state == "idle" and did ~= "no changes" then detail = "finished" end
+      if did then
+        buttons = offers
+        detail = asking[a.session_id] and did or detail .. " · " .. did
+      else
+        asking[a.session_id] = nil
+      end
+      if notes[a.session_id] then detail = notes[a.session_id] .. " · " .. detail end
+      items[#items + 1] = { id = a.session_id, text = a.name, detail = detail, color = colors[a.state], session = a.session_id, buttons = buttons }
     end
-    if #items == 0 then items = { { text = "No agents running" } } end
+    for _, g in ipairs(gone) do items[#items + 1] = { id = g.id, text = g.name, detail = g.what, color = "green" } end
+    if #items == 0 then
+      if o.hide_empty then
+        if last then swarm.panel(name, false) end
+        last = nil
+        return
+      end
+      items = { { text = "No agents running" } }
+    end
     local now = swarm.json.encode(items)
     if now == last then return end
     last = now
@@ -784,10 +836,38 @@ swarm.agent.board = wrap("swarm.agent.board", function(o)
       elseif ev.button == "stop" then
         local _, stop = raw.agent_keys(a.agent)
         swarm.send_key{ session = a.session_id, keys = stop }
+      elseif ev.button then
+        notes[a.session_id] = nil
+        asking[a.session_id] = nil
+        if ev.button == "merge" or ev.button == "discard" then
+          asking[a.session_id] = ev.button
+        elseif ev.button == "review" then
+          local c = swarm.agent.changes(a.session_id)
+          if c then swarm.app.perform("review.open", { session = a.session_id, path = c.worktree, base = c.base }) end
+        elseif ev.button == "commit" then
+          swarm.agent.send(a.session_id, "Commit your changes.")
+        elseif ev.button == "merge!" or ev.button == "discard!" then
+          local merge = ev.button == "merge!"
+          local done, why = (merge and swarm.agent.merge or swarm.agent.discard)(a.session_id)
+          if done then
+            local said = merge and ("merged into " .. done.into .. (done.left and "; " .. done.left or "")) or "discarded"
+            local entry = { id = "gone-" .. a.session_id, name = a.name, what = said }
+            table.insert(gone, entry)
+            swarm.after(done.left and 60 or 8, function()
+              for i, g in ipairs(gone) do if g == entry then table.remove(gone, i) break end end
+              show()
+            end)
+          else
+            notes[a.session_id] = (merge and "Not merged: " or "Not discarded: ") .. why
+          end
+        end
+        show()
       end
     end }
   end
   show()
   for _, k in ipairs({ "agent", "created", "removed", "exited", "renamed" }) do swarm.on(k, show) end
+  -- What an agent changed, or the user in its worktree, makes no event.
+  swarm.every(10, show)
 end)
 "#;

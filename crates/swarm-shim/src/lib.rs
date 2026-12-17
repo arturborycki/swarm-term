@@ -4,6 +4,7 @@
 mod buffer;
 mod find;
 pub mod handoff;
+mod resume;
 mod scan;
 mod screen;
 mod server;

@@ -1,10 +1,12 @@
 # Swarm
 
-A macOS terminal with persistent sessions. Every tab is a session owned by a
+The macOS terminal for coding agents. Start Claude Code, Codex or another agent
+on a task, each in its own git worktree, see on one board which of them needs
+you, and review and merge what they did. Every tab is a session owned by a
 small background daemon, `swarmd`, on your Mac or on a Linux or macOS server
 over SSH. Close the window, quit the app, lose Wi-Fi or update Swarm: your
-shells, builds and servers keep running, and the tabs reattach with their
-output.
+agents, shells, builds and servers keep running, and the tabs reattach with
+their output.
 
 ![Swarm: a local zsh session beside a session on a Linux server running btm, in one split window](site/src/assets/shots/01-splits.png)
 
@@ -26,6 +28,10 @@ brew install --cask arturborycki/swarm/swarm
 - **AI coding agents keep working:** Claude Code, Codex and other agents
   started in a tab keep running when you close it or quit the app; on a
   server they also keep going while your Mac sleeps.
+- **A branch and a tab per task:** File → New Agent… (⌃⌘A), or `swarmctl agent
+  fix the login test`, starts an agent in a new git worktree. The agent board
+  shows what each one did: review the diff, merge it into your branch, or
+  discard it.
 - **Local or remote:** sessions run on this Mac or on Linux and macOS hosts
   through your own ssh setup. The app installs `swarmd` on a host itself and
   reconnects after sleep or network drops.
@@ -39,12 +45,13 @@ brew install --cask arturborycki/swarm/swarm
 - **Layouts:** save a window's tabs and panes, or write them in
   `~/.config/swarm/layouts/<name>.toml`, and start them all, local and remote,
   with File → Start Layout… or `swarmctl up <name>`. After a reboot, sessions
-  can come back and run their command again.
+  can come back with their command running again, coding agents in their
+  conversation, and programs that support it (OSC 7577) where they were.
 - **An inbox for your agents:** the menu bar icon lists every session that
   needs you, on every host; a notification opens its session, and when Claude
   Code asks for permission, "Allow Once" answers it without switching apps.
-  View → Agent Board lists the agents beside your sessions, with Approve and
-  Stop.
+  View → Agent Board lists the agents on this Mac and your hosts beside your
+  sessions, with Approve and Stop.
 - **Watch, share, export:** watch any session read-only, let another user on
   the machine watch one (`swarmctl share`), save a session's output as a web
   page, or record it for asciinema.
@@ -57,6 +64,9 @@ brew install --cask arturborycki/swarm/swarm
 - **Splits and groups:** sessions sit in sidebar groups (This Mac, one per
   host, your own); drag any session onto a pane to show local and remote
   sessions side by side. Edit → Synchronize Inputs types into several at once.
+- **Links, paths and commits by key:** ⇧⌘H puts a letter on each one on screen,
+  in full-screen programs too. Type it to open that one, or with Shift to copy
+  it.
 - **Screenshots to remote agents:** ⌘V sends an image on the clipboard to the
   host and pastes its path, so Claude Code on a server can see it; dropped
   files work the same way.

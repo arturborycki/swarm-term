@@ -329,7 +329,7 @@ fn decode_text(encoded: &str, max_encoded: usize, max_decoded: usize) -> Option<
 }
 
 /// Standard base64, padding optional.
-fn base64_decode(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn base64_decode(s: &str) -> Option<Vec<u8>> {
     let s = s.trim_end_matches('=');
     let mut out = Vec::with_capacity(s.len() * 3 / 4);
     let (mut acc, mut bits) = (0u32, 0u32);
