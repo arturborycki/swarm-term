@@ -1,0 +1,118 @@
+Swarm for iPad: Privacy Policy
+
+Updated on 2026-12-17
+
+
+In short
+
+Swarm for iPad connects your iPad to your own computers and servers. What you do there stays between your iPad and them. There is no account, no advertising, no tracking and no analytics, and we don't sell or share personal data. We receive nothing from the app unless you turn on instant notifications, and then only what's described under "Notifications".
+
+
+What this policy covers
+
+"Swarm", "the app": the Swarm app for iPad, with its widget and notifications.
+"We", "us": the makers of Swarm, Artur Borycki and contributors.
+"Host": a computer or server that you connect the app to. Hosts are yours or your organization's, not ours.
+"Relay": a small server of ours that passes notifications on to Apple. Only some versions of the app use one.
+
+The website swarm-term.com and the Swarm app for Mac have their own policy: https://swarm-term.com/privacy/
+
+
+What stays on your iPad
+
+The app keeps these on the iPad so that it works. We can't see them.
+
+  - Your hosts: the name, address, port and user name you enter, and the host's public key, to recognize it.
+  - The app's SSH key. It's made on your iPad, in its Secure Enclave where there is one, and the private part never leaves the iPad.
+  - Your settings, and which sessions were open in which window.
+  - For the widget and notifications: the names and states of your sessions and the names of your hosts, as last seen. If you turn on the app's lock, the names are left out.
+  - The output of sessions you have open, in memory while the app runs.
+
+The settings, hosts and windows may be part of your iPad's backups, which Apple or your computer stores for you. The SSH key is not.
+
+When you type a host's password so that the app can add its key there, it's sent to that host once, over the encrypted connection, and not saved.
+
+
+What goes to your hosts
+
+Over an encrypted SSH connection, the app sends a host what you type or send there: commands, messages, pasted text, photos and files. It also adds the public part of its key, with your iPad's name beside it, if you ask it to. What a host does with this is up to you and whoever runs it. Programs there, such as coding agents, may pass it on to other companies under their own policies.
+
+Photos and other pictures are redrawn before they're sent, so the place and camera details in them are left out. Other files are sent as they are. On the host, they're kept in a folder only your user can read. Files older than a week are removed the next time you send one.
+
+
+What the app asks permission for
+
+iPadOS asks you before the app can use these, and you can change your mind in the iPad's Settings.
+
+  - Camera: to take a photo you send to a host. Nothing is recorded otherwise.
+  - Local network: to reach hosts on the same network.
+  - Face ID: to open the app if you lock it. iPadOS does the check; the app only learns whether it succeeded.
+  - Notifications: to tell you that an agent waits for you.
+
+Photos and files are chosen in iPadOS's own picker, so the app gets only those you pick. It puts text on the clipboard when you copy something, and reads the clipboard only when you paste. Output you export goes to the app you choose for it. If you use Swarm's actions in Shortcuts or with Siri, those get the names of your hosts and sessions, so that you can pick one. The app doesn't use your location, contacts, calendar or microphone. Dictation, if you use it, is done by iPadOS.
+
+
+Notifications
+
+Notifications are off until you turn them on.
+
+Without a relay, the app makes them itself, on your iPad, and nothing is sent to us or to Apple.
+
+If your version of the app has a relay, its settings name it. With notifications or the Live Activity turned on, this happens:
+
+  - Your iPad sends the relay its push token, an identifier that Apple gives the app on your iPad. The relay returns it encrypted, as a "ticket", and doesn't save it. The app gives the ticket to the hosts you use.
+  - When something happens, a host sends the relay the ticket with random identifiers for the host and the session and one word, such as "permission" or "done". For the Live Activity it sends how many agents wait, work and are done.
+  - The relay passes this on to Apple's push service, which delivers it. Your iPad adds the names itself.
+
+The relay never gets names, commands, output, prompts or files. It doesn't store messages, tickets or tokens. To limit misuse, it keeps a one-way fingerprint of the token and a count in memory, until it restarts at the latest. As with any server, the relay and the company that hosts it can see the internet addresses that connect to it. The relay doesn't write them down or use them for anything else.
+
+Tickets stop working after 90 days, or 12 hours for a Live Activity. Turning notifications and the Live Activity off in the app tells the hosts it can reach to delete theirs.
+
+
+Other companies
+
+  - Apple delivers the app and, with a relay, its notifications. If you share analytics with app developers in the iPad's Settings, Apple gives us crash reports and usage figures that don't identify you. See https://www.apple.com/legal/privacy/
+  - GitHub: if you let the app install or update Swarm's background program on a host, that host downloads it from GitHub. See https://docs.github.com/privacy
+
+Web pages you open from the app, on your hosts or elsewhere, follow their own policies.
+
+We don't use any other service, and the app contains no advertising or analytics software.
+
+
+If you write to us
+
+If you send us an email, we get your address and what you write. We use them to answer you and to fix problems, and delete them when you ask.
+
+
+Deleting your data
+
+  - In the app: removing a host deletes its details and, if the app can reach it, stops its notifications.
+  - Deleting the app deletes its data from the iPad. iPadOS may keep the app's SSH key, which is of no use without the app.
+  - On your hosts: remove the line that ends in "Swarm on" and your iPad's name from ~/.ssh/authorized_keys. Your iPad then can't connect any more.
+
+
+Your rights
+
+Depending on where you live, for example under the GDPR in the European Economic Area or the CCPA in California, you may have the right to know what personal data we have about you, to get a copy, to have it corrected or deleted, to object to its use, and to complain to a data protection authority. We treat no one differently for using these rights.
+
+For most people who use the app, we have no personal data at all. Where we do, we use push tokens because you turned notifications on, and you can end that by turning them off, and we use emails to answer you. We don't sell personal data, share it for advertising, or make automated decisions about you.
+
+
+Children
+
+The app is made for people who work with computers and servers, not for children under 13, and we don't knowingly collect data from them. If you think a child has sent us personal data, write to us and we'll delete it.
+
+
+Security
+
+Connections to your hosts are encrypted with SSH, and the app stops if a host's key isn't the one you trusted. Connections to the relay are encrypted with TLS. No system is perfectly safe, so please tell us if you find a problem.
+
+
+Changes
+
+If we change this policy, we change the date at the top, and we say so in the app's release notes if it affects what happens with your data. Earlier versions are in the project's public history: https://github.com/arturborycki/swarm-term
+
+
+Contact
+
+info@swarm-term.com
