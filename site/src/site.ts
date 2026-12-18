@@ -15,3 +15,7 @@ export const LINUX_SHA256_AARCH64 = '97ce5dc6755a83859f512637796b78122d58e5a34da
 /** The DMG's SHA-256 and the Ed25519 signature the app checks before installing it (scripts/sign-update.sh). */
 export const DMG_SHA256 = 'b1b1398fcc06dd51371889b425fecd48185cbf51aef1e42952e9385139f1e368';
 export const DMG_SIGNATURE = 'Rnkz13yNd+Cg99ePgN4Rdt0PbKrPj5Cehbjwjx73vchAgSjGxC9DUcpcD6b4lgKS86AswDd3/m8va78LMmyrAg==';
+/** Swarm for iPad on the App Store. Empty until Apple approves it: until then the pages say it's coming. */
+export const IPAD_APP_STORE = '';
+/** When the iPad app came out, for the post and the home page's "What's new". */
+export const IPAD_DATE = '2026-12-18';

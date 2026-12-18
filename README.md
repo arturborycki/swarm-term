@@ -12,7 +12,9 @@ their output.
 
 **See it:** [a demo and how to run several agents at
 once](https://swarm-term.com/blog/coding-agents/). There's also [why Swarm is
-scripted in Lua](https://swarm-term.com/blog/why-lua/).
+scripted in Lua](https://swarm-term.com/blog/why-lua/), and [Swarm for
+iPad](https://swarm-term.com/blog/ipad/), to answer your agents away from the
+desk.
 
 **Download:** [swarm-term.com](https://swarm-term.com) or
 [Releases](https://github.com/arturborycki/swarm-term/releases). macOS 13
@@ -39,6 +41,10 @@ brew install --cask arturborycki/swarm/swarm
 - **Local or remote:** sessions run on this Mac or on Linux and macOS hosts
   through your own ssh setup. The app installs `swarmd` on a host itself and
   reconnects after sleep or network drops.
+- **From an iPad:** [Swarm for iPad](https://swarm-term.com/ipad/) lists
+  every coding agent on your hosts with Approve, Reply and Stop, starts new ones
+  in git worktrees, reviews and merges their work, and opens your sessions as
+  terminals, over SSH. Its source is in `ios/`.
 - **See what needs you:** programs report working, blocked, done or failed,
   and Swarm shows it on the session, notifies you and badges the Dock icon.
   Go to Anything (⌘P) jumps to the session that is waiting, and the Activity
@@ -118,6 +124,7 @@ Docs: [swarm-term.com/docs](https://swarm-term.com/docs/). Design notes:
 | `crates/swarmctl` | Command-line client |
 | `app/` (not in this repository) | The app: a fork of Warp, [arturborycki/swarm-app](https://github.com/arturborycki/swarm-app), checked out here |
 | `scripts/` | App bundle, Linux builds, DMG, signing and icon scripts |
+| `ios/` | Swarm for iPad: the SwiftUI app, its widget and notifications, and the Rust library it uses for SSH and `swarmd` (`ios/rust`) |
 | `site/` | swarm-term.com (Astro, deployed on Cloudflare) |
 | `packaging/homebrew/` | Homebrew cask and formula, copied to the [tap](https://github.com/arturborycki/homebrew-swarm) on each release |
 
