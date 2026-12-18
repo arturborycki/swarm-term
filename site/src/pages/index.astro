@@ -146,6 +146,10 @@ const faq = [
     a: `Swarm is a free download for macOS 13 Ventura or later, on Apple silicon and Intel. The app is signed and notarized by Apple and updates itself. Remote hosts can run Linux or macOS. The current version is ${VERSION}.`,
   },
   {
+    q: 'Is there an iPad app?',
+    a: 'Yes: Swarm for iPad shows your coding agents on every host, lets you approve, answer, start and merge them, and opens your sessions as terminals, over SSH. Sessions run on your Mac or Linux hosts, so they keep going when the iPad sleeps. See swarm-term.com/ipad.',
+  },
+  {
     q: 'Is Swarm based on Warp?',
     a: 'Swarm is built on Warp’s open-source terminal engine, so it has Warp’s command blocks and input editor. It needs no Warp account or Warp cloud services, and adds what Warp doesn’t have: sessions owned by a daemon that outlive the app, on your Mac and on servers.',
   },
@@ -182,6 +186,7 @@ const faqPage = {
   jsonLd={[software, faqPage]}
 >
   <section class="hero frame">
+    <a class="whatsnew" href="/ipad/"><span class="tag">new</span> Swarm for iPad: see and answer your agents away from the desk <span aria-hidden="true">→</span></a>
     <p class="label"><span class="live">●</span> v{VERSION} <span class="dim">·</span> macOS 13+ <span class="dim">·</span> apple silicon + intel</p>
     <h1>The macOS terminal for <span class="accent">coding agents<span class="cursor" aria-hidden="true"></span></span></h1>
     <p class="lede">
@@ -414,6 +419,36 @@ const faqPage = {
 
   .accent {
     color: var(--accent);
+  }
+
+  /* "What's new": one line above the heading, for the latest news. */
+  .whatsnew {
+    justify-self: start;
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 14px 6px 6px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    font-size: 14px;
+    color: var(--ink-2);
+    text-decoration: none;
+  }
+
+  .whatsnew:hover {
+    color: var(--ink);
+    border-color: var(--accent);
+  }
+
+  .whatsnew .tag {
+    font-family: var(--mono);
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--accent);
+    color: var(--bg);
   }
 
   .cursor {

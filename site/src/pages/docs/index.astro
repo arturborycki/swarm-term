@@ -8,6 +8,7 @@ const toc = [
   ['agents', 'Coding agents'],
   ['navigate', 'Get around'],
   ['remote', 'Remote hosts'],
+  ['ipad', 'From an iPad'],
   ['server-install', 'Install on a server yourself'],
   ['scrollback', 'Scrollback'],
   ['swarmctl', 'swarmctl'],
@@ -353,6 +354,20 @@ run = "tail -f /var/log/app.log"</pre>
         Forwards use your own ssh config and keys. If nothing answers on the host yet, Swarm says so and keeps the forward
         open, so you can start the server and reload. Running forwards are listed in Go to Anything as{' '}
         <strong>Stop forwarding</strong>, and they end when Swarm quits.
+      </p>
+
+      <h2 id="ipad">From an iPad</h2>
+      <p>
+        <a href="/ipad/">Swarm for iPad</a> opens the sessions on your hosts from an iPad with iPadOS 17 or later. Add a
+        host with its address and user: a Linux server, or a Mac with Remote Login on (System Settings → General →
+        Sharing) and the Swarm app installed. The app checks the host's key with you once, makes its own SSH key in the
+        Secure Enclave, and adds it to <code>~/.ssh/authorized_keys</code> on the host when you enter the password
+        once; the password isn't kept. On Linux it offers to install <code>swarmd</code> if the host has none.
+      </p>
+      <p>
+        The Agents page shows every coding agent on every host, with Approve, Reply, Stop and Review. New Agent starts
+        one in a git worktree on the host, and Merge puts its commits on your branch; nothing is pushed. Sessions open as
+        terminals, up to four side by side. Everything runs on the hosts, so it keeps going when the iPad sleeps.
       </p>
 
       <h2 id="server-install">Install on a server yourself</h2>

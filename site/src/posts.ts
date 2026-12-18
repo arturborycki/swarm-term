@@ -1,5 +1,14 @@
+import { IPAD_DATE } from './site';
+
 /** Blog posts, newest first: listed on /blog/, in the sitemap and in llms.txt. */
 export const POSTS = [
+  {
+    href: '/blog/ipad/',
+    title: 'Swarm for iPad: your coding agents, away from the desk',
+    date: IPAD_DATE,
+    summary:
+      'See which of your coding agents needs you, approve or answer it, start new ones and merge their work, from an iPad. Why it works: sessions belong to a daemon on your hosts, and the app only attaches.',
+  },
   {
     href: '/blog/coding-agents/',
     title: 'Running several coding agents, and keeping up',

@@ -14,6 +14,7 @@ export const GET: APIRoute = () =>
 - Current version: ${VERSION}, for macOS 13 Ventura or later, Apple silicon and Intel; signed and notarized by Apple, and it installs its own updates.
 - Download: ${DMG}
 - Homebrew: brew install --cask arturborycki/swarm/swarm
+- iPad: Swarm for iPad (https://swarm-term.com/ipad/, iPadOS 17 or later, free, no account) connects to swarmd on your Mac and Linux hosts over SSH. It lists every coding agent with Approve, Reply and Stop, starts agents in git worktrees, reviews and merges their work, and opens sessions as terminals, up to four side by side. Its SSH key is made in the iPad's Secure Enclave; it installs swarmd on Linux hosts itself.
 - Compared with tmux or GNU screen: same goal (sessions that outlive the terminal and the connection), but sessions belong to a daemon and appear as native tabs with scrollback, command blocks and completions, instead of a multiplexer inside a terminal.
 - AI coding agents: Claude Code, Codex and similar agents started in a Swarm tab keep running when the tab closes or the app quits; on a server they also keep running while the Mac sleeps. Swarm runs the agents you have installed and has no model of its own.
 - Starting agents: File → New Agent… (⌃⌘A) or swarmctl agent <task> starts one in a new git worktree, branch and tab; -a claude,codex gives the same task to both, and Keep merges the better result. swarmctl queue add tasks.txt queues tasks, three at a time by default (agents.limit), and the queue can be paused.
