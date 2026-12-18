@@ -218,6 +218,15 @@ struct PaneView: View {
             }
         }
         .onDrop(of: [.json, .image, .fileURL], delegate: PaneDrop(ref: ref, model: model))
+        // A shell that was exited leaves the list, and its pane closes, as a tab does in the Mac app.
+        .onChange(of: shellExited, initial: true) { _, exited in if exited { model.closePane(ref) } }
+    }
+
+    /// Whether the session ended and the host no longer lists it.
+    private var shellExited: Bool {
+        guard let host = model.host(ref.host), case .connected = host.state, model.session(ref) == nil,
+              !model.isElsewhere(ref), case .ended = host.terminal(for: ref.id).state else { return false }
+        return true
     }
 }
 
