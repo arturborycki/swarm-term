@@ -222,7 +222,9 @@ struct SessionRow: View {
         .draggable(SessionDrag(ref: item.ref))
         .contextMenu { SessionMenu(item: item) }
         .swipeActions {
-            Button(s.running ? "End" : "Remove", role: .destructive) { model.end(item) }
+            // Not `.destructive`: that takes the row out at once, before the question is answered,
+            // and the list then no longer matches the sessions and crashes.
+            Button(s.running ? "End" : "Remove", systemImage: "xmark.circle") { model.end(item) }.tint(.red)
         }
     }
 }

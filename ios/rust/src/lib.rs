@@ -213,6 +213,43 @@ impl Session {
     }
 }
 
+/// Whether `info` is an interactive shell that was exited, rather than a program that ended,
+/// was killed or still runs. The Mac app's rule.
+fn is_exited_shell(info: &SessionInfo) -> bool {
+    matches!(info.state, SessionState::Exited { code: Some(_), .. }) && runs_a_shell(&info.command)
+}
+
+/// Whether a session's command is an interactive shell rather than a program run in one: the
+/// login shell (no command), a shell given no `-c`, or the `<shell> -c "exec … <shell> …"` the
+/// Mac app starts terminals with.
+fn runs_a_shell(command: &[String]) -> bool {
+    const SHELLS: &[&str] = &["sh", "bash", "zsh", "fish", "dash", "ksh", "mksh", "tcsh", "csh", "nu", "pwsh", "elvish", "xonsh"];
+    let is_shell = |word: &str| {
+        let word = word.trim_matches(|c| c == '\'' || c == '"');
+        let name = word.rsplit('/').next().unwrap_or(word).trim_start_matches('-');
+        SHELLS.contains(&name)
+    };
+    let Some(program) = command.first() else { return true };
+    if !is_shell(program) {
+        return false;
+    }
+    if command.iter().any(|a| a == "-NoExit") {
+        return true;
+    }
+    let Some(at) = command.iter().position(|a| a == "-c") else { return true };
+    let Some(script) = command.get(at + 1).and_then(|s| s.strip_prefix("exec ")) else { return false };
+    let mut words = script.split_whitespace();
+    while let Some(word) = words.next() {
+        match word {
+            "-a" => {
+                words.next();
+            }
+            _ => return is_shell(word),
+        }
+    }
+    false
+}
+
 /// The record to show for a session: one that waits for the user before any other, then the
 /// program's own, then the newest.
 fn program(status: &ProgramStatus) -> Option<Program> {
@@ -333,6 +370,8 @@ impl Connection {
         let (infos, statuses) = tokio::try_join!(self.link.client.list(), self.link.client.status())?;
         let mut sessions: Vec<Session> = infos
             .into_iter()
+            // As in the Mac app: a shell that was exited is done with, though the daemon keeps it a while.
+            .filter(|info| !is_exited_shell(info))
             .map(|info| {
                 let status = statuses.iter().find(|(id, _)| *id == info.id).map(|(_, s)| s);
                 Session::new(info, status)
@@ -497,5 +536,24 @@ impl Run {
         if !held.is_empty() {
             self.listener.on_output(held, self.shown, true);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::runs_a_shell;
+
+    fn words(s: &[&str]) -> Vec<String> {
+        s.iter().map(|w| w.to_string()).collect()
+    }
+
+    #[test]
+    fn shells_and_programs() {
+        assert!(runs_a_shell(&[]), "the login shell");
+        assert!(runs_a_shell(&words(&["-bash"])));
+        assert!(runs_a_shell(&words(&["/bin/zsh", "-l"])));
+        assert!(runs_a_shell(&words(&["/bin/zsh", "-c", "exec -a -zsh /bin/zsh"])), "the Mac app's terminals");
+        assert!(!runs_a_shell(&words(&["/bin/sh", "-c", "make test"])), "a command run in a shell");
+        assert!(!runs_a_shell(&words(&["claude"])));
     }
 }
