@@ -1,0 +1,195 @@
+---
+// Swarm for iPad: what it does, what it needs, and where to get it.
+import Base from '../layouts/Base.astro';
+import DemoVideo from '../components/DemoVideo.astro';
+import { DMG, IPAD_APP_STORE } from '../site';
+
+const features = [
+  {
+    title: 'Your agents, wherever you are',
+    text: 'The Agents page has a card for every coding agent on every host: what it was asked, what it says now, and what it changed. One that waits for you is at the top, with its prompt. Approve, reply, or stop it from there.',
+  },
+  {
+    title: 'Start, review and merge',
+    text: 'Give Claude Code, Codex or another agent a task. It starts on the host, in a git worktree and branch of its own. When it’s done, review its changes beside its session, then merge them or throw them away. Nothing is pushed.',
+  },
+  {
+    title: 'Real terminals',
+    text: 'Open any session on your hosts and type, with Esc, Ctrl and arrows above the keyboard, or with a hardware keyboard. Up to four side by side, from different hosts. Write a longer message with dictation, or send a photo to an agent.',
+  },
+  {
+    title: 'Nothing lost when the iPad sleeps',
+    text: 'Sessions belong to swarmd on the host, not to the app. Close it, lock the iPad or change networks: the agents keep going, and the app picks up their output when you’re back.',
+  },
+  {
+    title: 'Find anything',
+    text: 'Go to Anything (⌘P) finds sessions, hosts and the servers they run, and searches the output of every session. Open a dev server from a host in the browser beside its terminal.',
+  },
+  {
+    title: 'Your keys, your hosts',
+    text: 'The app makes its own SSH key, in the iPad’s Secure Enclave, and checks each host’s key with you once. There is no account and no server of ours in between: the app talks to your hosts over SSH, and collects nothing.',
+  },
+];
+
+const faq = [
+  {
+    q: 'What does it need?',
+    a: 'An iPad with iPadOS 17 or later, and a host you reach over SSH: a Linux server, or a Mac with Remote Login turned on. On Linux, the app offers to install swarmd for you. On a Mac, install the Swarm app, which comes with it.',
+  },
+  {
+    q: 'Do I need the Mac app?',
+    a: 'Not for Linux hosts. On a Mac, swarmd comes with the Swarm app, and sessions you start there show up on the iPad and the other way round, in the same groups.',
+  },
+  {
+    q: 'Can it run a shell on the iPad itself?',
+    a: 'No. iPadOS doesn’t let apps run shells or other programs. Everything runs on your hosts, which is what keeps it going when the iPad sleeps.',
+  },
+  {
+    q: 'How do I sign in to a host?',
+    a: 'Enter its user’s password once, and the app adds its own key to ~/.ssh/authorized_keys there; the password isn’t kept. Or copy the app’s key from Settings and add it yourself.',
+  },
+  {
+    q: 'What does it cost?',
+    a: 'Nothing, like the Mac app. No account, no ads, no tracking.',
+  },
+];
+---
+
+<Base
+  title="Swarm for iPad: your coding agents and terminal sessions, from anywhere"
+  description="See which coding agents need you, approve them, start new ones and merge their work from an iPad. Swarm for iPad opens the sessions on your Mac and Linux hosts over SSH. Free, no account."
+>
+  <section class="hero frame">
+    <p class="label"><span class="live">●</span> new <span class="dim">·</span> ipados 17+</p>
+    <h1>Swarm for <span class="accent">iPad</span></h1>
+    <p class="lede">
+      Your coding agents keep working when you leave the desk. Swarm for iPad shows you which of them needs you, lets you
+      answer, start new ones and merge what they did, and opens every session on your Mac and Linux hosts as a real
+      terminal.
+    </p>
+    <div class="actions">
+      {IPAD_APP_STORE ? (
+        <a class="btn primary" href={IPAD_APP_STORE}>Download on the App Store</a>
+      ) : (
+        <span class="btn primary soon" aria-disabled="true">Coming soon to the App Store</span>
+      )}
+      <a class="btn" href="/blog/ipad/">Read the story</a>
+      <a class="btn" href={DMG}>Swarm for macOS</a>
+    </div>
+    <p class="store">On the App Store as <strong>SwarmTerm</strong>. Free, for iPadOS 17 or later.</p>
+  </section>
+
+  <section class="frame shot">
+    <DemoVideo fig="fig. 1" video="ipad" />
+  </section>
+
+  <section class="section">
+    <div class="frame">
+      <p class="label"># what it does <span class="dim">[ {features.length} ]</span></p>
+      <div class="grid">
+        {features.map(({ title, text }) => (
+          <div class="feature">
+            <h2>{title}</h2>
+            <p>{text}</p>
+          </div>
+        ))}
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="frame">
+      <p class="label"># faq <span class="dim">[ {faq.length} ]</span></p>
+      <div class="faq">
+        {faq.map(({ q, a }) => (
+          <details>
+            <summary>{q}</summary>
+            <p>{a}</p>
+          </details>
+        ))}
+      </div>
+      <p class="dim small">
+        <a href="/privacy/ipad/">Privacy policy</a> · <a href="/docs/">Docs</a> · Questions or problems:
+        <a href="/report/">report an issue</a>.
+      </p>
+    </div>
+  </section>
+</Base>
+
+<style>
+  .hero {
+    padding-top: 88px;
+    padding-bottom: 48px;
+    display: grid;
+    gap: 24px;
+  }
+
+  .accent {
+    color: var(--accent);
+  }
+
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+
+  .store {
+    margin: 0;
+    font-size: 14px;
+    color: var(--ink-3);
+  }
+
+  .soon {
+    cursor: default;
+    opacity: 0.75;
+  }
+
+  .shot {
+    padding-bottom: 32px;
+  }
+
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+    gap: 32px;
+    margin-top: 24px;
+  }
+
+  .feature h2 {
+    font-size: 20px;
+    margin-bottom: 10px;
+  }
+
+  .feature p {
+    color: var(--ink-2);
+    margin: 0;
+  }
+
+  .faq {
+    margin-top: 24px;
+    max-width: 760px;
+    display: grid;
+    gap: 4px;
+  }
+
+  details {
+    border-top: 1px solid var(--line);
+    padding: 14px 0;
+  }
+
+  summary {
+    cursor: pointer;
+    font-weight: 500;
+  }
+
+  details p {
+    color: var(--ink-2);
+    margin: 10px 0 0;
+  }
+
+  .small {
+    margin-top: 32px;
+    font-size: 14px;
+  }
+</style>

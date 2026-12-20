@@ -1,0 +1,113 @@
+---
+import Guide from '../../layouts/Guide.astro';
+import DemoVideo from '../../components/DemoVideo.astro';
+import { IPAD_APP_STORE } from '../../site';
+import { POSTS, longDate } from '../../posts';
+
+const post = POSTS.find((p) => p.href === '/blog/ipad/')!;
+const article = {
+  '@type': 'BlogPosting',
+  headline: post.title,
+  description: post.summary,
+  datePublished: post.date,
+  url: 'https://swarm-term.com/blog/ipad/',
+  image: 'https://swarm-term.com/video/swarm-ipad.jpg',
+  author: { '@type': 'Organization', name: 'Swarm', url: 'https://swarm-term.com/' },
+};
+const video = {
+  '@type': 'VideoObject',
+  name: 'Swarm for iPad',
+  description: 'Add a host, open a session, start a coding agent on a task, approve it from its card, review its change and merge it, from an iPad.',
+  thumbnailUrl: 'https://swarm-term.com/video/swarm-ipad.jpg',
+  contentUrl: 'https://swarm-term.com/video/swarm-ipad.mp4',
+  uploadDate: `${post.date}T12:00:00Z`,
+  duration: 'PT1M11S',
+};
+---
+
+<Guide
+  kind={`# blog · ${longDate(post.date)}`}
+  title="Swarm for iPad: your coding agents, away from the desk | Swarm blog"
+  description={post.summary}
+  jsonLd={[article, video]}
+>
+  <h1>{post.title}</h1>
+  <p class="lede">
+    A coding agent works for twenty minutes, then waits for a yes. If you've stepped away, it waits for an hour. Swarm
+    for iPad is for that hour: it shows which of your agents needs you, lets you answer, and opens every session on your
+    Mac and Linux hosts as a real terminal.
+  </p>
+
+  <DemoVideo fig="video" video="ipad" />
+
+  <h2 id="why">Why it works on an iPad</h2>
+  <p>
+    In Swarm, a session doesn't belong to a window. It belongs to <code>swarmd</code>, a small daemon on the machine
+    where it runs, and the Mac app only attaches to it. That's why you can quit the app and your agents keep going.
+  </p>
+  <p>
+    It also means another app can attach to the same sessions. The iPad app connects to <code>swarmd</code> on your
+    hosts over SSH and does what the Mac app does: lists the sessions, shows their output, sends what you type. When
+    iPadOS suspends it, nothing is lost, because nothing ran on the iPad. When you come back, it attaches again and
+    catches up.
+  </p>
+
+  <h2 id="agents">Your agents on one page</h2>
+  <p>
+    The Agents page has a card for each coding agent on each of your hosts. It says what the agent was asked, what it
+    says now, and how much it changed. One that waits for you comes first, with the prompt as it is on its screen.
+  </p>
+  <ul>
+    <li>
+      <strong>Approve</strong> answers a permission prompt for Claude Code or Codex. Just before it sends the key, the
+      app checks that the agent still shows the prompt you saw. A late tap can't approve something else.
+    </li>
+    <li><strong>Reply</strong> types an answer, as long as you like, with dictation if you want.</li>
+    <li>
+      <strong>New Agent</strong> starts Claude Code, Codex or another agent on a task, on the host, in a git worktree
+      and branch of its own, the same way <code>swarmctl agent</code> does on a Mac.
+    </li>
+    <li>
+      <strong>Review</strong> shows everything it changed beside its session. <strong>Merge</strong> puts its commits
+      on your branch and removes the worktree, and refuses if the agent is still working or there's a conflict.
+      Nothing is pushed.
+    </li>
+  </ul>
+  <p>
+    Agents report their state through the same hooks as on the Mac. A host's page in the app adds them for Claude Code
+    and Codex.
+  </p>
+
+  <h2 id="terminal">And a terminal, when you need one</h2>
+  <p>
+    Any session opens as a terminal: up to four side by side, from different hosts. Esc, Ctrl, Tab and arrows sit above
+    the on-screen keyboard; with a hardware keyboard, app shortcuts use ⌘, like <code>⌘P</code> for Go to Anything, which
+    also searches the output of every session. A box under the terminal takes longer messages and
+    photos for an agent. A dev server on a host opens in a browser beside its terminal.
+  </p>
+
+  <h2 id="security">Your keys, your hosts</h2>
+  <p>
+    There's no account and no server of ours in the middle. The app makes its own SSH key, in the iPad's Secure Enclave
+    where there is one, so the private key never leaves the iPad. The first time you connect, it shows the host's key
+    for you to check. To set up a host, you type its password once and the app adds its key there; the password isn't
+    kept. The app collects nothing: the <a href="/privacy/ipad/">privacy policy</a> says so in detail.
+  </p>
+
+  <h2 id="start">Getting started</h2>
+  <ol>
+    <li>
+      {IPAD_APP_STORE ? <a href={IPAD_APP_STORE}>Get Swarm for iPad</a> : 'Get Swarm for iPad'} from the App Store, where
+      it's called SwarmTerm. It's free and needs iPadOS 17 or later.
+    </li>
+    <li>
+      Add a host: a Linux server, or a Mac with Remote Login on (System Settings → General → Sharing). On Linux, the app
+      offers to install <code>swarmd</code>; on a Mac, install the <a href="/">Swarm app</a>, which comes with it.
+    </li>
+    <li>Check the host's key, enter its password once, and you're in.</li>
+  </ol>
+  <p>
+    Sessions you start on the Mac show up on the iPad, in the same groups, and the other way round. More on the
+    <a href="/ipad/">Swarm for iPad page</a>.
+  </p>
+</Guide>

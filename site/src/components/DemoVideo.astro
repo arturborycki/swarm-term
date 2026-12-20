@@ -4,12 +4,13 @@
 
 interface Props {
   fig?: string;
-  video?: 'agents' | 'lua';
+  video?: 'agents' | 'lua' | 'ipad';
 }
 const { fig = 'demo', video = 'agents' } = Astro.props;
 const { file, title, time } = {
   agents: { file: 'swarm-agents', title: 'coding agents in Swarm', time: '1:10' },
   lua: { file: 'swarm-demo', title: 'swarm in a minute', time: '0:59' },
+  ipad: { file: 'swarm-ipad', title: 'swarm for ipad', time: '1:11' },
 }[video];
 ---
 
@@ -22,7 +23,19 @@ const { file, title, time } = {
   <figcaption>
     <details>
       <summary>What the video shows</summary>
-      {video === 'agents' ? (
+      {video === 'ipad' ? (
+        <>
+          <ol>
+            <li>Add a host: a name, its address and a user. The iPad checks the host's key with you once, adds its own key there, and connects.</li>
+            <li>The host's sessions are in the list. In one, <code>python3 -m unittest</code> shows a failing test.</li>
+            <li>New Agent gives Claude Code the task "Fix the failing cart test". It starts on the host, in a git worktree and branch of its own.</li>
+            <li>It asks to run the tests. Its card on the Agents page shows the prompt, and Approve lets it go on.</li>
+            <li>When it's done, Review shows its change beside the session. Merge puts its commit on main, and removes the worktree. Nothing is pushed.</li>
+            <li>Back in the shell, the tests pass.</li>
+          </ol>
+          <p>Recorded in the iPad Simulator from a build of Swarm for iPad, with waiting time cut, against a Mac running swarmd 0.2.0. The agents are small stand-in scripts that report their state as Claude Code and Codex do and make a prepared change; the worktree, tests and merge are real.</p>
+        </>
+      ) : video === 'agents' ? (
         <>
           <ol>
             <li><code>swarmctl agent -a claude,codex</code> gives one task to two agents. Each starts in its own git worktree and tab, and the agent board lists both.</li>
