@@ -41,7 +41,8 @@ brew install --cask arturborycki/swarm/swarm
 - **Local or remote:** sessions run on this Mac or on Linux and macOS hosts
   through your own ssh setup. The app installs `swarmd` on a host itself and
   reconnects after sleep or network drops.
-- **From an iPad:** [Swarm for iPad](https://swarm-term.com/ipad/) lists
+- **From an iPad:** [Swarm for iPad](https://swarm-term.com/ipad/)
+  ([SwarmTerm on the App Store](https://apps.apple.com/app/swarmterm/id6848815615)) lists
   every coding agent on your hosts with Approve, Reply and Stop, starts new ones
   in git worktrees, reviews and merges their work, and opens your sessions as
   terminals, over SSH. Its source is in `ios/`.

@@ -1,6 +1,6 @@
 ---
 import Base from '../../layouts/Base.astro';
-import { DMG, LINUX_SHA256_AARCH64, LINUX_SHA256_X86_64, VERSION, linuxTarball } from '../../site';
+import { DMG, IPAD_APP_STORE, LINUX_SHA256_AARCH64, LINUX_SHA256_X86_64, VERSION, linuxTarball } from '../../site';
 
 const toc = [
   ['install', 'Install'],
@@ -358,7 +358,8 @@ run = "tail -f /var/log/app.log"</pre>
 
       <h2 id="ipad">From an iPad</h2>
       <p>
-        <a href="/ipad/">Swarm for iPad</a> opens the sessions on your hosts from an iPad with iPadOS 17 or later. Add a
+        <a href="/ipad/">Swarm for iPad</a> (<a href={IPAD_APP_STORE}>SwarmTerm on the App Store</a>) opens the sessions
+        on your hosts from an iPad with iPadOS 17 or later. Add a
         host with its address and user: a Linux server, or a Mac with Remote Login on (System Settings → General →
         Sharing) and the Swarm app installed. The app checks the host's key with you once, makes its own SSH key in the
         Secure Enclave, and adds it to <code>~/.ssh/authorized_keys</code> on the host when you enter the password
