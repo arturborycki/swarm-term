@@ -1,0 +1,3 @@
+# Files the site's build copies from public/ but Cloudflare shouldn't serve.
+.DS_Store
+.assetsignore
