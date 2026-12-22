@@ -10,11 +10,11 @@ export const DMG = `https://swarm-term.com/download/Swarm-${VERSION}.dmg`;
 /** Linux builds of swarmd, swarm-shim and swarmctl, for installing on a server by hand (scripts/make-linux-tarballs.sh). */
 export const linuxTarball = (arch: 'x86_64' | 'aarch64') =>
   `https://swarm-term.com/download/swarmd-${VERSION}-linux-${arch}.tar.gz`;
-export const LINUX_SHA256_X86_64 = '1dbf294cc6beb96b996c776a48de62820457316c812eaeae08db670e0c43c8fc';
-export const LINUX_SHA256_AARCH64 = '97ce5dc6755a83859f512637796b78122d58e5a34da0cd72700e2667ad8c7b44';
+export const LINUX_SHA256_X86_64 = 'bec9432f7d5426e6a2b6ae6f8311f519e23da719035cc56ac0b8d11e8b23695e';
+export const LINUX_SHA256_AARCH64 = 'bd43f3917ca90dcf427bdc028f50f60c71b6ce35ff6f03b3db3b57132ebdb4aa';
 /** The DMG's SHA-256 and the Ed25519 signature the app checks before installing it (scripts/sign-update.sh). */
-export const DMG_SHA256 = 'b1b1398fcc06dd51371889b425fecd48185cbf51aef1e42952e9385139f1e368';
-export const DMG_SIGNATURE = 'Rnkz13yNd+Cg99ePgN4Rdt0PbKrPj5Cehbjwjx73vchAgSjGxC9DUcpcD6b4lgKS86AswDd3/m8va78LMmyrAg==';
+export const DMG_SHA256 = 'e125c2e38443d46b56bf43b51bccd31ed9806edc412154a7df7c9368b7532a7b';
+export const DMG_SIGNATURE = '4fhL5NsY7+dVKil88qVohL1j1gpyhkeFq2kfQAyL8lxKPAfCDYdkzKUEb8pF84Pe1GxKhyk1Ih7uy2Nl3ZloDQ==';
 /** Swarm for iPad on the App Store, where it's called SwarmTerm. Empty means the pages say it's coming. */
 export const IPAD_APP_STORE = 'https://apps.apple.com/app/swarmterm/id6848815615';
 /** When the iPad app came out, for the post and the home page's "What's new". */
