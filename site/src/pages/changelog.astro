@@ -4,6 +4,18 @@ import { REPO, REPO_PUBLIC } from '../site';
 
 const releases = [
   {
+    version: '0.2.1',
+    date: '2026-12-22',
+    href: `${REPO}/releases/tag/v0.2.1`,
+    items: [
+      'OpenCode and Pi show in Swarm when they\'re working, waiting for you or done, like Claude Code and Codex. Choose Swarm → Set Up Coding Agents… again to add them. New Agent starts them on a task, and Allow Once in a notification works for OpenCode too.',
+      'Codex: its status reaches the right session now that its turns run in a shared background program, and automatic approval no longer presses the key too early.',
+      'Atuin: recent versions replaced the shell as it started, so Swarm said it was slow to start and its shell integration was missing. Sessions now keep their shell. Atuin\'s history and search work as before; it doesn\'t record command output in Swarm.',
+      'swarmctl dump gives each line as it ended up, so a redrawn prompt or progress bar shows once. --raw is unchanged.',
+      'swarmctl ports --free finds what holds a port on Linux machines without lsof.',
+    ],
+  },
+  {
     version: '0.2.0',
     date: '2026-12-16',
     href: `${REPO}/releases/tag/v0.2.0`,
