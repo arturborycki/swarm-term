@@ -70,7 +70,7 @@ Phases are those of section 5. What was checked and how: IPAD.md section 11.
 | On the Mac | On the iPad | Group | Phase |
 |---|---|---|---|
 | Agent board | The app's first screen: every agent on every host (section 3) | A | Built |
-| Approve, Stop | On each card, showing the prompt itself, for Claude Code and Codex | C | Built |
+| Approve, Stop | On each card, showing the prompt itself, for Claude Code, Codex and OpenCode | C | Built |
 | Reply | A compose box on the card | A | Built |
 | New Agent: worktree, branch, tab | Form: host, repository, agent, task by typing or dictation. Runs on the host | C | Built |
 | Review the diff | Files and changes, read with a finger or the keyboard. `git diff` in the agent's worktree, whose path, branch and base are in the session's metadata already | B | Built |

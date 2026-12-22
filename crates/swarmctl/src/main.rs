@@ -305,7 +305,7 @@ enum Cmd {
         #[command(subcommand)]
         cmd: DaemonCmd,
     },
-    /// Have coding agents (Claude Code, Codex) show in Swarm when they're working, waiting for
+    /// Have coding agents (Claude Code, Codex, OpenCode, Pi) show in Swarm when they're working, waiting for
     /// you or done.
     Agents {
         #[command(subcommand)]
@@ -467,9 +467,9 @@ enum Cmd {
     /// Run by a coding agent's hook: reports the agent's event to the session it runs in.
     #[command(hide = true)]
     AgentHook {
-        /// claude or codex.
+        /// claude, codex, opencode or pi.
         agent: String,
-        /// The event as JSON (Codex passes it here; Claude Code on standard input).
+        /// The event as JSON (Codex passes it here; the others on standard input).
         event: Option<String>,
     },
     /// Typed into a session that came back after a reboot: runs the program that was in it, as
@@ -595,7 +595,8 @@ enum PkgCmd {
 
 #[derive(Subcommand, Clone, Copy)]
 enum AgentsCmd {
-    /// Add hooks to Claude Code and a notify program to Codex (the files are backed up first).
+    /// Add hooks to Claude Code and a notify program to Codex (the files are backed up first), a
+    /// plugin to OpenCode and an extension to Pi.
     Install,
     /// Remove them again.
     Uninstall,
@@ -738,7 +739,13 @@ async fn agents_cmd(host: &Option<String>, cmd: AgentsCmd, json: bool) -> Result
     let outcome = match cmd {
         AgentsCmd::Install => {
             let exe = std::env::current_exe().context("find this swarmctl")?;
-            agents::install(&paths, &swarm_proto::paths::stable_exe(&exe.canonicalize().unwrap_or(exe)))?
+            let mut done = agents::install(&paths, &swarm_proto::paths::stable_exe(&exe.canonicalize().unwrap_or(exe)))?;
+            if agents::prepare_opencode(&paths) {
+                for (_, what) in done.iter_mut().filter(|(agent, _)| *agent == "OpenCode") {
+                    what.push_str("; getting OpenCode ready for plugins in the background, so give it a minute before you start it");
+                }
+            }
+            done
         }
         AgentsCmd::Uninstall => agents::uninstall(&paths)?,
         AgentsCmd::Status => agents::status(&paths)?,

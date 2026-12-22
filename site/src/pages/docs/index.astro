@@ -18,7 +18,7 @@ const toc = [
 ];
 ---
 
-<Base title="Swarm docs: coding agents, persistent sessions, SSH hosts and swarmctl" description="How to install Swarm on macOS, run coding agents like Claude Code and Codex on tasks in git worktrees, keep sessions running after you close the app, and use remote servers over SSH.">
+<Base title="Swarm docs: coding agents, persistent sessions, SSH hosts and swarmctl" description="How to install Swarm on macOS, run coding agents like Claude Code, Codex, OpenCode and Pi on tasks in git worktrees, keep sessions running after you close the app, and use remote servers over SSH.">
   <div class="frame docs">
     <aside>
       <p class="label"># docs <span class="dim">[ {VERSION} ]</span></p>
@@ -128,7 +128,7 @@ run = "tail -f /var/log/app.log"</pre>
         <code>swarmctl on-reboot -s server --run "npm run dev"</code> does the same from a shell.
       </p>
       <p>
-        Claude Code and Codex come back in the conversation they were in, once they're{' '}
+        Claude Code, Codex, OpenCode and Pi come back in the conversation they were in, once they're{' '}
         <a href="#program-status">set up</a>. Other programs can say themselves how to bring them back, with the Program
         Resume Protocol (OSC 7577), such as an editor with its session file. Only programs started in the session can:
         text that is just shown there has no effect. <code>swarmctl on-reboot</code> shows what a session will run, and{' '}
@@ -160,19 +160,19 @@ run = "tail -f /var/log/app.log"</pre>
 
       <h2 id="agents">Coding agents</h2>
       <p>
-        Swarm runs the coding agents you have installed, such as Claude Code and Codex, and helps you keep up with
+        Swarm runs the coding agents you have installed, such as Claude Code, Codex, OpenCode and Pi, and helps you keep up with
         several: start each on a task in its own git worktree, see who needs you, test and review what they did, then
         merge it. <a href="/blog/coding-agents/">This post</a> goes through it step by step, with a video.
       </p>
-      <h3 id="agent-setup">Set up Claude Code and Codex</h3>
+      <h3 id="agent-setup">Set up Claude Code, Codex, OpenCode and Pi</h3>
       <p>
         Choose <strong>Swarm → Set Up Coding Agents…</strong>, or run <code>swarmctl agents install</code>, once. The agents
         then report to Swarm when they're working, waiting for you or done; <a href="#program-status">Program status</a>{' '}
-        says what it changes and how other agents can do the same. Codex reports only the end of each turn.
+        says what it changes and how other agents can do the same.
       </p>
       <h3 id="new-agent">Start an agent on a task</h3>
       <p>
-        <strong>File → New Agent…</strong> (⌃⌘A) asks for a task and starts Claude Code, Codex or another agent on it,
+        <strong>File → New Agent…</strong> (⌃⌘A) asks for a task and starts Claude Code, Codex, OpenCode, Pi or another agent on it,
         in a tab named after the task. In a git repository the agent works in a worktree of its own, a folder beside the
         repository on a new branch, so several can work at once without touching your files or each other's. From a
         shell in the repository:
@@ -302,7 +302,7 @@ run = "tail -f /var/log/app.log"</pre>
       </ul>
       <p>
         A background session that needs you, finishes or fails sends a notification, and sessions waiting for you are
-        counted on the Dock icon. Clicking a notification opens that session. When Claude Code asks for permission,
+        counted on the Dock icon. Clicking a notification opens that session. When Claude Code or OpenCode asks for permission,
         the notification has <strong>Allow Once</strong>, which answers yes without switching to Swarm (only if it's
         still asking). The Swarm icon in the menu bar lists under <strong>Needs You</strong> every session waiting for
         you, failed or disconnected, on every host. <strong>Mark as Unread</strong> (⌥⌘U) keeps a session flagged until
@@ -459,7 +459,7 @@ tar -xzf swarmd-{VERSION}-linux-x86_64.tar.gz && rm swarmd-{VERSION}-linux-x86_6
           <tr><td><code>swarmctl new --wait -- make test</code></td><td>Run a command in a new session and exit with its status.</td></tr>
           <tr><td><code>swarmctl status</code></td><td>What programs report about themselves in every session: working, blocked (waiting for you), done or error. <code>-s</code> for one session, <code>--clear</code> to mark it seen.</td></tr>
           <tr><td><code>swarmctl wait -s agent --until blocked,done</code></td><td>Wait until a program needs you or finishes.</td></tr>
-          <tr><td><code>swarmctl agents install</code></td><td>Have Claude Code and Codex report when they're working, waiting for you or done (see <a href="#program-status">Program status</a>). <code>status</code> and <code>uninstall</code> too.</td></tr>
+          <tr><td><code>swarmctl agents install</code></td><td>Have Claude Code, Codex, OpenCode and Pi report when they're working, waiting for you or done (see <a href="#program-status">Program status</a>). <code>status</code> and <code>uninstall</code> too.</td></tr>
           <tr><td><code>swarmctl ports</code></td><td>TCP ports that programs in sessions listen on, such as a development server, with the program and whether it listens on localhost only. <code>-s</code> for one session. In the app, Go to Anything (⌘P) offers to open them, forwarding the port first when the session is on another host.</td></tr>
           <tr><td><code>swarmctl grep 'disk full'</code></td><td>Find text in every session's output, output kept on disk included: the matching lines, newest first, under their session. Ignores case unless the text has a capital letter (<code>-i</code> and <code>-S</code> choose). <code>-s</code> for one session, <code>--max</code> for how many lines per session (up to 1,000). Exits 1 when nothing matches, and 2 when nothing matches and some sessions couldn't be searched (they're named).</td></tr>
           <tr><td><code>swarmctl events</code></td><td>Print changes as they happen: sessions created, exited or renamed, status, bells and notifications. One JSON object per line with <code>--json</code>.</td></tr>
@@ -563,12 +563,24 @@ listening: 1 handler, every session; Ctrl-C to stop</pre>
         ends "working" and "blocked"; "done" and "error" stay until the session is seen.
       </p>
       <p>
-        Claude Code and Codex report this way once they're set up: choose <strong>Swarm → Set Up Coding Agents…</strong>,
-        or run <code>swarmctl agents install</code>. It adds hooks to <code>~/.claude/settings.json</code> and a notify
-        program to <code>~/.codex/config.toml</code>, after backing up each file, and the app also sets up the hosts
-        you're connected to. Sessions then show Claude Code working, waiting for your permission (with its question) and
-        done, and Codex finishing a turn. Outside Swarm the agents work as before. <code>swarmctl agents status</code>{' '}
-        shows the setup and <code>swarmctl agents uninstall</code> removes it; add <code>--host</code> for a server.
+        To set up your coding agents, choose <strong>Swarm → Set Up Coding Agents…</strong> or run{' '}
+        <code>swarmctl agents install</code>. The app also sets up the hosts you're connected to. Sessions then show
+        each agent working, waiting for you and done, and keep its last reply, its token use and how to resume it:
+      </p>
+      <table>
+        <thead><tr><th>Agent</th><th>What it adds</th><th>Shows when it waits for</th></tr></thead>
+        <tbody>
+          <tr><td>Claude Code</td><td>Hooks in <code>~/.claude/settings.json</code></td><td>Your permission, with its question</td></tr>
+          <tr><td>Codex</td><td>A notify program in <code>~/.codex/config.toml</code></td><td>Your permission. Codex 0.163 or later says so itself; an older one shows only the end of each turn</td></tr>
+          <tr><td>OpenCode</td><td>A plugin, <code>~/.config/opencode/plugins/swarm.js</code></td><td>Your permission, with the command, or your answer to its question</td></tr>
+          <tr><td>Pi</td><td>An extension, <code>~/.pi/agent/extensions/swarm.ts</code></td><td>Your answer in a dialog. Pi 1.1 or later says so itself; it asks for permission only if you've added an extension that does</td></tr>
+        </tbody>
+      </table>
+      <p>
+        Settings files are backed up first, and outside Swarm the agents work as before. Restart agents that are
+        already running. OpenCode needs about a minute to get ready for its first plugin; the setup has it do that in
+        the background, and until it's done OpenCode starts slowly. <code>swarmctl agents status</code> shows the setup and <code>swarmctl agents uninstall</code> removes it;
+        add <code>--host</code> for a server.
       </p>
       <p>From a script, one line reports a state, with the message in base64:</p>
       <pre class="term">status() &#123; printf '\e]7501;state=%s:msg=%s\e\\' "$1" "$(printf '%s' "$2" | base64 | tr -d '\n')"; &#125;

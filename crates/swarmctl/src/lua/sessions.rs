@@ -292,6 +292,7 @@ pub fn install(lua: &Lua, tbl: &Table, st0: &Shared, conn0: &Rc<Conn>) -> mlua::
                             "app": status.app_of(r),
                             "title": r.title,
                             "msg": r.msg,
+                            "updated_ms": r.updated_ms,
                         })
                     });
                     let j = serde_json::json!({

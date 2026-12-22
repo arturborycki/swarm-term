@@ -267,6 +267,10 @@ impl Session {
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("SWARM_SESSION_ID", id);
+        // Atuin's shell setup would otherwise swap this shell for its own pty
+        // proxy running a new one, which loses what Swarm typed into it to set
+        // it up. Its history and search work as before.
+        cmd.env("ATUIN_PTY_PROXY_FAILED", "1");
         for (k, v) in &opts.env {
             cmd.env(k, v);
         }

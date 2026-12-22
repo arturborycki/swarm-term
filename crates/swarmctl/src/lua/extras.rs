@@ -777,8 +777,10 @@ function swarm.find(o)
 end
 
 -- ---- Coding agents ----
--- What Swarm knows about an agent: its command, and the keys that approve a prompt and stop it.
-local agents = { claude = { approve = { "enter" } }, codex = { approve = { "y" } } }
+-- What Swarm knows about an agent: its command, the option it takes a task with (the first
+-- argument when nil), and the keys that approve a prompt and stop it. Pi asks for permission only
+-- through its extensions, each in its own way, so no key is known to approve.
+local agents = { claude = { approve = { "enter" } }, codex = { approve = { "y" } }, opencode = { approve = { "enter" }, prompt = "--prompt" } }
 local agent_states = { blocked = "waiting", working = "working", done = "done", error = "error", idle = "idle" }
 
 local agent = {}
@@ -811,7 +813,7 @@ function agent.define(o)
     return type(o[k]) == "table" and o[k] or { tostring(o[k]) }
   end
   local known = agents[o.name] or {}
-  agents[o.name] = { command = o.command or known.command, approve = keys("approve") or known.approve, stop = keys("stop") or known.stop }
+  agents[o.name] = { command = o.command or known.command, approve = keys("approve") or known.approve, stop = keys("stop") or known.stop, prompt = known.prompt }
   local apps = o.app or o.name
   for _, app in ipairs(type(apps) == "table" and apps or { apps }) do raw.define_agent(tostring(app), o.name) end
 end
@@ -970,11 +972,13 @@ function agent.start(o)
   for _, a in ipairs(o.args or {}) do table.insert(words, q(a)) end
   if o.prompt then
     local prompt = trim(o.prompt)
+    local option = (agents[kind] or {}).prompt
+    option = option and option .. "=" or ""
     -- A command line is one line: printf puts the others back.
     if prompt:find("\n", 1, true) then
       prompt = prompt:gsub("\r", ""):gsub("\\", "\\\\"):gsub("\n", "\\n")
-      table.insert(words, '"$(printf %b ' .. q(prompt) .. ')"')
-    else table.insert(words, q(prompt)) end
+      table.insert(words, option .. '"$(printf %b ' .. q(prompt) .. ')"')
+    else table.insert(words, option .. q(prompt)) end
   end
   local line = table.concat(words, " ")
   -- The setup runs in the session, where its output can be seen; the agent starts if it worked.
@@ -1019,6 +1023,16 @@ function agent.last_reply(session)
   local s = swarm.session(session)
   if not s then return nil, "no such session" end
   local info = raw.agent_info(s.id)
+  -- An agent that says itself that it's done may do so a moment before its reply is stored.
+  local st = swarm.status(s.id)
+  local h = st and st.headline
+  if h and h.state == "done" and h.updated_ms then
+    local function old() return not info or info.at_ms < h.updated_ms - 1000 end
+    while old() and os.time() * 1000 < h.updated_ms + 4000 do
+      swarm.sleep(0.1)
+      info = raw.agent_info(s.id)
+    end
+  end
   if not info then return nil, "no reply recorded yet (swarmctl agents install sets up the hooks)" end
   return info.reply, info
 end
@@ -1242,6 +1256,11 @@ function agent.drive(list, o)
     local max = o.max_approvals
     local yes = raw.agent_keys(ev.agent)
     if o.approve and yes and (not max or approvals < max) and approves(o.approve, ev, s) then
+      -- An agent says that it waits as it draws the prompt, and may not take a key that soon.
+      swarm.sleep(0.4)
+      local now = agent.state(s.id)
+      if now and finished[now.state] then return finish(s.id, now.state) end
+      if not now or now.state ~= "waiting" then return end
       approvals = approvals + 1
       swarm.log("info", "approved for " .. s.name .. ": " .. (ev.msg or ev.kind or "?"))
       swarm.send_key{ session = s.id, keys = yes }

@@ -240,7 +240,7 @@ warnings, so one file works with older and newer versions.
 
 With `swarmctl agents install` and `swarmctl daemon restore on`, a coding
 agent comes back after a reboot in the conversation it was in. When Claude
-Code or Codex reports to its session, the session's command to run again
+Code, Codex or OpenCode reports to its session, the session's command to run again
 becomes the agent's resume command, built from the agent's real command line:
 
 ```
@@ -261,7 +261,10 @@ a change to these settings applies from the agent's next conversation.
 | Agent | Resumed with |
 |---|---|
 | `claude` | `claude --resume <id>` |
-| `codex` | `codex resume <id>` (when Codex reports its thread id) |
+| `codex` | `codex resume <id>` |
+| `opencode` | `opencode --session <id>` |
+
+Pi and newer versions of Codex say themselves how to resume them, as below.
 
 ```lua
 swarm.set("resume.trust.claude.dir", "~/code")   -- only in projects under ~/code
@@ -595,13 +598,14 @@ end
 print(swarm.agent.last_reply(s.id))
 ```
 
-Claude Code and Codex report their state through the hooks `swarmctl agents
-install` sets up. [Other agents](#other-agents) count too when they report it
+Claude Code, Codex, OpenCode and Pi report their state, replies and token use
+once `swarmctl agents install` has set them up (their state alone comes from Codex
+0.163 and Pi 1.1 or later without it). [Other agents](#other-agents) count too when they report it
 themselves.
 
 | Call | Does |
 |---|---|
-| `swarm.agent.start{ agent, cwd, prompt, args, name, worktree, branch, base, path, group, meta, env, open, quiet }` | start `claude` (default), `codex` or another agent's command in a new session (group `agents`). With `worktree` (a name, or `true`) it first makes a git worktree beside the repository, `<repo>-<name>` on branch `swarm/<name>` (or `path`, `branch`, from `base`). The command line is typed into the shell once, not run again after a reboot. With `quiet = true` the session notifies only when the agent needs you or fails, not when it finishes. Returns the session. |
+| `swarm.agent.start{ agent, cwd, prompt, args, name, worktree, branch, base, path, group, meta, env, open, quiet }` | start `claude` (default), `codex`, `opencode`, `pi` or another agent's command in a new session (group `agents`). With `worktree` (a name, or `true`) it first makes a git worktree beside the repository, `<repo>-<name>` on branch `swarm/<name>` (or `path`, `branch`, from `base`). The command line is typed into the shell once, not run again after a reboot. With `quiet = true` the session notifies only when the agent needs you or fails, not when it finishes. Returns the session. |
 | `swarm.agent.finish(s[, opts])` | end the agent's session and take its worktree away (see [Worktrees](#worktrees)) |
 | `swarm.agent.changes(s)` | what it did in its worktree: the branch, its base, commits and uncommitted files |
 | `swarm.agent.merge(s[, opts])` | merge its branch into the one it started from and finish it (see [Worktrees](#worktrees)) |
@@ -610,7 +614,7 @@ themselves.
 | `swarm.agent.pr(s[, { title, body, base, draft }])` | push its branch and open a pull request with `gh`, or update the one it has |
 | `swarm.agent.race{ agents = { "claude", "codex" }, prompt, … }` | several agents on one task, each in its own worktree; `rivals(s)` are the others, and `keep(s)` merges one and deletes the others' work |
 | `swarm.agent.overlaps()` | by session id, the other agents that changed the same files: `{ name, session, files }` |
-| `swarm.agent.usage(s)` | tokens as of its last turn: `context`, `window` (Codex), `output`, `input`, `cached`, `model`, and a `summary` |
+| `swarm.agent.usage(s)` | tokens as of its last turn: `context`, `window` (Codex and Pi), `output`, `input`, `cached`, `model`, and a `summary` |
 | `swarm.agent.queue{ prompt, agent, cwd, name, here }` | add a task to the [queue](#the-queue); `queued()`, `unqueue(id)`, `start_queued(id)`, `run_queue()`, `pause_queue(on)` and `queue_paused()` work on it |
 | `swarm.agent.name_for(task[, cwd])` | a short name for a task, such as `fix-login-test`; with a folder (or `true`, this one), one not taken in that repository |
 | `swarm.agent.state([s])` | `agent`, `state`, `kind`, `msg`, or nil when no agent is there |
@@ -721,7 +725,7 @@ it's paused, is kept across restarts.
 
 Any program that reports its state with the [Program Status
 Protocol](https://swarm-term.com/docs/#program-status) (OSC 7501) can be
-followed like Claude Code. Swarm knows `opencode`, `gemini`, `cursor-agent`,
+followed like Claude Code. Swarm knows `gemini`, `cursor-agent`,
 `copilot`, `amp`, `aider` and `goose` by name, if they report, and takes
 whatever `swarm.agent.start{ agent = "…" }` started for an agent. For another
 one:
