@@ -2,8 +2,8 @@
 # repository meets Homebrew's notability rules. scripts/update-homebrew.sh sets
 # `version` and `sha256` after each release.
 cask "swarm" do
-  version "0.2.0"
-  sha256 "b1b1398fcc06dd51371889b425fecd48185cbf51aef1e42952e9385139f1e368"
+  version "0.2.1"
+  sha256 "e125c2e38443d46b56bf43b51bccd31ed9806edc412154a7df7c9368b7532a7b"
 
   url "https://github.com/arturborycki/swarm-term/releases/download/v#{version}/Swarm-#{version}.dmg"
   name "Swarm"
