@@ -12,7 +12,7 @@ fn temp_home(name: &str) -> PathBuf {
 }
 
 fn paths(home: &Path) -> Paths {
-    Paths { claude_dir: home.join(".claude"), codex_dir: home.join(".codex") }
+    Paths { claude_dir: home.join(".claude"), codex_dir: home.join(".codex"), opencode_dir: home.join(".config/opencode"), pi_dir: home.join(".pi/agent") }
 }
 
 const EXE: &str = "/Applications/Swarm.app/Contents/MacOS/swarmctl";
@@ -119,8 +119,9 @@ fn codex_notify_is_added_once_and_never_replaces_another() {
 fn agents_not_installed_are_skipped() {
     let home = temp_home("none");
     let outcome = install(&paths(&home), Path::new(EXE)).unwrap();
-    assert_eq!(outcome, vec![("Claude Code", "not installed, skipped".to_string()), ("Codex", "not installed, skipped".to_string())]);
-    assert!(!home.join(".claude").exists());
+    let skipped = |agent| (agent, "not installed, skipped".to_string());
+    assert_eq!(outcome, [skipped("Claude Code"), skipped("Codex"), skipped("OpenCode"), skipped("Pi")]);
+    assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0);
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -171,4 +172,132 @@ fn kernel_argument_lists_keep_each_argument_whole() {
     assert_eq!(parse_procargs2(&empty).unwrap(), ["x", ""], "an empty argument stays");
     assert_eq!(parse_procargs2(&[1, 0]), None);
     assert_eq!(parse_procargs2(&0i32.to_ne_bytes()), None);
+}
+
+#[test]
+fn opencode_events_become_reports() {
+    let report = |event: serde_json::Value| opencode_report(&event).map(|r| (r.state, r.kind, r.msg));
+    assert_eq!(report(json!({"event": "working"})), Some(("working", None, None)));
+    let waiting = json!({"event": "waiting", "kind": "permission", "message": "bash: npm test"});
+    assert_eq!(report(waiting), Some(("blocked", Some("permission"), Some("bash: npm test".into()))));
+    assert_eq!(report(json!({"event": "waiting", "kind": "question"})), Some(("blocked", Some("question"), None)));
+    assert_eq!(report(json!({"event": "done", "reply": "\nFixed.\nDetails"})), Some(("done", None, Some("Fixed.".into()))));
+    assert_eq!(report(json!({"event": "exit"})), Some(("clear", None, None)));
+    assert_eq!(report(json!({"event": "other"})), None);
+}
+
+#[test]
+fn an_agent_that_reports_itself_is_left_to_it() {
+    let record = |id: &str, app: &str, state, msg: Option<&str>| swarm_proto::StatusRecord {
+        id: id.into(),
+        state,
+        kind: None,
+        progress: None,
+        app: Some(app.into()),
+        title: None,
+        msg: msg.map(str::to_string),
+        updated_ms: 1,
+    };
+    let itself = |app: &str, records| reports_itself(app, &ProgramStatus { records, ..Default::default() });
+    use StatusState::*;
+    assert!(itself("codex", vec![record("", "codex", Working, None)]));
+    assert!(itself("codex", vec![record("", "codex", Done, None)]));
+    assert!(!itself("codex", vec![record("", "codex", Done, Some("All tests pass."))]), "this hook's own report");
+    assert!(!itself("codex", vec![record("", "make", Working, None)]));
+    assert!(!itself("codex", vec![]));
+    assert!(!itself("opencode", vec![record("", "opencode", Working, None)]), "the plugin's own report");
+    assert!(itself("opencode", vec![record("", "opencode", Idle, None)]));
+    assert!(itself("opencode", vec![record("", "opencode", Working, None), record("ses_1", "opencode", Working, None)]));
+}
+
+#[test]
+fn codex_events_from_its_server_and_its_helpers_are_told_apart() {
+    let argv = |s: &str| s.split(' ').map(str::to_string).collect::<Vec<_>>();
+    assert!(is_codex_server(&argv("/h/.codex/packages/app-server-daemon/releases/0.179.0/bin/codex app-server --listen unix:// --managed-daemon")));
+    assert!(!is_codex_server(&argv("codex --model o3")));
+    assert!(!is_codex_server(&argv("swarmctl agent-hook codex app-server")));
+
+    assert!(is_helper_rollout(r#"{"type":"session_meta","payload":{"id":"x","source":{"subagent":{"thread_spawn":{}}}}}"#));
+    assert!(!is_helper_rollout(r#"{"type":"session_meta","payload":{"id":"x","source":"cli"}}"#));
+    assert!(!is_helper_rollout("not JSON"));
+}
+
+#[test]
+fn a_session_says_which_codex_conversation_it_has() {
+    let info = |argv: &[&str]| {
+        let record = swarm_proto::ResumeRecord { argv: argv.iter().map(|a| a.to_string()).collect(), cwd: None, needs_cwd: false };
+        SessionInfo { ui: [(swarm_proto::META_RESUME.to_string(), record.encode().unwrap())].into(), ..session_info() }
+    };
+    assert_eq!(codex_conversation(&info(&["/opt/homebrew/bin/codex", "resume", "t1", "--no-daemon"])).as_deref(), Some("t1"));
+    assert_eq!(codex_conversation(&info(&["pi", "--session", "t1"])), None);
+    assert_eq!(codex_conversation(&session_info()), None);
+}
+
+#[test]
+fn add_ons_are_added_kept_up_to_date_and_removed() {
+    let home = temp_home("addons");
+    let p = paths(&home);
+    for dir in [&p.opencode_dir, &p.pi_dir] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let files = [p.opencode_dir.join("plugins/swarm.js"), p.pi_dir.join("extensions/swarm.ts")];
+    assert_eq!(status(&p).unwrap()[2].1, "doesn't report to Swarm yet");
+    install(&p, Path::new("/old/swarmctl")).unwrap();
+    install(&p, Path::new("/a \"b\"/swarmctl")).unwrap();
+    for f in &files {
+        let text = std::fs::read_to_string(f).unwrap();
+        assert!(text.contains(r#"const SWARMCTL = "/a \"b\"/swarmctl""#), "{text}");
+        assert!(!text.contains("@SWARMCTL@") && !text.contains("/old/"));
+    }
+    assert!(status(&p).unwrap()[2..].iter().all(|(_, s)| s == "reports to Swarm"));
+    uninstall(&p).unwrap();
+    assert!(files.iter().all(|f| !f.exists()));
+
+    // A file of the user's own that has the name stays as it is.
+    std::fs::write(&files[0], "export const Mine = 1").unwrap();
+    assert!(install(&p, Path::new(EXE)).unwrap()[2].1.contains("not changed"));
+    assert_eq!(uninstall(&p).unwrap()[2].1, "nothing to remove");
+    assert_eq!(std::fs::read_to_string(&files[0]).unwrap(), "export const Mine = 1");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn opencode_is_prepared_only_when_it_has_the_plugin_and_not_the_packages() {
+    let home = temp_home("prepare");
+    let p = paths(&home);
+    assert!(!prepare_opencode(&p), "OpenCode isn't there");
+    std::fs::create_dir_all(p.opencode_dir.join("plugins")).unwrap();
+    std::fs::write(p.opencode_dir.join("plugins/swarm.js"), "export const Mine = 1").unwrap();
+    assert!(!prepare_opencode(&p), "the plugin isn't Swarm's");
+
+    std::fs::create_dir_all(p.opencode_dir.join("node_modules/@opencode-ai/plugin")).unwrap();
+    assert!(!has_plugin_packages(&p.opencode_dir), "an install that didn't finish");
+    std::fs::write(p.opencode_dir.join("package-lock.json"), "{}").unwrap();
+    assert!(has_plugin_packages(&p.opencode_dir));
+    std::fs::remove_file(p.opencode_dir.join("plugins/swarm.js")).unwrap();
+    install(&p, Path::new(EXE)).unwrap();
+    assert!(!prepare_opencode(&p), "everything is there");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+fn session_info() -> SessionInfo {
+    SessionInfo {
+        id: "s1".into(),
+        name: None,
+        title: String::new(),
+        cwd: None,
+        command: vec!["/bin/zsh".into()],
+        pid: 1,
+        foreground: None,
+        state: swarm_proto::SessionState::Running,
+        created_ms: 0,
+        last_output_ms: 0,
+        last_input_ms: 0,
+        size: serde_json::from_value(json!({"cols": 80, "rows": 24, "xpixel": 0, "ypixel": 0})).unwrap(),
+        clients: vec![],
+        ui: Default::default(),
+        buffer_start: 0,
+        buffer_end: 0,
+        alt_screen: false,
+    }
 }

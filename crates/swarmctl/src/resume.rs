@@ -102,6 +102,31 @@ pub const RULES: &[Rule] = &[
             ("--last", Drop),
         ],
     },
+    // A coming version says itself how to resume it, which counts more. Pi does already.
+    Rule {
+        agent: "opencode",
+        command: &["opencode", "--session", "{id}"],
+        flags: &[
+            ("--model", KeepValue),
+            ("-m", KeepValue),
+            ("--agent", KeepValue),
+            ("--auto", Keep),
+            ("--mini", Keep),
+            ("--pure", Keep),
+            ("--print-logs", Keep),
+            ("--log-level", KeepValue),
+            ("--port", KeepValue),
+            ("--hostname", KeepValue),
+            ("--mdns", Keep),
+            ("--mdns-domain", KeepValue),
+            ("--prompt", DropValue),
+            ("--session", DropValue),
+            ("-s", DropValue),
+            ("--continue", Drop),
+            ("-c", Drop),
+            ("--fork", Drop),
+        ],
+    },
 ];
 
 /// What the user's settings say about resuming (`swarm.set("resume.…", …)` in init.lua).
@@ -312,6 +337,14 @@ mod tests {
         assert!(command("claude", &argv("sandbox-exec claude"), ID, None, &t, "/h").is_none());
         assert!(command("claude", &argv("claude"), "x; rm -rf /", None, &t, "/h").is_none());
         assert!(command("aider", &argv("aider"), ID, None, &t, "/h").is_none());
+    }
+
+    #[test]
+    fn opencode_resumes_its_session_without_the_task() {
+        let t = Trust::default();
+        let c = command("opencode", &argv("opencode -m a/b --prompt=fix --session old"), "ses_1", None, &t, "/h");
+        assert_eq!(c.unwrap(), "opencode --session ses_1 -m a/b");
+        assert!(command("opencode", &argv("opencode --unknown"), "ses_1", None, &t, "/h").is_none());
     }
 
     #[test]

@@ -73,11 +73,11 @@ const sizes = '(max-width: 800px) 100vw, 720px';
   <h2 id="setup">Set up once</h2>
   <p>
     Swarm doesn't come with an agent. It runs the ones you have installed, with your own account, and only needs them to
-    say what they're doing. For Claude Code and Codex, choose <strong>Swarm → Set Up Coding Agents…</strong>, or run:
+    say what they're doing. For Claude Code, Codex, OpenCode and Pi, choose <strong>Swarm → Set Up Coding Agents…</strong>, or run:
   </p>
   <pre class="term"><span class="p">$</span> swarmctl agents install</pre>
   <p>
-    That adds hooks to their settings, after backing the files up. From then on a tab can show "working", "needs you:
+    That adds a hook, plugin or extension to each, after backing up the settings it changes. From then on a tab can show "working", "needs you:
     run npm install?" or "done" instead of a blinking cursor. Then turn on <strong>View → Agent Board</strong>.
   </p>
 
@@ -186,7 +186,7 @@ const sizes = '(max-width: 800px) 100vw, 720px';
   <h2 id="going">They don't stop when you do</h2>
   <p>
     Swarm's sessions belong to a small daemon, not to the window. Close the tab, quit the app or install an update, and
-    the agents carry on. After a reboot, Claude Code and Codex can come back in the conversation they were in. Swarm
+    the agents carry on. After a reboot, Claude Code, Codex, OpenCode and Pi can come back in the conversation they were in. Swarm
     offers that once <code>swarmctl daemon restore on</code> is set.
   </p>
   <p>
@@ -216,8 +216,8 @@ const sizes = '(max-width: 800px) 100vw, 720px';
       run your tests again after merging.
     </li>
     <li>
-      <strong>Codex says less.</strong> It reports when a turn is finished, but not when it wants permission, so for
-      that you still look at its tab.
+      <strong>Agents ask differently.</strong> Codex says that it wants permission but not for what, so look at its tab
+      before you approve. Pi doesn't ask at all, unless you add an extension that does.
     </li>
     <li>
       <strong>Review, merge and the queue are for agents on your Mac.</strong> Agents on a server have the board, but you

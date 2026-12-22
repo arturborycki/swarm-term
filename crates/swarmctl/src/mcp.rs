@@ -150,7 +150,7 @@ return { matched = true, line = m.line, groups = m.groups }"#,
     },
     Tool {
         name: "list_agents",
-        description: "List the coding agents running in Swarm sessions (Claude Code, Codex): session, state (working, waiting, done…), what they wait for, their worktree and branch.",
+        description: "List the coding agents running in Swarm sessions (Claude Code, Codex, OpenCode, Pi): session, state (working, waiting, done…), what they wait for, their worktree and branch.",
         schema: || json!({ "type": "object", "properties": {} }),
         lua: r#"return swarm.agent.list()"#,
     },

@@ -216,6 +216,7 @@ const AGENTS: &[(&str, &str)] = &[
     ("claude", "claude"),
     ("codex", "codex"),
     ("opencode", "opencode"),
+    ("pi", "pi"),
     ("gemini-cli", "gemini"),
     ("gemini", "gemini"),
     ("cursor-agent", "cursor-agent"),

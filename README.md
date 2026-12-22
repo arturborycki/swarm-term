@@ -28,7 +28,7 @@ brew install --cask arturborycki/swarm/swarm
 
 - **Persistent tabs:** sessions belong to `swarmd`, not to the app, so they
   survive the app quitting, crashing or updating.
-- **AI coding agents keep working:** Claude Code, Codex and other agents
+- **AI coding agents keep working:** Claude Code, Codex, OpenCode, Pi and others
   started in a tab keep running when you close it or quit the app; on a
   server they also keep going while your Mac sleeps.
 - **A branch and a tab per task:** File → New Agent… (⌃⌘A), or `swarmctl agent
@@ -59,8 +59,8 @@ brew install --cask arturborycki/swarm/swarm
   can come back with their command running again, coding agents in their
   conversation, and programs that support it (OSC 7577) where they were.
 - **An inbox for your agents:** the menu bar icon lists every session that
-  needs you, on every host; a notification opens its session, and when Claude
-  Code asks for permission, "Allow Once" answers it without switching apps.
+  needs you, on every host; a notification opens its session, and when Claude Code or
+  OpenCode asks for permission, "Allow Once" answers it without switching apps.
   View → Agent Board lists the agents on this Mac and your hosts beside your
   sessions, with Approve and Stop.
 - **Watch, share, export:** watch any session read-only, let another user on
@@ -156,7 +156,7 @@ Other commands: `swarmctl rename`, `kill`, `rm`, `info`, `meta`, `dump`,
 `swarmctl status` shows what programs report about themselves (the
 Program Status Protocol, OSC 7501, plus bells, notifications and progress), `wait --until blocked,done`
 waits for a program to need you, and `swarmctl events` streams changes. `swarmctl agents install`
-has Claude Code and Codex report their state through hooks. `swarmctl ports` lists the
+has Claude Code, Codex, OpenCode and Pi report their state, replies and token use. `swarmctl ports` lists the
 ports programs in sessions listen on, such as a dev server, and `swarmctl grep <text>` finds text in
 every session's output. `swarmctl up <layout>` starts a layout, `swarmctl watch` and `swarmctl share`
 watch sessions read-only (yours, or one shared with another local user), `swarmctl record` and

@@ -154,7 +154,7 @@ A card has the agent's state, what it was asked to do, the end of its screen as 
 
 - **Approve** types the agent's approving key with `Request::Write`, without attaching or resizing. The card shows the prompt itself. Just before sending, the app checks that the session is still blocked with the same record and shows the same screen; otherwise it refuses and shows what's there now. A late tap can't approve something else.
 - **Reply** types text, as a paste when it has several lines, then Return. Other questions get 1, 2, 3, arrows and Return, for menus.
-- **Which keys approve** is a table here too (`agents.rs`: Return for Claude Code, `y` for Codex). It has to match the one in `swarmctl`. Other agents, also those added with `swarm.agent.define`, get no Approve button.
+- **Which keys approve** is a table here too (`agents.rs`: Return for Claude Code and OpenCode, `y` for Codex). It has to match the one in `swarmctl`. Other agents, also those added with `swarm.agent.define`, get no Approve button. Pi asks only through its extensions, each in its own way, so it has none either.
 - No "approve all", and no approval from a notification without showing the prompt.
 
 ### Agents: start, review, merge

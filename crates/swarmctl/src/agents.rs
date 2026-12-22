@@ -1,16 +1,22 @@
 //! Coding agents report their state to Swarm.
 //!
-//! `swarmctl agents install` adds hooks to Claude Code (`~/.claude/settings.json`) and a notify
-//! program to Codex (`~/.codex/config.toml`) that run `swarmctl agent-hook`. That command turns
-//! the agent's event into a Program Status Protocol report (OSC 7501) written to the session's
-//! terminal, so the session shows the agent working, waiting for you or done. Outside a Swarm
-//! session it does nothing, so the agents work as before in other terminals.
+//! `swarmctl agents install` adds hooks to Claude Code (`~/.claude/settings.json`), a notify
+//! program to Codex (`~/.codex/config.toml`), a plugin to OpenCode and an extension to Pi, which
+//! run `swarmctl agent-hook`. That command turns the agent's event into a Program Status Protocol
+//! report (OSC 7501) written to the session's terminal, so the session shows the agent working,
+//! waiting for you or done, and keeps its reply, its token use and how to resume it. Outside a
+//! Swarm session it does nothing, so the agents work as before in other terminals.
+//!
+//! Codex (since 0.163), Pi (since 1.1) and coming versions of OpenCode send OSC 7501 themselves.
+//! Theirs is the better report then, and the hook leaves it alone (`reports_itself`).
 
+use std::future::Future;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde_json::{Map, Value, json};
+use swarm_proto::{ProgramStatus, SessionInfo, StatusState};
 
 /// Marks the hooks this command manages, so installing twice changes nothing and uninstalling
 /// removes only them.
@@ -85,6 +91,33 @@ pub fn codex_report(event: &Value) -> Option<Report> {
     }
 }
 
+/// What an event of Swarm's own OpenCode plugin (`opencode-plugin.js`) means, if anything.
+pub fn opencode_report(event: &Value) -> Option<Report> {
+    let text = |k: &str| event.get(k).and_then(Value::as_str).map(str::to_string);
+    let report = |state, kind, msg| Some(Report { state, kind, app: "opencode", msg });
+    match event.get("event").and_then(Value::as_str)? {
+        "working" => report("working", None, None),
+        "waiting" if text("kind").as_deref() == Some("permission") => report("blocked", Some("permission"), text("message")),
+        "waiting" => report("blocked", Some("question"), text("message")),
+        "done" => report("done", None, text("reply").map(|t| first_line(&t))),
+        "error" => report("error", None, text("message")),
+        "idle" | "exit" => report("clear", None, None),
+        _ => None,
+    }
+}
+
+/// Whether `status` has a report that the agent `app` made itself, rather than this hook for it.
+fn reports_itself(app: &str, status: &ProgramStatus) -> bool {
+    let root = status.records.iter().find(|r| r.id.is_empty() && r.app.as_deref() == Some(app));
+    match app {
+        // Of Codex, this hook only knows that a turn is done, with the reply as the message.
+        "codex" => root.is_some_and(|r| r.state != StatusState::Done || r.msg.is_none()),
+        // OpenCode has a record for each of its sessions, and says when it's idle.
+        "opencode" => root.is_some_and(|r| r.state == StatusState::Idle) || status.records.iter().any(|r| !r.id.is_empty() && status.app_of(r) == Some(app)),
+        _ => false,
+    }
+}
+
 /// `swarmctl agent-setup <agent> <command>`: runs the command that prepares an agent's worktree
 /// and returns its status. The session shows it as the agent working, or failed.
 pub fn run_setup(agent: &str, command: &str) -> i32 {
@@ -111,13 +144,16 @@ pub fn run_setup(agent: &str, command: &str) -> i32 {
 /// `swarmctl agent-hook <agent> [json]`: reports the event to the session's terminal. Never
 /// fails, so a problem here can't get in the agent's way.
 pub fn run_hook(agent: &str, arg: Option<&str>) {
-    if std::env::var_os("SWARM_SESSION_ID").is_none() {
+    let here = std::env::var("SWARM_SESSION_ID").ok();
+    // One server of Codex's runs the turns of all its windows, and this with them.
+    let shared = agent == "codex" && runs_in_codex_server();
+    if here.is_none() && !shared {
         return;
     }
     let event: Option<Value> = match agent {
-        "claude" => {
+        "claude" | "opencode" | "pi" => {
             let mut input = String::new();
-            if std::io::stdin().take(1 << 20).read_to_string(&mut input).is_err() {
+            if std::io::stdin().take(4 << 20).read_to_string(&mut input).is_err() {
                 return;
             }
             serde_json::from_str(&input).ok()
@@ -126,24 +162,117 @@ pub fn run_hook(agent: &str, arg: Option<&str>) {
         _ => None,
     };
     let Some(event) = event else { return };
+    if agent == "codex" && !is_codex_conversation(&event) {
+        return;
+    }
+    let session = if shared { codex_session(&event) } else { here };
+    let Some(session) = session else { return };
     // Before the report: whoever waits for "done" reads the reply next.
-    remember_reply(agent, &event);
+    remember_reply(agent, &event, &session);
     let report = match agent {
         "claude" => claude_report(&event),
-        _ => codex_report(&event),
+        "codex" if !shared => codex_report(&event),
+        "opencode" => opencode_report(&event),
+        _ => None, // It says so itself.
     };
-    if let Some(report) = report {
+    if let Some(report) = report.filter(|r| agent == "claude" || !status_of(&session).is_some_and(|s| reports_itself(r.app, &s))) {
         if let Ok(mut tty) = std::fs::OpenOptions::new().write(true).open("/dev/tty") {
             let _ = tty.write_all(report.sequence().as_bytes());
         }
     }
-    remember_resume(agent, &event);
-    remember_usage(agent, &event);
+    if !shared {
+        remember_resume(agent, &event, &session);
+    }
+    remember_usage(agent, &event, &session);
+}
+
+/// Runs `f` with a connection to the daemon, for a few seconds at most. Doesn't start one: a hook
+/// may run outside Swarm.
+fn with_daemon<T, F: Future<Output = Result<T>>>(f: impl FnOnce(swarm_client::Client) -> F) -> Option<T> {
+    std::os::unix::net::UnixStream::connect(swarm_proto::paths::daemon_socket(&swarm_proto::paths::runtime_dir())).ok()?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
+    let limit = std::time::Duration::from_secs(4);
+    let all = async { f(swarm_client::Client::connect_local("swarmctl agent-hook").await?).await };
+    rt.block_on(async { tokio::time::timeout(limit, all).await }).ok()?.ok()
+}
+
+fn status_of(session: &str) -> Option<ProgramStatus> {
+    with_daemon(|client| async move { Ok(client.status().await?.into_iter().find(|(id, _)| id == session).map(|(_, s)| s)) })?
+}
+
+/// Whether Codex's background server started this, rather than the Codex in a session. What the
+/// environment says is then about the session that happened to start the server.
+fn runs_in_codex_server() -> bool {
+    let mut pid = std::process::id();
+    for _ in 0..6 {
+        let Some((parent, argv)) = process_info(pid) else { return false };
+        if is_codex_server(&argv) {
+            return true;
+        }
+        pid = parent;
+    }
+    false
+}
+
+fn is_codex_server(argv: &[String]) -> bool {
+    argv.first().is_some_and(|p| p.rsplit('/').next() == Some("codex")) && argv.iter().skip(1).any(|a| a == "app-server")
+}
+
+/// Whether the event is from a conversation with the user. Codex also has turns of its own, which
+/// it keeps no record of (it has one write the conversation's title), and those of helper agents.
+fn is_codex_conversation(event: &Value) -> bool {
+    let Some((id, _, _)) = resume_info("codex", event) else { return true };
+    // The record may still be on its way to the disk.
+    for wait in [0, 100, 300, 600] {
+        std::thread::sleep(std::time::Duration::from_millis(wait));
+        if let Some(path) = codex_rollout(&id) {
+            let mut first = String::new();
+            let read = std::fs::File::open(path).and_then(|f| std::io::BufRead::read_line(&mut std::io::BufReader::new(f), &mut first));
+            return read.is_err() || !is_helper_rollout(&first);
+        }
+    }
+    false
+}
+
+/// Whether a conversation's record, by its first line, is that of a helper agent.
+fn is_helper_rollout(first: &str) -> bool {
+    serde_json::from_str::<Value>(first).is_ok_and(|v| v.pointer("/payload/source/subagent").is_some())
+}
+
+/// The session whose Codex has the event's conversation open: the one where it told the terminal
+/// how to resume it (OSC 7577). It does so when the first turn has ended, so perhaps not just yet.
+fn codex_session(event: &Value) -> Option<String> {
+    let (id, cwd, _) = resume_info("codex", event)?;
+    with_daemon(|client| async move {
+        for _ in 0..20 {
+            if let Some(s) = client.list().await?.iter().find(|s| codex_conversation(s).as_deref() == Some(&id)) {
+                return Ok(Some(s.id.clone()));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        // Not every Codex says so. Where there's only one it could be, it's that one.
+        let status = client.status().await?;
+        let runs_codex = |s: &SessionInfo| status.iter().any(|(id, st)| *id == s.id && reports_itself("codex", st));
+        let list = client.list().await?;
+        let mut could = list.iter().filter(|s| s.is_running() && runs_codex(s) && codex_conversation(s).is_none() && s.cwd == cwd);
+        Ok(match (could.next(), could.next()) {
+            (Some(s), None) => Some(s.id.clone()),
+            _ => None,
+        })
+    })?
+}
+
+/// The conversation that Codex in session `s` says it can resume.
+fn codex_conversation(s: &SessionInfo) -> Option<String> {
+    let record = swarm_proto::ResumeRecord::decode(s.ui.get(swarm_proto::META_RESUME)?)?;
+    let program = record.argv.first()?.rsplit('/').next()?;
+    (program == "codex" && record.argv.get(1).map(String::as_str) == Some("resume")).then(|| record.argv.get(2).cloned())?
 }
 
 /// What an agent used, from its own record of the conversation: the tokens in its context now,
 /// the size of that where it says, and those it wrote and read in all.
-#[derive(serde::Serialize, Debug, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
 pub struct Usage {
     pub model: Option<String>,
     pub context: u64,
@@ -226,28 +355,21 @@ const META_USAGE: &str = "agent.usage";
 const META_TURNS: &str = "agent.turns";
 
 /// When a turn ends, puts what the agent used so far in the session's metadata.
-fn remember_usage(agent: &str, event: &Value) {
+fn remember_usage(agent: &str, event: &Value, session: &str) {
     if !ends_turn(agent, event) {
         return;
     }
-    let Ok(session) = std::env::var("SWARM_SESSION_ID") else { return };
     let open = |p: &Path| std::fs::File::open(p).ok().map(std::io::BufReader::new);
     let usage = match agent {
         "claude" => event.get("transcript_path").and_then(Value::as_str).and_then(|p| claude_usage(open(Path::new(p))?)),
-        _ => resume_info(agent, event).and_then(|(id, _, _)| codex_usage(open(&codex_rollout(&id)?)?)),
+        "codex" => resume_info(agent, event).and_then(|(id, _, _)| codex_usage(open(&codex_rollout(&id)?)?)),
+        _ => event.get("usage").and_then(|u| serde_json::from_value::<Usage>(u.clone()).ok()),
     };
     let mut ui = std::collections::BTreeMap::from([(META_TURNS.to_string(), "1".to_string())]);
     if let Some(text) = usage.and_then(|u| serde_json::to_string(&u).ok()) {
         ui.insert(META_USAGE.to_string(), text);
     }
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
-    rt.block_on(async {
-        let fut = async {
-            let client = swarm_client::Client::connect_local("swarmctl agent-hook").await?;
-            client.set_meta(&session, swarm_proto::MetaUpdate { name: None, ui }).await
-        };
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), fut).await;
-    });
+    with_daemon(|client| async move { client.set_meta(session, swarm_proto::MetaUpdate { name: None, ui }).await });
 }
 
 /// Whether the event says that the agent's turn has ended.
@@ -255,6 +377,7 @@ fn ends_turn(agent: &str, event: &Value) -> bool {
     match agent {
         "claude" => event.get("hook_event_name").and_then(Value::as_str) == Some("Stop"),
         "codex" => event.get("type").and_then(Value::as_str) == Some("agent-turn-complete"),
+        "opencode" | "pi" => event.get("event").and_then(Value::as_str) == Some("done"),
         _ => false,
     }
 }
@@ -271,6 +394,7 @@ pub fn last_reply(agent: &str, event: &Value) -> Option<String> {
             let path = event.get("transcript_path").and_then(Value::as_str)?;
             last_text_in_transcript(Path::new(path))
         }
+        "opencode" | "pi" => event.get("reply").and_then(Value::as_str).map(str::to_string),
         _ => None,
     }
 }
@@ -304,11 +428,10 @@ pub fn last_text_in_transcript(path: &Path) -> Option<String> {
 }
 
 /// Saves what scripts read with `swarm.agent.last_reply`: `<runtime dir>/agent-<session>.json`.
-fn remember_reply(agent: &str, event: &Value) {
+fn remember_reply(agent: &str, event: &Value, session: &str) {
     if !ends_turn(agent, event) {
         return;
     }
-    let Ok(session) = std::env::var("SWARM_SESSION_ID") else { return };
     let Some(reply) = last_reply(agent, event) else { return };
     let (conversation, cwd) = resume_info(agent, event).map(|(id, cwd, _)| (Some(id), cwd)).unwrap_or((None, None));
     let at_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
@@ -331,6 +454,12 @@ pub fn resume_info(agent: &str, event: &Value) -> Option<(String, Option<String>
             Some((s("session_id")?, s("cwd"), ended))
         }
         "codex" => Some((s("thread-id").or_else(|| s("thread_id"))?, s("cwd"), false)),
+        "opencode" => {
+            let ended = s("event").as_deref() == Some("exit");
+            // Which conversation it was doesn't matter once OpenCode is gone.
+            Some((s("session_id").or_else(|| ended.then(String::new))?, s("cwd"), ended))
+        }
+        "pi" => Some((s("session_id")?, s("cwd"), false)),
         _ => None,
     }
 }
@@ -338,9 +467,11 @@ pub fn resume_info(agent: &str, event: &Value) -> Option<(String, Option<String>
 /// Keeps the session's "run again after a reboot" command pointing at the agent's
 /// conversation (see `resume.rs`), and clears it when the conversation ends. A command the
 /// user set is left alone.
-fn remember_resume(agent: &str, event: &Value) {
+fn remember_resume(agent: &str, event: &Value, session: &str) {
+    if !crate::resume::RULES.iter().any(|r| r.agent == agent) {
+        return; // It tells the terminal itself.
+    }
     let Some((id, cwd, ended)) = resume_info(agent, event) else { return };
-    let Ok(session) = std::env::var("SWARM_SESSION_ID") else { return };
     let marker = swarm_proto::paths::runtime_dir().join(format!("resume-{session}"));
     // `<conversation id>\n<command>` as last stored. Hooks run on every prompt and tool call:
     // once this conversation's command is stored, nothing more is looked up until it changes.
@@ -360,26 +491,24 @@ fn remember_resume(agent: &str, event: &Value) {
         let trust = crate::resume::Trust::from_settings(&resume_settings());
         crate::resume::command(agent, &argv, &id, cwd.as_deref(), &trust, &home).unwrap_or_default()
     };
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
-    let done = rt.block_on(async {
-        let fut = async {
-            let client = swarm_client::Client::connect_local("swarmctl agent-hook").await?;
+    let stored = with_daemon(|client| {
+        let wanted = wanted.clone();
+        async move {
             let list = client.list().await?;
-            let Some(s) = list.iter().find(|s| s.id == session) else { return anyhow::Ok(false) };
+            let Some(s) = list.iter().find(|s| s.id == session) else { return Ok(false) };
             let by = s.ui.get(META_RESTART_BY).map(String::as_str);
             let current = s.ui.get(swarm_proto::META_RESTART).map(String::as_str).unwrap_or("");
             if !current.is_empty() && by != Some(agent) {
                 return Ok(true); // The user's own command.
             }
             let mut ui = std::collections::BTreeMap::new();
-            ui.insert(swarm_proto::META_RESTART.to_string(), wanted.clone());
             ui.insert(META_RESTART_BY.to_string(), if wanted.is_empty() { String::new() } else { agent.to_string() });
-            client.set_meta(&session, swarm_proto::MetaUpdate { name: None, ui }).await?;
+            ui.insert(swarm_proto::META_RESTART.to_string(), wanted);
+            client.set_meta(session, swarm_proto::MetaUpdate { name: None, ui }).await?;
             Ok(true)
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(3), fut).await
+        }
     });
-    if matches!(done, Ok(Ok(true))) {
+    if stored == Some(true) {
         let _ = std::fs::write(&marker, format!("{id}\n{wanted}"));
     }
 }
@@ -401,16 +530,16 @@ pub(crate) fn resume_settings() -> std::collections::BTreeMap<String, Value> {
 }
 
 /// The agent's command line: the nearest ancestor of this hook that is the agent, if it runs
-/// straight under a shell.
+/// straight under a shell, or under the script npm installs to start it.
 fn agent_argv(agent: &str) -> Option<Vec<String>> {
     let mut pid = std::process::id();
     for _ in 0..6 {
         let (ppid, _) = process_info(pid)?;
         let (grand, argv) = process_info(ppid)?;
         if crate::resume::program_args(agent, &argv).is_some() {
-            let (_, parent_argv) = process_info(grand)?;
-            let parent = parent_argv.first()?;
-            return crate::resume::is_shell(parent).then_some(argv);
+            let (above, parent_argv) = process_info(grand)?;
+            let (_, parent_argv) = if crate::resume::program_args(agent, &parent_argv).is_some() { process_info(above)? } else { (above, parent_argv) };
+            return crate::resume::is_shell(parent_argv.first()?).then_some(argv);
         }
         pid = ppid;
     }
@@ -525,12 +654,20 @@ pub fn parse_procargs2(buf: &[u8]) -> Option<Vec<String>> {
 pub struct Paths {
     pub claude_dir: PathBuf,
     pub codex_dir: PathBuf,
+    pub opencode_dir: PathBuf,
+    pub pi_dir: PathBuf,
 }
 
 impl Paths {
     pub fn from_home() -> Result<Paths> {
         let home = PathBuf::from(std::env::var_os("HOME").context("HOME isn't set")?);
-        Ok(Paths { claude_dir: home.join(".claude"), codex_dir: home.join(".codex") })
+        let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute());
+        Ok(Paths {
+            claude_dir: home.join(".claude"),
+            codex_dir: home.join(".codex"),
+            opencode_dir: config.unwrap_or_else(|| home.join(".config")).join("opencode"),
+            pi_dir: home.join(".pi/agent"),
+        })
     }
 }
 
@@ -543,11 +680,134 @@ fn hook_command(exe: &Path, agent: &str) -> Vec<String> {
 }
 
 pub fn install(paths: &Paths, exe: &Path) -> Result<Outcome> {
-    Ok(vec![("Claude Code", install_claude(&paths.claude_dir, exe)?), ("Codex", install_codex(&paths.codex_dir, exe)?)])
+    let mut out = vec![("Claude Code", install_claude(&paths.claude_dir, exe)?), ("Codex", install_codex(&paths.codex_dir, exe)?)];
+    for a in add_ons(paths) {
+        out.push((a.agent, a.install(exe)?));
+    }
+    Ok(out)
 }
 
 pub fn uninstall(paths: &Paths) -> Result<Outcome> {
-    Ok(vec![("Claude Code", uninstall_claude(&paths.claude_dir)?), ("Codex", uninstall_codex(&paths.codex_dir)?)])
+    let mut out = vec![("Claude Code", uninstall_claude(&paths.claude_dir)?), ("Codex", uninstall_codex(&paths.codex_dir)?)];
+    for a in add_ons(paths) {
+        out.push((a.agent, a.uninstall()?));
+    }
+    Ok(out)
+}
+
+/// An agent that loads a file of Swarm's: the file is this command's alone.
+struct AddOn {
+    agent: &'static str,
+    /// The agent's folder, there once it's been used.
+    dir: PathBuf,
+    path: PathBuf,
+    text: &'static str,
+}
+
+fn add_ons(paths: &Paths) -> [AddOn; 2] {
+    [
+        AddOn { agent: "OpenCode", dir: paths.opencode_dir.clone(), path: paths.opencode_dir.join("plugins/swarm.js"), text: include_str!("opencode-plugin.js") },
+        AddOn { agent: "Pi", dir: paths.pi_dir.clone(), path: paths.pi_dir.join("extensions/swarm.ts"), text: include_str!("pi-extension.ts") },
+    ]
+}
+
+/// Before OpenCode first loads a plugin it installs what plugins need, and shows nothing for most of
+/// a minute. Has it do that now, in the background, if it's still to do. Returns whether it is.
+pub fn prepare_opencode(paths: &Paths) -> bool {
+    let [opencode, _] = add_ons(paths);
+    if !matches!(opencode.ours(), Ok(Some(true))) || has_plugin_packages(&opencode.dir) {
+        return false;
+    }
+    if let Err(e) = opencode_command(&opencode.dir).spawn() {
+        eprintln!("swarmctl: couldn't start opencode: {e}");
+    }
+    true
+}
+
+fn has_plugin_packages(dir: &Path) -> bool {
+    // The lock file is written last.
+    dir.join("node_modules/@opencode-ai/plugin").is_dir() && ["package-lock.json", "bun.lock"].iter().any(|f| dir.join(f).is_file())
+}
+
+/// `opencode debug config`, which loads the configuration, plugins included, and exits. It outlives
+/// this process, and is stopped if it uses far more processor time than it should need.
+fn opencode_command(dir: &Path) -> std::process::Command {
+    use std::os::unix::process::CommandExt;
+    // The app and ssh start this without the PATH of the user's shell.
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let usual = [home.join(".opencode/bin"), home.join(".local/bin"), home.join(".bun/bin"), "/opt/homebrew/bin".into(), "/usr/local/bin".into()];
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let folders: Vec<PathBuf> = std::env::split_paths(&path).chain(usual).collect();
+    let mut command = match folders.iter().map(|d| d.join("opencode")).find(|p| p.is_file()) {
+        Some(found) => {
+            let mut c = std::process::Command::new(found);
+            c.args(["debug", "config"]);
+            c
+        }
+        None => {
+            let mut c = std::process::Command::new(std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into()));
+            c.args(["-l", "-i", "-c", "opencode debug config"]);
+            c
+        }
+    };
+    if let Ok(path) = std::env::join_paths(&folders) {
+        command.env("PATH", path);
+    }
+    command.env("OPENCODE_DISABLE_AUTOUPDATE", "1").env_remove("SWARM_SESSION_ID").current_dir(dir);
+    command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    // SAFETY: both calls are async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            libc::setsid();
+            let limit = libc::rlimit { rlim_cur: 600, rlim_max: 600 };
+            libc::setrlimit(libc::RLIMIT_CPU, &limit);
+            Ok(())
+        });
+    }
+    command
+}
+
+impl AddOn {
+    /// Whether the file is there: `Some(false)` if it's someone else's.
+    fn ours(&self) -> Result<Option<bool>> {
+        if std::fs::symlink_metadata(&self.path).is_err() {
+            return Ok(None);
+        }
+        Ok(Some(read_text(&self.path)?.contains(MARK)))
+    }
+
+    fn install(&self, exe: &Path) -> Result<String> {
+        if !self.dir.is_dir() {
+            return Ok("not installed, skipped".to_string());
+        }
+        if self.ours()? == Some(false) {
+            return Ok(format!("{} is another file; not changed", self.path.display()));
+        }
+        // A JSON string is one in JavaScript too.
+        let text = self.text.replace("\"@SWARMCTL@\"", &serde_json::to_string(&exe.display().to_string())?);
+        if read_text(&self.path)? != text {
+            std::fs::create_dir_all(self.path.parent().unwrap_or(&self.dir)).with_context(|| format!("create the folder of {}", self.path.display()))?;
+            std::fs::write(&self.path, text).with_context(|| format!("write {}", self.path.display()))?;
+        }
+        Ok(format!("added {}", self.path.display()))
+    }
+
+    fn uninstall(&self) -> Result<String> {
+        if self.ours()? != Some(true) {
+            return Ok("nothing to remove".to_string());
+        }
+        std::fs::remove_file(&self.path).with_context(|| format!("remove {}", self.path.display()))?;
+        Ok(format!("removed {}", self.path.display()))
+    }
+
+    fn status(&self) -> Result<String> {
+        Ok(match self.ours()? {
+            _ if !self.dir.is_dir() => "not installed",
+            Some(true) => "reports to Swarm",
+            _ => "doesn't report to Swarm yet",
+        }
+        .to_string())
+    }
 }
 
 pub fn status(paths: &Paths) -> Result<Outcome> {
@@ -563,11 +823,15 @@ pub fn status(paths: &Paths) -> Result<Outcome> {
     } else {
         match codex_notify(&read_text(&paths.codex_dir.join("config.toml"))?) {
             Some(line) if line.contains(MARK) => "reports to Swarm".to_string(),
-            Some(_) => "has another notify program, so it doesn't report to Swarm".to_string(),
+            Some(_) => "has another notify program, so Swarm doesn't get its replies".to_string(),
             None => "doesn't report to Swarm yet".to_string(),
         }
     };
-    Ok(vec![("Claude Code", claude), ("Codex", codex)])
+    let mut out = vec![("Claude Code", claude), ("Codex", codex)];
+    for a in add_ons(paths) {
+        out.push((a.agent, a.status()?));
+    }
+    Ok(out)
 }
 
 fn install_claude(dir: &Path, exe: &Path) -> Result<String> {

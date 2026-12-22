@@ -268,7 +268,7 @@ struct NewAgentView: View {
     @State private var starting = false
     @State private var problem: String?
 
-    private static let known = ["claude", "codex", "opencode", "gemini", "cursor-agent", "copilot", "amp", "aider", "goose"]
+    private static let known = ["claude", "codex", "opencode", "pi", "gemini", "cursor-agent", "copilot", "amp", "aider", "goose"]
     private var connected: [HostConnection] { model.hosts.filter { $0.state == .connected } }
 
     var body: some View {

@@ -16,6 +16,7 @@ const AGENTS: &[(&str, &str)] = &[
     ("claude", "claude"),
     ("codex", "codex"),
     ("opencode", "opencode"),
+    ("pi", "pi"),
     ("gemini-cli", "gemini"),
     ("gemini", "gemini"),
     ("cursor-agent", "cursor-agent"),
@@ -26,7 +27,9 @@ const AGENTS: &[(&str, &str)] = &[
 ];
 
 /// The keys that approve a permission prompt, where that's known.
-const APPROVE: &[(&str, &[u8])] = &[("claude", b"\r"), ("codex", b"y")];
+const APPROVE: &[(&str, &[u8])] = &[("claude", b"\r"), ("codex", b"y"), ("opencode", b"\r")];
+/// The option an agent takes its task with, where it isn't the first argument.
+const TASK_OPTION: &[(&str, &str)] = &[("opencode", "--prompt=")];
 const STOP: &[u8] = b"\x1b";
 
 const FIND_CTL: &str = include_str!("find-ctl.sh");
@@ -196,11 +199,12 @@ fn command_line(agent: &str, task: &str) -> String {
     if task.is_empty() {
         return agent.into();
     }
+    let option = TASK_OPTION.iter().find(|(a, _)| *a == agent).map_or("", |(_, option)| option);
     if !task.contains('\n') {
-        return format!("{agent} {}", crate::ssh::quoted(&task));
+        return format!("{agent} {option}{}", crate::ssh::quoted(&task));
     }
     let escaped = task.replace('\\', "\\\\").replace('\n', "\\n");
-    format!("{agent} \"$(printf %b {})\"", crate::ssh::quoted(&escaped))
+    format!("{agent} {option}\"$(printf %b {})\"", crate::ssh::quoted(&escaped))
 }
 
 /// Text the user wrote, as it may be typed: line ends and tabs, and no other control characters.
@@ -501,6 +505,8 @@ mod tests {
         assert_eq!(command_line("claude", "it's $HOME\u{1b}[A"), r"claude 'it'\''s $HOME[A'");
         assert_eq!(command_line("codex", "one\\n\ntwo\n"), r#"codex "$(printf %b 'one\\n\ntwo')""#);
         assert_eq!(command_line("codex", " \n"), "codex");
+        assert_eq!(command_line("opencode", "fix it"), "opencode --prompt='fix it'");
+        assert_eq!(command_line("opencode", "a\nb"), r#"opencode --prompt="$(printf %b 'a\nb')""#);
         assert!(plain_name("fix-1.b") && !plain_name("-x") && !plain_name("a b") && !plain_name("../x") && !plain_name("a;b"));
     }
 }
