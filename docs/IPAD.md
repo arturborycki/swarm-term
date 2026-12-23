@@ -269,7 +269,7 @@ Phase 4, on 2026-12-17, in the same place, with `ios/relay`'s Simulator example 
 
 Building with `Swarm.xcodeproj`, on 2026-12-17 with Xcode 27.3 and SwiftTerm's build plugin trusted: the app with both extensions, for the Simulator and as a release for a real iPad, the latter unsigned.
 
-For 1.1, on 2026-12-22: `cargo test --test work` also starts stand-ins for OpenCode and Pi on a task and approves OpenCode's prompt. `tests/host.rs` ran against the OrbStack machine, by its port on localhost. The app itself wasn't tried in the Simulator.
+For 1.1, on 2026-12-22: `cargo test --test work` also starts stand-ins for OpenCode and Pi on a task and approves OpenCode's prompt. `tests/host.rs` ran against the OrbStack machine, by its port on localhost. In the iPad Pro 11-inch Simulator, with stand-ins on a test host: the host's page lists OpenCode and Pi, both start on a task, OpenCode's card has Approve and it goes on, and Pi's has the keys to answer with.
 
 **Not checked yet:**
 - Apple's push service itself, for which there's no key yet: real delivery, the notification extension running (the Simulator doesn't run it), and Live Activities updated by push.
