@@ -349,7 +349,7 @@
 				DEVELOPMENT_TEAM = 3A6XV6A37M;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = Swarm/Info.plist;
-				INFOPLIST_KEY_CFBundleDisplayName = Swarm;
+				INFOPLIST_KEY_CFBundleDisplayName = SwarmTerm;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
@@ -368,7 +368,7 @@
 				DEVELOPMENT_TEAM = 3A6XV6A37M;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = Swarm/Info.plist;
-				INFOPLIST_KEY_CFBundleDisplayName = Swarm;
+				INFOPLIST_KEY_CFBundleDisplayName = SwarmTerm;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.developer-tools";
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
@@ -384,12 +384,12 @@
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				ARCHS = arm64;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 3;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				ENABLE_TESTABILITY = YES;
 				GCC_OPTIMIZATION_LEVEL = 0;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
-				MARKETING_VERSION = 0.1.0;
+				MARKETING_VERSION = 1.1;
 				ONLY_ACTIVE_ARCH = YES;
 				SDKROOT = iphoneos;
 				SWARM_APP_ID = dev.swarm.mobile;
@@ -407,10 +407,10 @@
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				ARCHS = arm64;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 3;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
-				MARKETING_VERSION = 0.1.0;
+				MARKETING_VERSION = 1.1;
 				SDKROOT = iphoneos;
 				SWARM_APP_ID = dev.swarm.mobile;
 				SWARM_GROUP = "group.$(SWARM_APP_ID)";

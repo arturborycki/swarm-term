@@ -202,6 +202,42 @@ async fn an_agents_work_from_start_to_merge() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn opencode_and_pi_take_a_task_and_opencode_an_approval() {
+    let t = Running::new(false).await;
+    let repo = t.repo("shop");
+    let bin = t.home.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    // Stand-ins that report as the real ones do.
+    for name in ["opencode", "pi"] {
+        let script = format!(
+            "#!/bin/sh\nsay() {{ printf '\\033]7501;%s:app={name}\\033\\\\' \"$1\" >/dev/tty; }}\n\
+             echo \"args=[$*]\"\nsay state=blocked:kind=permission\nread x\necho \"answer=[$x]\"\nsay state=done\nsleep 60\n"
+        );
+        std::fs::write(bin.join(name), script).unwrap();
+        std::fs::set_permissions(bin.join(name), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(t.home.join(".profile"), format!("export PATH='{}':$PATH\n", bin.display())).unwrap();
+    let installed = t.conn.installed_agents().await.unwrap();
+    assert!(["opencode", "pi"].iter().all(|a| installed.iter().any(|i| i == a)), "{installed:?}");
+
+    for (name, args) in [("opencode", "args=[--prompt=fix it]"), ("pi", "args=[fix it]")] {
+        let new = NewAgent { folder: repo.display().to_string(), agent: name.into(), task: "fix it".into(), name: None, worktree: false };
+        let id = t.conn.start_agent(new).await.unwrap();
+        let seen = t.until(&id, "the question", |s, _| s.agent.as_ref().is_some_and(|a| a.state == ProgramState::Blocked)).await;
+        assert!(seen.rows.iter().any(|r| r == args), "{seen:?}");
+        let agent = t.session(&id).await.agent.unwrap();
+        assert_eq!((agent.name.as_str(), agent.can_approve), (name, name == "opencode"));
+        if name == "opencode" {
+            t.conn.approve(id.clone(), seen).await.unwrap();
+            let after = t.until(&id, "the end", |s, _| s.agent.as_ref().is_some_and(|a| a.state == ProgramState::Done)).await;
+            assert!(after.rows.iter().any(|r| r == "answer=[]"), "{after:?}");
+        } else {
+            assert!(why(t.conn.approve(id.clone(), seen).await).contains("isn't waiting"));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn discarding_takes_everything_of_the_agents_and_nothing_else() {
     let t = Running::new(false).await;
     let repo = t.repo("r");
