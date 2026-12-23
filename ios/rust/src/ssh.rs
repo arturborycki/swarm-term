@@ -32,10 +32,10 @@ const INSTALL_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The release to install on hosts that have no `swarmd`, with the SHA-256 of its archives
 /// (as in `site/src/site.ts`).
-const RELEASES: &str = "https://github.com/arturborycki/swarm-term/releases/download/v0.2.0";
-pub const VERSION: &str = "0.2.0";
-const SHA256_X86_64: &str = "1dbf294cc6beb96b996c776a48de62820457316c812eaeae08db670e0c43c8fc";
-const SHA256_AARCH64: &str = "97ce5dc6755a83859f512637796b78122d58e5a34da0cd72700e2667ad8c7b44";
+const RELEASES: &str = "https://github.com/arturborycki/swarm-term/releases/download/v0.2.1";
+pub const VERSION: &str = "0.2.1";
+const SHA256_X86_64: &str = "bec9432f7d5426e6a2b6ae6f8311f519e23da719035cc56ac0b8d11e8b23695e";
+const SHA256_AARCH64: &str = "bd43f3917ca90dcf427bdc028f50f60c71b6ce35ff6f03b3db3b57132ebdb4aa";
 const INSTALL_ARGS: [&str; 4] = [RELEASES, VERSION, SHA256_X86_64, SHA256_AARCH64];
 
 /// The device key as an OpenSSH public key. `x963` is the uncompressed P-256 point

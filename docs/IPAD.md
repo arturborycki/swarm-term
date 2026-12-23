@@ -83,7 +83,7 @@ The build leaves out SHA-1, CBC and compression. Bindings are made by UniFFI (MP
 - If the host takes only keys, the screen says so and offers the line to copy or share, to be added from a computer that can log in.
 - A host where `authorized_keys` was written and the key is still refused gets its own explanation (another key file, key kinds not allowed, permissions).
 
-**Installing `swarmd`.** If the login works and `swarmd` is missing, the app offers to install it, and asks first. The Linux host downloads the release from GitHub itself; the app knows the SHA-256 of both archives, and nothing is installed unless it matches. It goes to `~/.local/share/swarm/bin`, for that user only. The version and hashes are in `ios/rust/src/ssh.rs` and have to be raised with each release. On a Mac, `swarmd` is found in Homebrew's folders and inside `Swarm.app`.
+**Installing `swarmd`.** If the login works and `swarmd` is missing, the app offers to install it, and asks first. The Linux host downloads the release from GitHub itself; the app knows the SHA-256 of both archives, and nothing is installed unless it matches. It goes to `~/.local/share/swarm/bin`, for that user only. The version and hashes are in `ios/rust/src/ssh.rs` and have to be raised with each release. The app's own version and build number are the project's `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION`, for the app and both extensions; each upload needs a new build number. On a Mac, `swarmd` is found in Homebrew's folders and inside `Swarm.app`.
 
 A narrower key line also works (tested), and is right for a host that should offer sessions only:
 
@@ -269,6 +269,8 @@ Phase 4, on 2026-12-17, in the same place, with `ios/relay`'s Simulator example 
 
 Building with `Swarm.xcodeproj`, on 2026-12-17 with Xcode 27.3 and SwiftTerm's build plugin trusted: the app with both extensions, for the Simulator and as a release for a real iPad, the latter unsigned.
 
+For 1.1, on 2026-12-22: `cargo test --test work` also starts stand-ins for OpenCode and Pi on a task and approves OpenCode's prompt. `tests/host.rs` ran against the OrbStack machine, by its port on localhost. The app itself wasn't tried in the Simulator.
+
 **Not checked yet:**
 - Apple's push service itself, for which there's no key yet: real delivery, the notification extension running (the Simulator doesn't run it), and Live Activities updated by push.
 - Looking in the background without a relay; the Simulator has no background refresh. The widget on the Lock Screen.
@@ -276,7 +278,7 @@ Building with `Swarm.xcodeproj`, on 2026-12-17 with Xcode 27.3 and SwiftTerm's b
 - Starting an agent or a layout, and listing who waits, from Shortcuts; Siri.
 - Starting, reviewing and merging on a real Linux host. The test machine has no git, so there the scripts were only checked for syntax with its `sh`; they ran on macOS.
 - A real coding agent. The stand-in reports its state as the real ones' hooks do.
-- Installing or updating `swarmd` from GitHub's real release (the hashes are those the site lists for 0.2.0).
+- Updating `swarmd` from the host page with GitHub's real release. The install script was run with it in the OrbStack machine, for 0.2.1.
 - Setup against OpenSSH's own password login; the test server is russh's.
 - The shortcuts and typing on a hardware keyboard, the camera, VoiceOver, and dropping pictures from other apps.
 - Two windows side by side, and other iPad sizes.
